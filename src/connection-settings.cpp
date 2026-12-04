@@ -1,3 +1,5 @@
+#include "tiktok-native/mobile_profile.hpp"
+#include <QJsonDocument>
 #include "connection-settings.h"
 #include "connection-login.h"
 #include "rapidapi-quota-widget.h"
@@ -55,6 +57,9 @@ const char* ValidateConnectionSettings(const OutputTargetConfig& config)
         if (std::none_of(topics.begin(), topics.end(), [&](const auto& item) { return item.id == topic; }))
             return "Error.TikTokTopic";
         const auto broadcast = GetJsonField<std::string>(profile, "broadcast_type").value_or("video");
+        const auto platform = GetJsonField<std::string>(profile, "mobile_platform").value_or("android");
+        if (config.tiktokClient == "mobile" && platform != "android" && platform != "iphone" && platform != "ipad") return "Error.MobilePlatform";
+        if (config.UsesDualLayout() && config.tiktokClient == "mobile" && platform != "android") return "Dual.Error.IOS";
         if (config.UsesDualLayout() && config.tiktokClient == "mobile" && broadcast != "video")
             return "Dual.Error.CameraOnly";
         if (config.tiktokClient == "mobile" && broadcast != "video" && broadcast != "screen_record")
@@ -141,6 +146,12 @@ ConnectionSettingsWidget::ConnectionSettingsWidget(QWidget* customSettings, QWid
     mobileOptions_ = new QWidget(liveStudioSettings_);
     auto mobileOptions = new QFormLayout(mobileOptions_);
     mobileOptions->setContentsMargins(0, 0, 0, 0);
+    mobilePlatform_ = new QComboBox(mobileOptions_);
+    mobilePlatform_->setObjectName("tiktokMobilePlatform");
+    mobilePlatform_->addItem("Android", "android");
+    mobilePlatform_->addItem("iPhone", "iphone");
+    mobilePlatform_->addItem("iPad", "ipad");
+    mobileOptions->addRow(obs_module_text("Connection.MobilePlatform"), mobilePlatform_);
     broadcastType_ = new QComboBox(mobileOptions_);
     broadcastType_->setObjectName("tiktokBroadcastType");
     broadcastType_->addItem(obs_module_text("Connection.CameraLive"), "video");
@@ -285,6 +296,16 @@ ConnectionSettingsWidget::ConnectionSettingsWidget(QWidget* customSettings, QWid
         error_->hide();
         RefreshAccountLookup();
         if (contentChanged_) contentChanged_();
+    });
+    QObject::connect(mobilePlatform_, &QComboBox::currentIndexChanged, this, [this] {
+        if (deviceClient_ != "mobile") return;
+        SaveDeviceInputs();
+        const auto profile = QJsonDocument::fromJson(QByteArray::fromStdString(deviceProfiles_["mobile"].dump())).object();
+        const auto next = switch_mobile_platform(profile, mobilePlatform_->currentData().toString());
+        deviceProfiles_["mobile"] = nlohmann::json::parse(QJsonDocument(next).toJson(QJsonDocument::Compact).constData());
+        dualAccess_.reset();
+        LoadDeviceInputs();
+        UpdateVisibility();
     });
     QObject::connect(broadcastType_, &QComboBox::currentIndexChanged, this, [this] { UpdateVisibility(); });
     QObject::connect(method_, &QComboBox::currentIndexChanged, this, [this] {
@@ -439,7 +460,7 @@ bool ConnectionSettingsWidget::UsesDualLayout() const
 }
 void ConnectionSettingsWidget::UpdateDualAccess()
 {
-    const bool camera = deviceClient_ != "mobile" || broadcastType_->currentData().toString() == "video";
+    const bool camera = deviceClient_ != "mobile" || (mobilePlatform_->currentData() == "android" && broadcastType_->currentData().toString() == "video");
     dual_->SetAccess(dualAccess_, camera);
 }
 void ConnectionSettingsWidget::SetLayoutPreview(std::function<void(const LayoutVideoConfig&)> callback) { dual_->preview = std::move(callback); }
@@ -464,7 +485,9 @@ void ConnectionSettingsWidget::LoadDeviceInputs()
     installId_->setPlaceholderText(placeholder);
     auto profile = GetJsonField<nlohmann::json>(deviceProfiles_, deviceClient_.c_str()).value_or(nlohmann::json::object());
     {
-        QSignalBlocker block(broadcastType_);
+        QSignalBlocker block(broadcastType_), platformBlock(mobilePlatform_);
+        const auto platform = QString::fromStdString(GetJsonField<std::string>(profile, "mobile_platform").value_or("android"));
+        mobilePlatform_->setCurrentIndex(qMax(0, mobilePlatform_->findData(platform)));
         broadcastType_->setCurrentIndex(GetJsonField<std::string>(profile, "broadcast_type").value_or("video") == "screen_record" ? 1 : 0);
         orientation_->setCurrentIndex(GetJsonField<std::string>(profile, "orientation").value_or("1") == "2" ? 1 : 0);
     }

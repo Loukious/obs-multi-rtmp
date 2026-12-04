@@ -21,6 +21,7 @@ struct FrameSignInput {
 	qint64 timestamp_seconds = 0;
 	bool mobile = false;
 	QJsonObject sdk_context;
+	QString mobile_implementation = QStringLiteral("mobile");
 };
 
 struct FrameSignResult {

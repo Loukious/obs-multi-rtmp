@@ -139,7 +139,8 @@ TikTokRequestSignatureHeaders RapidApiRequestSigner::fetch(const HostedSigningSe
 		{QStringLiteral("stub"), QString::fromLatin1(input.body_stub)},
 	};
 	if (input.mobile) {
-		payload.insert("implementation", "mobile");
+		payload.insert("implementation", input.mobile_implementation);
+		if (!input.sdk_context.isEmpty()) payload.insert("sdk_context", input.sdk_context);
 		payload.insert("url", input.url);
 		payload.insert("headers", input.headers);
 		payload.insert("body_base64", QString::fromLatin1(input.body.toBase64()));
@@ -157,7 +158,7 @@ TikTokRequestSignatureHeaders RapidApiRequestSigner::fetch(const HostedSigningSe
 		signatures.transient = tiktok_transient_transport_error(mock.curl_code);
 	}
 	if (input.mobile && signatures.error.isEmpty() && signatures.x_gorgon.isEmpty())
-        signatures.error = "RapidAPI did not return the X-Gorgon signature required for Android.";
+        signatures.error = "RapidAPI did not return the X-Gorgon signature required for mobile LIVE.";
 	return signatures;
 #endif
 
@@ -208,7 +209,7 @@ TikTokRequestSignatureHeaders RapidApiRequestSigner::fetch(const HostedSigningSe
 	}
 	signatures = parse_response(result.body, result.status);
 	if (input.mobile && signatures.error.isEmpty() && signatures.x_gorgon.isEmpty())
-		signatures.error = QStringLiteral("RapidAPI did not return the X-Gorgon signature required for Android.");
+		signatures.error = QStringLiteral("RapidAPI did not return the X-Gorgon signature required for mobile LIVE.");
 	signatures.quota = quota;
 	if (!signatures.error.isEmpty())
 		signatures.error.replace(service.api_key, QStringLiteral("<redacted>"), Qt::CaseSensitive);

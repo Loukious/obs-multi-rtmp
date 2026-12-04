@@ -1,5 +1,5 @@
 ## OBS-Multi-RTMP
-This fork of [OBS-Multi-RTMP](https://github.com/sorayuki/obs-multi-rtmp) adds TikTok Streamlabs and native TikTok LIVE Studio / Android connections.
+This fork of [OBS-Multi-RTMP](https://github.com/sorayuki/obs-multi-rtmp) adds TikTok Streamlabs and native TikTok LIVE Studio / Android / iOS connections.
 
 Requires OBS Studio 32.2.1 or newer.
 
@@ -16,7 +16,7 @@ When upgrading to OBS 33+, use the standard installer or ZIP. OBS prioritizes th
 ## TikTok features
 
 - **Primary or additional streams:** use TikTok through OBS's normal streaming controls or add independent destinations in the Multiple output dock.
-- **Three TikTok connection options:** Streamlabs, LIVE Studio, and Android Camera LIVE or mobile gaming, with background account checks and automatic device setup.
+- **Three TikTok connection options:** Streamlabs, LIVE Studio, and Android/iOS Camera LIVE or mobile gaming, with background account checks and automatic device setup.
 - **QR login:** scan and confirm on your phone. Expired codes renew automatically, and temporary connection failures retry while keeping the code visible.
 - **Named cookie exports:** successful QR logins save `cookies_<username>.json`. Repeat logins add a suffix to preserve existing files, and exported JSON works with both LIVE Studio and Mobile.
 - **Portrait and landscape together:** eligible LIVE Studio and Android Camera LIVE accounts can stream dual layouts with independent scenes, resolutions, encoders, and optional separate audio tracks.
@@ -43,7 +43,7 @@ To add TikTok as a secondary destination instead:
 4. In the Service tab, choose **Connect using**:
    - **Custom URL / stream key** (default): enter your server and stream key. Protocol and authentication controls belong to this method.
    - **TikTok — Streamlabs**: enter a required Streamlabs token from [StreamLabsTikTokStreamKeyGenerator](https://github.com/Loukious/StreamLabsTikTokStreamKeyGenerator), then set your title and category.
-   - **TikTok — LIVE Studio / Mobile**: choose the desktop or Android client, enter a required RapidAPI key, and browse to a TikTok cookie file. Use the [TikTok LIVE Studio API signer](https://tiktok-live-studio-api-signer1.p.rapidapi.com/) subscription associated with your key.
+   - **TikTok — LIVE Studio / Mobile**: choose desktop or Mobile, then Android, iPhone, or iPad, enter a required RapidAPI key, and browse to a TikTok cookie file. Use the [TikTok LIVE Studio API signer](https://tiktok-live-studio-api-signer1.p.rapidapi.com/) subscription associated with your key.
 5. Click **OK**, then **Start** in the Multiple output dock. TikTok methods obtain the server/key automatically.
 
 For an Aitum Vertical scene in a single target, configure the target's own video encoder in **Video Settings**, then choose its scene in **Scene**. Scenes on other native OBS canvases include their canvas name, such as **Vertical Scene — Aitum Vertical**. Set the output resolution to match the portrait scene, for example **1080x1920**. Use an Aitum version that creates a native OBS canvas. Scene selections are saved by scene ID; older name-only selections appear as unavailable and must be selected again before streaming.
@@ -68,7 +68,7 @@ Streamlabs, LIVE Studio and Mobile show the detailed provider error when startup
 
 LIVE Studio and Mobile follow the original TiktokStreaming app's hostname rules: the login's `store-idc` takes priority, Singapore aliases normalize to `c-alisg`, and TikTok domain discovery supplies fallback routes with separate desktop and Android parameters. The discovered `priority_region` is independent of the account/store region and hostname. Region context stays with the login and client when device IDs are generated; a prepared LIVE keeps its successful Webcast host for heartbeats and cleanup.
 
-Leave both ID fields blank for automatic setup. LIVE Studio registers when starting; Android generates a local hardware/installation profile and registers directly with TikTok before its account check or stream startup. Android registration uses native gzip/ttEncrypt, without a signing API request. The returned IDs, fingerprint and registration metadata appear in the editor and are saved with **OK**; startup also saves the profile, including after a failed attempt so retries reuse the local identity. **Refresh** retries failed Android setup. Manual IDs remain optional, and each client's profile is saved separately. Mobile offers **Camera LIVE** (default) and **Mobile gaming (screen capture)**, with **Portrait** or **Landscape** orientation for screen capture. Mobile uses a TikTok 47.1.4 request profile and requires the signer's Android frame-signature version 2.0 support.
+Leave both ID fields blank for automatic setup. LIVE Studio registers when starting; Android generates a local hardware/installation profile and registers directly with TikTok before its account check or stream startup. Android registration uses native gzip/ttEncrypt, without a signing API request. The returned IDs, fingerprint and registration metadata appear in the editor and are saved with **OK**; startup also saves the profile, including after a failed attempt so retries reuse the local identity. **Refresh** retries failed Android setup. Manual IDs remain optional, and each client's profile is saved separately. Mobile offers **Camera LIVE** (default) and **Mobile gaming (screen capture)**, with **Portrait** or **Landscape** orientation for screen capture. Mobile uses a TikTok 47.9.3 request profile and requires the signer's Android frame-signature version 2.0 support.
 
 The streaming settings window resizes its contents with the window and keeps the size you choose when changing tabs or receiving account results. Audio dropdowns expand to use available space. The **OK** button stays outside the scrolling settings. **Edit targets** manages all dock destinations in one window, including import/export and ordering. Targets can be edited while streaming; connection changes take effect on the next start, shared encoder parameters can update live, and active dual-layout settings remain locked until both feeds stop.
 
@@ -119,3 +119,10 @@ TikTok Extension By: **Loukious** ([donate](https://buymeacoffee.com/loukious/))
 
 This project uses obs-plugintemplate.   
 Please refer to obs-plugintemplate to understand how it works.
+
+### Native iOS profiles and current client versions
+
+Mobile includes **Android**, **iPhone**, and **iPad**. Each platform keeps an independent installation and saved device/install IDs. iOS registers directly with TikTok using local TTInstall/ttEncrypt preparation; request and frame signatures use the existing hosted endpoints with `implementation: "ios"` and SDK `v05.02.09-ov-iOS`. iOS uses the traced 46.5.0 profile and offers camera or gaming with portrait/landscape orientation. iOS dual layout remains unavailable. Protocol fixtures verify these formats; end-to-end iOS LIVE acceptance is not yet verified.
+
+Android defaults upgrade to 47.9.3 without resetting existing device IDs. LIVE Studio discovers releases through TikTok's update API, with a 1.40.2 minimum profile and cached observations; no LIVE Studio installation is required. Desktop dual-layout checks honor the server's sensitive-restriction setting and account exemptions instead of applying threshold flags unconditionally.
+

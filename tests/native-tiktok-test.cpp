@@ -98,8 +98,8 @@ void MobileDeviceFixtures()
     inspect["registration_options"] = QJsonObject{{"encoding", "json"}, {"host", "api-boot.tiktokv.com"}};
     const auto plain = prepare_mobile_registration(inspect, 1700000000000, "00000000-0000-0000-0000-000000000001");
     const auto header = QJsonDocument::fromJson(plain.body).object().value("header").toObject();
-    Check(header.value("aid").toInt() == 1233 && header.value("version_code").toInt() == 470104 &&
-        header.value("manifest_version_code").toInteger() == 2024701040 && header.value("sdk_version") == "2.5.14.6", "Android registration app/build/SDK versions match reference");
+    Check(header.value("aid").toInt() == 1233 && header.value("version_code").toInt() == 470903 &&
+        header.value("manifest_version_code").toInteger() == 2024709030 && header.value("sdk_version") == "2.5.14.6", "Android registration app/build/SDK versions match reference");
     Check(header.value("openudid") == "abcdef0123456789" && !header.contains("device_id") &&
         QUrlQuery(plain.url).queryItemValue("device_platform") == "android", "Bootstrap uses generated fingerprint without invented server IDs");
     Check(plain.headers.contains({"x-ss-stub", QCryptographicHash::hash(plain.body, QCryptographicHash::Md5).toHex()}), "Registration hashes transmitted bytes");
@@ -160,6 +160,7 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
     tiktok_http_fixture = [&](const QByteArray &method, const QUrl &url, const TikTokHttpHeaders &headers,
                               const QByteArray &body) -> TikTokHttpFixtureResponse {
         const auto path = url.path();
+        if (path == "/service/settings/v3/") return {200, R"({"data":{"settings":{"live_studio_upgrade_windows":{"enable":true,"version":"1.40.2"}}}})"};
         if (path == "/get_domains/v4/") return {200, "{}"};
         if (path == "/webcast/game/basic/region_check/") return {200, R"({"status_code":0,"data":{"priority_region":"gb"}})"};
         if (path == "/signatures") {
@@ -322,6 +323,87 @@ void QuotaFixtures()
     QFile file(temp.filePath(files.front())); Check(file.open(QIODevice::ReadOnly), "Read quota snapshot");
     Check(!file.readAll().contains(service.api_key.toUtf8()), "Quota cache stores no API keys");
     SetRapidApiQuotaDirectory({});
+}
+
+void StudioVersionFixtures()
+{
+    int calls = 0;
+    tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders&, const QByteArray&) {
+        ++calls;
+        Check(method == "GET" && url.host() == "webcast.tiktokv.com" && url.path() == "/service/settings/v3/", "Studio versions are discovered from TikTok's update API");
+        Check(QUrlQuery(url).queryItemValue("from_aid") == "8311", "Version discovery uses the Studio application ID");
+        return TikTokHttpFixtureResponse{200, R"({"data":{"settings":{"live_studio_upgrade_windows":{"enable":true,"version":"1.40.2"}}}})"};
+    };
+    TikTokStudioAccountCredentials account; account.live_studio_version = "1.27.0";
+    refresh_tiktok_studio_version(account);
+    Check(account.live_studio_version == "1.40.2", "Old saved Studio profiles are upgraded without replacing device IDs");
+    account.live_studio_version = "1.40.3";
+    refresh_tiktok_studio_version(account);
+    Check(calls == 1 && account.live_studio_version == "1.40.3", "Version discovery is cached and preserves a newer saved API version");
+}
+
+void IOSFixtures()
+{
+    const auto android = complete_mobile_device_profile({{"device_id", "101"}, {"install_id", "102"}, {"app_version", "47.1.4"}});
+    Check(android.value("app_version") == "47.9.3" && android.value("device_id") == "101", "Android migration preserves server identity");
+    auto ios = complete_mobile_device_profile(switch_mobile_platform(android, "iphone"));
+    Check(!ios.contains("device_id") && !ios.value("identifiers").toObject().contains("android_id"), "iOS never inherits an Android identity");
+    Check(complete_mobile_device_profile(ios) == ios, "iOS completion preserves stable vendor and installation UUIDs");
+    ios["device_id"] = "201"; ios["install_id"] = "202";
+    auto ipad = complete_mobile_device_profile(switch_mobile_platform(ios, "ipad"));
+    Check(ipad.value("fingerprint").toObject().value("model") == "iPad14,8" && !ipad.contains("device_id"), "iPad has independent installation state");
+    const auto restored = switch_mobile_platform(switch_mobile_platform(ios, "android"), "iphone");
+    Check(restored.value("device_id") == "201" && restored.value("identifiers") == ios.value("identifiers"), "Switching platforms restores the previous iPhone identity");
+    auto plainProfile = ios;
+    plainProfile["registration_options"] = QJsonObject{{"encoding", "json"}};
+    const auto plain = prepare_mobile_registration(plainProfile);
+    const auto header = QJsonDocument::fromJson(plain.body).object().value("header").toObject();
+    Check(header.value("os") == "iOS" && header.value("sdk_version") == 272 && header.value("app_version") == "46.5.0", "iOS direct registration uses TTInstall version and SDK");
+    Check(header.contains("vendor_id") && !header.contains("idfa") && !header.contains("android_id"), "Registration includes vendor UUID but no fabricated advertising ID");
+    Check(QUrlQuery(plain.url).queryItemValue("version_code") == "46.5.0" && QUrlQuery(plain.url).queryItemValue("device_platform") == "iphone", "Registration uses native iOS query spelling");
+    const auto encrypted = prepare_mobile_registration(ios, -1, {}, QByteArray(32, 'a'));
+    Check(encrypted.body.startsWith(QByteArray::fromHex("746305100000")) && encrypted.url.host() == "log-va.tiktokv.com" && QUrlQuery(encrypted.url).queryItemValue("tt_data") == "a", "iOS ttEncrypt registration stays local and uses TikTok bootstrap directly");
+    Check(encrypted.headers.contains({"x-ss-stub", QCryptographicHash::hash(encrypted.body, QCryptographicHash::Md5).toHex()}), "iOS registration hashes the transmitted encrypted bytes");
+    TikTokStudioAccountCredentials account;
+    account.mobile = true; account.device_profile = ios; account.device_id = "201"; account.install_id = "202"; account.rapidapi_key = "fixture";
+    account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n";
+    QUrlQuery query; for (const auto &item : mobile_request_params(account, "tw")) query.addQueryItem(item.first, item.second);
+    Check(query.queryItemValue("version_code") == "460500" && query.queryItemValue("channel") == "TestFlight_online" && query.queryItemValue("priority_region") == "tw", "iOS LIVE query uses native version, channel, and region");
+    Check(!query.hasQueryItem("android_id") && !query.hasQueryItem("os_api") && !query.hasQueryItem("ttnet_version"), "iOS requests exclude Android transport and fingerprint fields");
+    const auto camera = mobile_create_form("Own camera", "6", "0", ios, false, 1700000000000);
+    QUrlQuery cameraForm; for (const auto &item : camera) cameraForm.addQueryItem(item.first, item.second);
+    Check(cameraForm.queryItemValue("live_type_str") == "video_live" && cameraForm.queryItemValue("live_agreement") == "1" && cameraForm.hasQueryItem("expected_start_time"), "iOS camera uses the native LIVE form");
+    ios["broadcast_type"] = "screen_record"; ios["orientation"] = "2";
+    QUrlQuery gameForm; for (const auto &item : mobile_create_form("Own game", "5", "9", ios, false, 1700000000000)) gameForm.addQueryItem(item.first, item.second);
+    Check(gameForm.queryItemValue("screen_shot") == "1" && gameForm.queryItemValue("orientation") == "2" && gameForm.queryItemValue("live_type_str") == "screen_share" && !gameForm.hasQueryItem("live_room_mode"), "iOS gaming excludes Android screen-record room mode");
+    Check(lookup_tiktok_dual_access(account).available == false, "Unverified iOS dual layout remains unavailable");
+    HostedSigningServiceConfig service; service.api_key = "fixture";
+    TikTokRequestSignatureInput request;
+    request.mobile = true; request.mobile_implementation = "ios"; request.sdk_context = mobile_header_context(ios);
+    request.install_id = "202"; request.device_id = "201"; request.timestamp_seconds = 1700000000;
+    FrameSignInput frame; frame.mobile = true; frame.mobile_implementation = "ios"; frame.sdk_context = mobile_frame_context(ios);
+    tiktok_http_fixture = [&](const QByteArray&, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) {
+        const auto payload = QJsonDocument::fromJson(body).object();
+        Check(payload.value("implementation") == "ios" && payload.value("sdk_context").toObject().value("sdk_version") == "v05.02.09-ov-iOS", "Header and frame requests select native iOS SDK on hosted API");
+        if (url.path() == "/signatures") return TikTokHttpFixtureResponse{200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a","x-gorgon":"g"})"};
+        Check(url.path() == "/framesign" && payload.value("sdk_context").toObject().value("metadata_field6") == 1, "iOS frame signing uses its own metadata context");
+        return TikTokHttpFixtureResponse{200, R"({"signResult":{"frametype":"2","lid":"1877999593","signinfo":"fixture","signvalue":"fixture","signversion":"2.0"}})"};
+    };
+    Check(RapidApiRequestSigner::fetch(service, request).valid(), "Native iOS request headers parse successfully");
+    Check(FrameSignClient::fetch_batch(service, frame, 1700000000).valid(), "Native iOS frame signatures parse successfully");
+    int registrations = 0;
+    tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) {
+        ++registrations;
+        Check(method == "POST" && url.host() == "log-va.tiktokv.com" && url.path() == "/service/2/device_register/", "Automatic iOS registration calls TikTok directly without a signer request");
+        Check(QUrlQuery(url).queryItemValue("device_id") == "0" && body.startsWith(QByteArray::fromHex("746305100000")), "iOS bootstrap uses zero server identity and ttEncrypt transport");
+        return TikTokHttpFixtureResponse{200, R"({"device_id_str":"301","install_id_str":"302","device_token":"fixture-token"})"};
+    };
+    auto registering = account;
+    registering.device_id.clear(); registering.install_id.clear(); registering.rapidapi_key.clear();
+    Check(initialize_tiktok_account(registering).isEmpty() && registering.device_id == "301" && registrations == 1, "Automatic iOS setup issues and stores device IDs without RapidAPI");
+    Check(registering.device_profile.value("registration").toObject().value("device_token") == "fixture-token", "iOS device token is retained for subsequent requests");
+    const auto saved = registering.device_profile;
+    Check(initialize_tiktok_account(registering).isEmpty() && registering.device_profile == saved && registrations == 1, "Saved iOS installation is reused without registering again");
 }
 
 void SigningFixtures()
@@ -514,6 +596,7 @@ void DualFixtures()
         {"multi_stream_url", QJsonObject{{"rtmp_push_url", "rtmp://fixture/live/landscape"}}}};
     tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) -> TikTokHttpFixtureResponse {
         const auto path = url.path();
+        if (path == "/service/settings/v3/") return {200, R"({"data":{"settings":{"live_studio_upgrade_windows":{"enable":true,"version":"1.40.2"}}}})"};
         if (path == "/get_domains/v4/") return {200, "{}"};
         if (path == "/webcast/game/basic/region_check/") return {200, R"({"status_code":0,"data":{"priority_region":"gb"}})"};
         if (path == "/signatures") return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a","x-gorgon":"g"})"};
@@ -649,8 +732,8 @@ void RoutingAndErrorFixtures()
             if (url.path() == "/get_domains/v4/") {
                 ++dispatches; const QUrlQuery query(url);
                 Check(query.queryItemValue("aid") == (mobile ? "1233" : "8311") && query.queryItemValue("device_platform") == (mobile ? "android" : "win"), "TNC gets client-specific app and platform");
-                if (mobile) Check(query.queryItemValue("iid") == "992" && query.queryItemValue("version_code") == "470104", "Android dispatch gets its own install identity and version");
-                else Check(query.queryItemValue("tnc_src") == "6" && query.queryItemValue("version_code") == "1.27.0", "Desktop dispatch gets LIVE Studio version");
+                if (mobile) Check(query.queryItemValue("iid") == "992" && query.queryItemValue("version_code") == "470903", "Android dispatch gets its own install identity and version");
+                else Check(query.queryItemValue("tnc_src") == "6" && query.queryItemValue("version_code") == "1.40.2", "Desktop dispatch gets LIVE Studio version");
                 return {200, Json(payload)};
             }
             if (url.path() == "/signatures") {
@@ -953,6 +1036,7 @@ int main(int argc, char **argv)
     }
     try {
         CookieAndDeviceFixtures();
+        StudioVersionFixtures();
         MobileDeviceFixtures();
         DualFixtures();
         for (bool mobile : {false, true}) {
@@ -960,6 +1044,7 @@ int main(int argc, char **argv)
             LiveFixtures(mobile, true, false);
             LiveFixtures(mobile, false, true);
         }
+        IOSFixtures();
         SigningFixtures();
         QuotaFixtures();
         LiveSafetyFixtures();

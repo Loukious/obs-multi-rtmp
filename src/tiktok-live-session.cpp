@@ -208,7 +208,7 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
     account.device_profile = QJsonDocument::fromJson(QByteArray::fromStdString(profile.dump())).object();
     account.device_id = account.device_profile.value("device_id").toString();
     account.install_id = account.device_profile.value("install_id").toString();
-    account.live_studio_version = account.device_profile.value("live_studio_version").toString("1.27.0");
+    account.live_studio_version = account.device_profile.value("live_studio_version").toString("1.40.2");
     QString cookieError;
     account.cookie_jar = read_tiktok_cookie_file(QString::fromStdString(config.cookieFilePath), &cookieError);
     if (!cookieError.isEmpty()) { s.Fail(cookieError); return false; }
@@ -233,6 +233,7 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
             }
             s.frameInput.aid = account.mobile ? "1233" : "8311";
             s.frameInput.mobile = account.mobile;
+            s.frameInput.mobile_implementation = mobile_is_ios(account.device_profile) ? "ios" : "mobile";
             s.frameInput.sdk_context = mobile_frame_context(account.device_profile);
             s.frameInput.device_id = account.device_id;
             s.frameInput.uid = s.live.owner_user_id;

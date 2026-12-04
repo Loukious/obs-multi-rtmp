@@ -12,8 +12,9 @@
 
 struct TikTokRequestSignatureInput {
 	bool mobile = false;
+	QString mobile_implementation = QStringLiteral("mobile");
 	QString url, install_id;
-	QJsonObject headers;
+	QJsonObject headers, sdk_context;
 	QByteArray body;
 	qint64 timestamp_seconds = 0;
 	QString aid = QStringLiteral("8311");

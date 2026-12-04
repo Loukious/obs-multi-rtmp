@@ -205,7 +205,7 @@ TikTokSafetyContext MakeTikTokSafetyContext(const OutputTargetConfig& config)
     const auto profiles = QJsonDocument::fromJson(QByteArray::fromStdString(config.tiktokDeviceProfiles.dump())).object();
     account.device_profile = profiles.value(QString::fromStdString(config.tiktokClient)).toObject(); context.pcProfile = profiles.value("pc").toObject();
     account.device_id = account.device_profile.value("device_id").toString(); account.install_id = account.device_profile.value("install_id").toString();
-    account.live_studio_version = account.device_profile.value("live_studio_version").toString("1.27.0");
+    account.live_studio_version = account.device_profile.value("live_studio_version").toString("1.40.2");
     QString error; account.cookie_jar = read_tiktok_cookie_file(context.cookiePath, &error);
     context.cookieIdentity = TikTokSafetyCookieIdentity(account.cookie_jar);
     return context;

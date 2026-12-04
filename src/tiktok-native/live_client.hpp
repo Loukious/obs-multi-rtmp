@@ -14,6 +14,7 @@ struct TikTokStudioLive {
 };
 
 // Blocking operations: callers run these on a worker, never the encoder thread.
+void refresh_tiktok_studio_version(TikTokStudioAccountCredentials &account);
 QString initialize_tiktok_account(TikTokStudioAccountCredentials &account);
 TikTokStudioLive create_tiktok_live(TikTokStudioAccountCredentials account,
     const QString &title, const QString &topic_id, const QString &game_id, bool mature, QString *error,

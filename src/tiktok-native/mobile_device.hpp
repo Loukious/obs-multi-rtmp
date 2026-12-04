@@ -4,8 +4,8 @@
 #include <QList>
 #include <QUrl>
 
-// Native port of TiktokStreaming/Libs/mobile_device_gen.py and its ttEncrypt
-// codec. Registration goes directly to TikTok, without the signing service.
+// Native Android and iOS TTInstall profiles and the shared ttEncrypt codec.
+// Registration goes directly to TikTok, without the signing service.
 QJsonObject complete_mobile_device_profile(QJsonObject profile);
 QByteArray encrypt_mobile_registration(const QByteArray& raw, QByteArray seed = {});
 struct MobileRegistrationRequest {

@@ -38,7 +38,7 @@ struct TikTokStudioAccountCredentials {
 	QString signer_api_url = QStringLiteral("https://tiktok-live-studio-api-signer1.p.rapidapi.com/");
 	QString device_id;
 	QString install_id;
-	QString live_studio_version = QStringLiteral("1.27.0");
+	QString live_studio_version = QStringLiteral("1.40.2");
 	QString username;
 	QString user_id;
 	QByteArray cookie_jar;

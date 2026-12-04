@@ -238,7 +238,7 @@ FrameSignBatch FrameSignClient::fetch_batch(const HostedSigningServiceConfig &se
 		{QStringLiteral("step_seconds"), std::clamp(step_seconds, 1, 30)},
 	};
 	if (input.mobile)
-		request = {{"payload", sign_input}, {"implementation", "mobile"}, {"sdk_context", input.sdk_context}};
+		request = {{"payload", sign_input}, {"implementation", input.mobile_implementation}, {"sdk_context", input.sdk_context}};
 	const HttpResult response = post_json(service, endpoint,
 		QJsonDocument(request).toJson(QJsonDocument::Compact), cancelled);
 	const auto quota = RecordRapidApiQuota(service, response.headers);

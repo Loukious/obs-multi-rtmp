@@ -33,7 +33,7 @@ AccountInfoResult LookupAccountInfo(const OutputTargetConfig &config, const std:
         account.device_profile = QJsonDocument::fromJson(QByteArray::fromStdString(config.tiktokDeviceProfiles[config.tiktokClient].dump())).object();
     account.device_id = account.device_profile.value("device_id").toString();
     account.install_id = account.device_profile.value("install_id").toString();
-    account.live_studio_version = account.device_profile.value("live_studio_version").toString("1.27.0");
+    account.live_studio_version = account.device_profile.value("live_studio_version").toString("1.40.2");
     QString error;
     account.cookie_jar = read_tiktok_cookie_file(QString::fromStdString(config.cookieFilePath), &error);
     if (!error.isEmpty()) { AccountInfoResult invalid; invalid.errorKey = "Account.InvalidCookies"; invalid.errorMessage = error; return invalid; }
@@ -47,6 +47,11 @@ AccountInfoResult LookupAccountInfo(const OutputTargetConfig &config, const std:
             result.errorMessage = error;
             return result;
         }
+    }
+    if (!account.mobile) {
+        refresh_tiktok_studio_version(account);
+        account.device_profile["live_studio_version"] = account.live_studio_version;
+        result.deviceProfile = nlohmann::json::parse(QJsonDocument(account.device_profile).toJson(QJsonDocument::Compact).constData());
     }
     const auto username = lookup_tiktok_username(account, &error);
     result.username = username;

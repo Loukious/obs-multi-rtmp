@@ -538,6 +538,16 @@ static void CheckWidget(const QString& screenshotDir)
     Check(device->text() == "11" && install->text() == "12", "Desktop IDs restored on switching back");
     client->setCurrentIndex(1);
     Check(device->text() == "21" && install->text() == "22", "Android IDs restored on switching back");
+    auto platform = widget.findChild<QComboBox*>("tiktokMobilePlatform");
+    platform->setCurrentIndex(platform->findData("iphone"));
+    Check(device->text().isEmpty() && install->text().isEmpty(), "Switching to iPhone cannot reuse Android device IDs");
+    device->setText("31"); install->setText("32");
+    platform->setCurrentIndex(platform->findData("ipad"));
+    Check(device->text().isEmpty() && install->text().isEmpty(), "iPad has its own independent saved device IDs");
+    platform->setCurrentIndex(platform->findData("iphone"));
+    Check(device->text() == "31" && install->text() == "32", "iPhone device IDs survive platform switching");
+    platform->setCurrentIndex(platform->findData("android"));
+    Check(device->text() == "21" && install->text() == "22", "Android device IDs survive switching to both iOS platforms");
     install->setText("0");
     Check(!widget.Validate(), "Zero device identifiers rejected");
     install->setText("22");

@@ -149,7 +149,7 @@ bool LoginTikTokWithQr(QWidget* parent, OutputTargetConfig& config)
         account.device_profile = QJsonDocument::fromJson(QByteArray::fromStdString(config.tiktokDeviceProfiles["pc"].dump())).object();
     account.device_id = account.device_profile.value("device_id").toString();
     account.install_id = account.device_profile.value("install_id").toString();
-    account.live_studio_version = account.device_profile.value("live_studio_version").toString("1.27.0");
+    account.live_studio_version = account.device_profile.value("live_studio_version").toString("1.40.2");
     char* path = obs_module_config_path("cookies");
     const QString directory = path ? QString::fromUtf8(path) : QString(); bfree(path);
     if (directory.isEmpty()) { QMessageBox::warning(parent, obs_module_text("Login.QrTitle"), obs_module_text("Login.SaveFailed")); return false; }

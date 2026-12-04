@@ -1,4 +1,5 @@
 #include "mobile_device.hpp"
+#include "mobile_profile.hpp"
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QJsonDocument>
@@ -92,6 +93,27 @@ QByteArray gzip(const QByteArray& raw) {
 }
 
 QJsonObject complete_mobile_device_profile(QJsonObject profile) {
+    if (mobile_is_ios(profile)) {
+        profile = mobile_profile_defaults(profile);
+        profile["identity_platform"] = "ios";
+        if (!profile.contains("aid")) profile["aid"] = "1233";
+        auto ids = object(profile, "identifiers");
+        for (const auto key : {"cdid", "vendor_id"}) {
+            if (ids.value(key).toString().isEmpty()) ids[key] = uuid().toUpper();
+            require(!QUuid(ids.value(key).toString()).isNull(), "Invalid iOS installation UUID.");
+        }
+        auto saved = object(profile, "fingerprint");
+        const bool ipad = profile.value("mobile_platform").toString() == "ipad";
+        QJsonObject fp{{"model", ipad ? "iPad14,8" : "iPhone15,4"}, {"model_display_name", ipad ? "iPad Air 11-inch (M2)" : "iPhone 15"},
+            {"os_version", "18.0"}, {"resolution", ipad ? "1640*2360" : "1179*2556"}, {"language", "en"}, {"region", "US"},
+            {"timezone_name", "Etc/UTC"}, {"tz_offset", 0}, {"access", "wifi"}};
+        merge(fp, saved); profile["fingerprint"] = fp; profile["identifiers"] = ids;
+        auto context = profile.value("header_sdk").toObject();
+        if (context.value("os_version").toString().isEmpty()) context["os_version"] = fp.value("os_version");
+        profile["header_sdk"] = context;
+        return profile;
+    }
+    profile = mobile_profile_defaults(profile);
     const QList<QJsonObject> presets{
         {{"model", "Pixel 8"}, {"brand", "google"}, {"manufacturer", "Google"}, {"os_version", "14"}, {"os_api", "34"}, {"resolution", "2400x1080"}, {"dpi", "420"}},
         {{"model", "Pixel 7"}, {"brand", "google"}, {"manufacturer", "Google"}, {"os_version", "13"}, {"os_api", "33"}, {"resolution", "2400x1080"}, {"dpi", "420"}},
@@ -131,6 +153,60 @@ QByteArray encrypt_mobile_registration(const QByteArray& raw, QByteArray seed) {
 }
 
 MobileRegistrationRequest prepare_mobile_registration(const QJsonObject& profile, qint64 timestampMs, QString requestId, const QByteArray& seed) {
+    if (mobile_is_ios(profile)) {
+        const auto local = complete_mobile_device_profile(profile);
+        const auto fp = object(local, "fingerprint"), ids = object(local, "identifiers");
+        const auto version = local.value("app_version").toString();
+        require(QRegularExpression("^[0-9]+\\.[0-9]+\\.[0-9]+$").match(version).hasMatch(), "Invalid iOS app version.");
+        require(local.value("aid").toVariant().toString() == "1233", "iOS registration requires aid 1233.");
+        for (const auto key : {"model", "os_version", "resolution", "language", "timezone_name", "region"})
+            require(!fp.value(key).toString().trimmed().isEmpty(), "Incomplete iOS hardware profile.");
+        const auto offset = fp.value("tz_offset");
+        require(offset.isDouble() && offset.toDouble() == offset.toInt() && offset.toInt() >= -50400 && offset.toInt() <= 50400, "Invalid iOS timezone offset.");
+        const auto channel = local.value("channel").toString();
+        QJsonObject header{{"aid", 1233}, {"app_name", "musical_ly"}, {"package", "com.zhiliaoapp.musically"},
+            {"channel", channel}, {"app_version", version}, {"sdk_version", 272}, {"os", "iOS"},
+            {"os_version", fp.value("os_version")}, {"device_model", fp.value("model")}, {"model_display_name", fp.value("model_display_name")},
+            {"display_name", "TikTok"}, {"resolution", fp.value("resolution")}, {"language", fp.value("language")}, {"access", fp.value("access")},
+            {"region", fp.value("region")}, {"app_region", fp.value("region")}, {"app_language", fp.value("language")},
+            {"timezone", offset.toInt() / 3600}, {"tz_name", fp.value("timezone_name")}, {"tz_offset", offset},
+            {"cdid", ids.value("cdid")}, {"user_agent", QString::fromUtf8(mobile_user_agent(local))}, {"is_jailbroken", false}, {"is_upgrade_user", false}};
+        if (!local.value("disable_idfv").toBool()) header["vendor_id"] = ids.value("vendor_id");
+        if (local.contains("disable_idfa") && !local.value("disable_idfa").toBool() && ids.contains("idfa")) {
+            require(!QUuid(ids.value("idfa").toString()).isNull(), "Invalid iOS advertising UUID.");
+            header["idfa"] = ids.value("idfa"); header["auth_status"] = 3;
+        }
+        for (const auto name : {"device_id", "install_id"}) {
+            const auto id = local.value(name).toVariant().toString();
+            if (!id.isEmpty() && id != "0") { require(valid_id(id), "Invalid iOS registration ID."); header[name] = id; }
+        }
+        const auto token = object(local, "registration").value("device_token").toString();
+        if (!token.isEmpty()) header["device_token"] = token;
+        for (const auto key : {"carrier", "carrier_region", "mcc_mnc"}) if (fp.contains(key)) header[key] = fp.value(key);
+        const auto options = object(local, "registration_options");
+        const auto host = options.value("host").toString("log-va.tiktokv.com");
+        const auto encoding = options.value("encoding").toString("ttencrypt");
+        require(host == "log-va.tiktokv.com" || host == "api.tiktokv.com", "Unsupported iOS registration host.");
+        require(encoding == "json" || encoding == "ttencrypt", "Unsupported iOS registration encoding.");
+        QMap<QString, QString> query{{"aid", "1233"}, {"device_id", local.value("device_id").toString().isEmpty() ? QStringLiteral("0") : local.value("device_id").toString()}, {"is_activated", "0"},
+            {"device_platform", local.value("mobile_platform").toString()}, {"channel", channel}, {"app_name", "musical_ly"},
+            {"version_code", version}, {"os_version", fp.value("os_version").toString()}};
+        if (header.contains("vendor_id")) query["vid"] = ids.value("vendor_id").toString();
+        if (header.contains("install_id")) query["iid"] = header.value("install_id").toString();
+        const auto raw = QJsonDocument(QJsonObject{{"header", header}, {"magic_tag", "ss_app_log"}}).toJson(QJsonDocument::Compact);
+        require(raw.size() <= 32768, "iOS registration payload exceeds 32 KiB.");
+        MobileRegistrationRequest request;
+        request.headers = {{"content-type", "application/json; encoding=utf-8"}, {"accept", "application/json"}, {"connection", "keep-alive"}};
+        request.body = raw;
+        if (encoding == "ttencrypt") {
+            request.body = encrypt_mobile_registration(gzip(raw), seed);
+            query["tt_data"] = "a"; request.headers[0].second = "application/octet-stream;tt-data=a";
+            request.headers.append({"x-ss-stub", QCryptographicHash::hash(request.body, QCryptographicHash::Md5).toHex()});
+        }
+        QUrlQuery params; for (auto it = query.begin(); it != query.end(); ++it) params.addQueryItem(it.key(), it.value());
+        request.url = QUrl("https://" + host + "/service/2/device_register/"); request.url.setQuery(params);
+        return request;
+    }
     const auto ids = object(profile, "identifiers"), fp = object(profile, "fingerprint");
     require(profile.value("aid").toVariant().toString() == "1233", "Android registration requires aid 1233.");
     require(QRegularExpression("^[0-9a-fA-F]{16}$").match(ids.value("android_id").toString()).hasMatch(), "Invalid Android ID.");
@@ -139,12 +215,12 @@ MobileRegistrationRequest prepare_mobile_registration(const QJsonObject& profile
     bool validApi = false;
     const int osApi = fp.value("os_api").toVariant().toString().toInt(&validApi);
     require(validApi && osApi >= 1 && osApi <= 100, "Invalid Android API level.");
-    const auto version = profile.value("app_version").toString("47.1.4");
+    const auto version = profile.value("app_version").toString("47.9.3");
     require(QRegularExpression("^[0-9]+\\.[0-9]+\\.[0-9]+$").match(version).hasMatch(), "Invalid Android app version.");
     qint64 versionCode = 0;
     for (const auto& part : version.split('.')) { require(part.size() <= 3, "Invalid Android app version."); versionCode = versionCode * 100 + part.toInt(); }
     bool validBuild = true;
-    const auto build = profile.contains("version_code") ? profile.value("version_code").toVariant().toString().toLongLong(&validBuild) : 2024701040;
+    const auto build = profile.contains("version_code") ? profile.value("version_code").toVariant().toString().toLongLong(&validBuild) : 2024709030;
     require(validBuild && build > 0, "Invalid Android build code.");
     if (timestampMs < 0) timestampMs = QDateTime::currentMSecsSinceEpoch();
     if (requestId.isEmpty()) requestId = uuid();
@@ -207,7 +283,7 @@ QJsonObject parse_mobile_registration(const QJsonObject& response) {
     for (const auto name : {QStringLiteral("device_id"), QStringLiteral("install_id")}) {
         auto value = data.value(name + "_str");
         if (value.isUndefined() || value.isNull() || value == QJsonValue(QString())) value = data.value(name);
-        require(!value.isDouble() || value == QJsonValue(value.toInteger(-1)), "Android registration returned a non-integer ID.");
+        require(!value.isDouble() || value == QJsonValue(value.toInteger(-1)), "Mobile registration returned a non-integer ID.");
         const QString id = value.isString() ? value.toString().trimmed() : value.isDouble() ? QString::number(value.toInteger(-1)) : QString();
         require(valid_id(id), "TikTok did not issue valid Android device/install IDs. Refresh to retry, or enter valid IDs manually.");
         result[name] = id;

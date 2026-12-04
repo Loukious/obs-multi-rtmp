@@ -53,6 +53,7 @@ private:
     QLineEdit* cookieFile_;
     QComboBox* client_;
     QWidget* mobileOptions_;
+    QComboBox* mobilePlatform_;
     QComboBox* broadcastType_;
     QComboBox* orientation_;
     QLabel* orientationLabel_;

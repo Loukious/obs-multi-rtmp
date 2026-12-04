@@ -11,3 +11,8 @@ TikTokParams mobile_create_form(const QString &title, const QString &topic_id, c
     const QJsonObject &profile, bool mature, qint64 timestamp_ms, bool dual_layout = false, const TikTokLiveSettings& settings = {});
 QJsonObject mobile_frame_context(const QJsonObject &profile);
 QByteArray mobile_user_agent(const QJsonObject &profile);
+
+bool mobile_is_ios(const QJsonObject &profile);
+QJsonObject mobile_profile_defaults(QJsonObject profile);
+QJsonObject switch_mobile_platform(QJsonObject profile, const QString &platform);
+QJsonObject mobile_header_context(const QJsonObject &profile);

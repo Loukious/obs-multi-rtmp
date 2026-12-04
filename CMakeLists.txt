@@ -142,6 +142,7 @@ option(ENABLE_CONNECTION_TESTS "Build offline connection settings tests" OFF)
 if(ENABLE_CONNECTION_TESTS)
   enable_testing()
   add_executable(connection-settings-test
+    src/tiktok-native/mobile_profile.cpp
     src/rapidapi-quota-widget.cpp src/tiktok-native/rapidapi_quota.cpp
     tests/connection-settings-test.cpp
     src/connection-settings.cpp

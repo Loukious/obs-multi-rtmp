@@ -117,7 +117,7 @@ TikTokParams tiktok_dispatch_params(const TikTokStudioAccountCredentials& accoun
 }
 QByteArray tiktok_routing_cache_key(const TikTokStudioAccountCredentials& account)
 {
-    QByteArray identity = account.mobile ? "mobile" : "studio";
+    QByteArray identity = account.mobile ? (mobile_is_ios(account.device_profile) ? "ios" : "mobile") : "studio";
     identity += '\0' + account.device_id.toUtf8() + '\0' + account.install_id.toUtf8();
     identity += '\0' + (account.mobile ? account.device_profile.value("app_version").toString().toUtf8() : account.live_studio_version.toUtf8());
     for (const char* name : {"sessionid", "sessionid_ss", "sid_guard", "sid_tt", "uid_tt", "uid_tt_ss", "store-idc", "store-country-code", "tt-target-idc"}) identity += '\0' + tiktok_cookie_value(account.cookie_jar, name);
@@ -127,7 +127,7 @@ QByteArray tiktok_region_cache_key(const TikTokStudioAccountCredentials& account
 {
     // Account checks can precede device registration. The same login/client
     // must keep its discovered region when the new device IDs are assigned.
-    QByteArray identity = account.mobile ? "mobile" : "studio";
+    QByteArray identity = account.mobile ? (mobile_is_ios(account.device_profile) ? "ios" : "mobile") : "studio";
     for (const char* name : {"sessionid", "sessionid_ss", "sid_guard", "sid_tt", "uid_tt", "uid_tt_ss"})
         identity += '\0' + tiktok_cookie_value(account.cookie_jar, name);
     return QCryptographicHash::hash(identity, QCryptographicHash::Sha256);

@@ -34,7 +34,7 @@ namespace {
 using Params = QList<QPair<QString, QString>>;
 using Headers = QList<QPair<QByteArray, QByteArray>>;
 constexpr qsizetype http_response_limit = 16 * 1024 * 1024;
-constexpr auto minimum_studio_version = "1.27.0";
+constexpr auto minimum_studio_version = "1.40.2";
 struct HttpResult {
 	long status = 0;
 	QByteArray body;
@@ -222,8 +222,8 @@ QString normalized_version(const QString &candidate)
 QString studio_browser_version(const QString &version)
 {
 	return QStringLiteral("5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-		"(KHTML, like Gecko) TikTokLIVEStudio/%1 Chrome/136.0.7103.59 "
-		"Electron/36.4.0-alpha.17 TTElectron/36.4.0-alpha.17 Safari/537.36").arg(version);
+		"(KHTML, like Gecko) TikTokLIVEStudio/%1 Chrome/142.0.7444.48 "
+		"Electron/39.5.1-rc.0 TTElectron/39.5.1-rc.0 Safari/537.36").arg(normalized_version(version));
 }
 
 QByteArray studio_user_agent(const QString &version)
@@ -234,7 +234,7 @@ QByteArray studio_user_agent(const QString &version)
 Headers common_headers(const QString &)
 {
 	return {{"Accept", "application/json, text/plain, */*"},
-		{"Accept-Language", "en-US"}, {"Sec-CH-UA", "\"Not.A/Brand\";v=\"99\", \"Chromium\";v=\"136\""},
+		{"Accept-Language", "en-US"}, {"Sec-CH-UA", "\"Not_A Brand\";v=\"99\", \"Chromium\";v=\"142\""},
 		{"Sec-CH-UA-Mobile", "?0"}, {"Sec-CH-UA-Platform", "\"Windows\""},
 		{"Sec-Fetch-Dest", "empty"}, {"Sec-Fetch-Mode", "cors"},
 		{"Sec-Fetch-Site", "cross-site"}, {"Sec-Fetch-Storage-Access", "active"},
@@ -385,7 +385,8 @@ Params studio_params(const TikTokStudioAccountCredentials &account)
         ? tiktok_country_code(account.device_profile.value("request_params").toObject().value("priority_region").toString()) : QString();
 	if (account.mobile)
 		return mobile_request_params(account, priority);
-	QString sdk = account.live_studio_version;
+	const auto version = normalized_version(account.live_studio_version);
+	QString sdk = version;
 	sdk.remove(QLatin1Char('.'));
 	const QString locale = QLocale::system().name().replace(QLatin1Char('_'), QLatin1Char('-'));
 	const QString language = QLocale::system().name().section(QLatin1Char('_'), 0, 0).toLower();
@@ -394,7 +395,7 @@ Params studio_params(const TikTokStudioAccountCredentials &account)
 		{QStringLiteral("app_name"), QStringLiteral("tiktok_live_studio")},
 		{QStringLiteral("device_id"), account.device_id}, {QStringLiteral("install_id"), account.install_id},
 		{QStringLiteral("channel"), QStringLiteral("studio")},
-		{QStringLiteral("version_code"), account.live_studio_version},
+		{QStringLiteral("version_code"), version},
 		{QStringLiteral("device_platform"), QStringLiteral("windows")},
 		{QStringLiteral("timezone_name"), timezone},
 		{QStringLiteral("screen_width"), QStringLiteral("1920")},
@@ -429,6 +430,8 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	input.timestamp_seconds = QDateTime::currentSecsSinceEpoch();
 	input.device_id = account.device_id;
 	input.mobile = account.mobile;
+	input.mobile_implementation = account.mobile && mobile_is_ios(account.device_profile) ? "ios" : "mobile";
+	if (account.mobile) input.sdk_context = mobile_header_context(account.device_profile);
 	input.aid = account.mobile ? "1233" : "8311";
 	input.install_id = account.install_id;
 	input.url = QString::fromUtf8(request_url(url, query));
@@ -529,25 +532,23 @@ void ensure_region_context(CurlSession& session, TikTokStudioAccountCredentials&
 
 QString fetch_studio_version(CurlSession &session)
 {
-	const Params params{{QStringLiteral("pid"), QStringLiteral("7393277106664249610")},
-		{QStringLiteral("uid"), QStringLiteral("0")},
-		{QStringLiteral("branch"), QStringLiteral("studio/release/stable")},
-		{QStringLiteral("buildId"), QStringLiteral("0")}};
-	const Headers headers{{"Accept", "application/json"}};
-	const HttpResult response = session.request("GET", request_url(
-		QStringLiteral("https://tron-sg.bytelemon.com/api/sdk/check_update"), encode_params(params)),
-		headers, {}, studio_user_agent(QString::fromLatin1(minimum_studio_version)), 15000);
-	QString error;
-	const QJsonObject root = response_object(response, QStringLiteral("LIVE Studio version check"), &error);
-	const QString version = root.value(QStringLiteral("data")).toObject()
-		.value(QStringLiteral("manifest")).toObject().value(QStringLiteral("win32")).toObject()
-		.value(QStringLiteral("version")).toString();
-	return version.isEmpty() ? QString::fromLatin1(minimum_studio_version) : normalized_version(version);
+    const Params params{{"app", "1"}, {"aid", "8311"}, {"from_aid", "8311"},
+        {"device_platform", "win"}, {"from_version", minimum_studio_version}, {"version_code", minimum_studio_version}};
+    const HttpResult response = session.request("GET", request_url(
+        "https://webcast.tiktokv.com/service/settings/v3/", encode_params(params)),
+        {{"Accept", "application/json"}}, {}, studio_user_agent(minimum_studio_version), 5000);
+    QString error;
+    const auto root = response_object(response, "LIVE Studio version check", &error);
+    const auto offer = root.value("data").toObject().value("settings").toObject().value("live_studio_upgrade_windows").toObject();
+    const auto version = offer.value("version").toString();
+    if (offer.value("enable") != true || !QRegularExpression("^[0-9]+\\.[0-9]+\\.[0-9]+$").match(version).hasMatch())
+        return {};
+    return normalized_version(version);
 }
 
 QString register_device(CurlSession &session, TikTokStudioAccountCredentials *account)
 {
-	account->live_studio_version = fetch_studio_version(session);
+	refresh_tiktok_studio_version(*account);
 	const QByteArray serial_alphabet("abcdefghijklmnopqrstuvwxyz0123456789");
 	const QString pc_serial = random_text(20, serial_alphabet);
 	const QString pc_uuid = QUuid::createUuid().toString(QUuid::WithoutBraces) + QLatin1Char('-') +
@@ -962,6 +963,27 @@ LiveSyncResult start_live_sync(TikTokStudioAccountCredentials account, const QSt
 
 } // namespace
 
+void refresh_tiktok_studio_version(TikTokStudioAccountCredentials &account)
+{
+    if (account.mobile) return;
+    static std::mutex mutex;
+    static QString cached = QString::fromLatin1(minimum_studio_version);
+    static qint64 nextCheck = 0;
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto now = QDateTime::currentSecsSinceEpoch();
+    if (now >= nextCheck && !tiktok_cancel_requested()) {
+        CurlSession anonymous;
+        try {
+            const auto found = fetch_studio_version(anonymous);
+            if (!found.isEmpty() && version_parts(found) > version_parts(cached)) cached = found;
+            nextCheck = now + (found.isEmpty() ? 60 : 15 * 60);
+        } catch (const std::exception&) { nextCheck = now + 60; }
+    }
+    // Preserve a newer previously discovered release during an outage.
+    const auto saved = normalized_version(account.live_studio_version);
+    account.live_studio_version = version_parts(saved) > version_parts(cached) ? saved : cached;
+}
+
 QString initialize_tiktok_account(TikTokStudioAccountCredentials &account)
 {
     static const auto initialized = curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -976,7 +998,7 @@ QString initialize_tiktok_account(TikTokStudioAccountCredentials &account)
             };
             if ((!account.device_id.isEmpty() || !account.install_id.isEmpty()) &&
                 (!validId(account.device_id) || !validId(account.install_id)))
-                return "Enter both valid Android IDs, or leave both blank for automatic setup.";
+                return "Enter both valid mobile IDs, or leave both blank for automatic setup.";
             account.device_profile = complete_mobile_device_profile(account.device_profile);
             account.device_profile["device_id"] = account.device_id;
             account.device_profile["install_id"] = account.install_id;
@@ -987,18 +1009,26 @@ QString initialize_tiktok_account(TikTokStudioAccountCredentials &account)
             CurlSession registration;
             QString error;
             const auto response = response_object(registration.request("POST", request.url.toEncoded(), request.headers,
-                request.body, mobile_user_agent(account.device_profile), 25000), "Android device setup", &error);
+                request.body, mobile_user_agent(account.device_profile), 25000), "Mobile device setup", &error);
             if (!error.isEmpty()) return error;
-            error = webcast_error(response, "Android device setup");
+            error = webcast_error(response, "Mobile device setup");
             if (!error.isEmpty()) return error;
             if (tiktok_cancel_requested()) return "TikTok request cancelled.";
-            const auto registered = parse_mobile_registration(response);
+            auto registered = parse_mobile_registration(response);
+            if (mobile_is_ios(account.device_profile)) {
+                auto registrationInfo = registered.value("registration").toObject();
+                registrationInfo["platform"] = "ios";
+                const auto data = response.contains("data") ? response.value("data").toObject() : response;
+                if (data.contains("device_token")) registrationInfo["device_token"] = data.value("device_token");
+                registered["registration"] = registrationInfo;
+            }
             for (auto it = registered.begin(); it != registered.end(); ++it) account.device_profile[it.key()] = it.value();
             account.device_id = registered.value("device_id").toString();
             account.install_id = registered.value("install_id").toString();
             return {};
         } catch (const std::exception& error) { return QString::fromUtf8(error.what()); }
     }
+    refresh_tiktok_studio_version(account);
     if (account.has_device()) return {};
     CurlSession session(account.cookie_jar);
     return register_device(session, &account);
@@ -1009,6 +1039,9 @@ TikTokStudioLive create_tiktok_live(TikTokStudioAccountCredentials account,
     const TikTokLiveSettings& settings)
 {
     if (!settings.Valid()) { *error = "Choose Off, Own brand, Third-party brand, or Both for content disclosure."; return {}; }
+    if (dual_layout && account.mobile && mobile_is_ios(account.device_profile)) {
+        *error = "iOS supports single-canvas LIVE only."; return {};
+    }
     if (dual_layout && account.mobile && account.device_profile.value("broadcast_type").toString("video") != "video") {
         *error = "Dual layout requires Camera LIVE on Android."; return {};
     }
@@ -1023,6 +1056,7 @@ TikTokStudioLive create_tiktok_live(TikTokStudioAccountCredentials account,
 
 TikTokDualAccess lookup_tiktok_dual_access(TikTokStudioAccountCredentials account)
 {
+    if (account.mobile && mobile_is_ios(account.device_profile)) return {false, "iOS dual layout has not been verified."};
     static const auto initialized = curl_global_init(CURL_GLOBAL_DEFAULT);
     if (initialized != CURLE_OK) return {std::nullopt, "Could not initialize TikTok networking."};
     if (!account.mobile) {

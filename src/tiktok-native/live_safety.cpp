@@ -96,7 +96,7 @@ void DesktopForAppeal(TikTokSafetyContext& context)
     account.device_profile = context.pcProfile;
     account.device_id = context.pcProfile.value("device_id").toString();
     account.install_id = context.pcProfile.value("install_id").toString();
-    account.live_studio_version = context.pcProfile.value("live_studio_version").toString("1.27.0");
+    account.live_studio_version = context.pcProfile.value("live_studio_version").toString("1.40.2");
     account.live_webcast_host.clear(); account.priority_region.clear(); account.region_checked = false;
     const auto error = initialize_tiktok_account(account);
     if (!error.isEmpty()) throw Failure{error};
