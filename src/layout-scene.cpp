@@ -53,12 +53,11 @@ bool LayoutScene::Create(const LayoutVideoConfig& config, QString* error)
     if (config.followCanvas) {
         borrowedCanvas_ = followsCanvas_ = true;
         canvas_ = obs_get_canvas_by_uuid(config.canvasUuid.c_str());
-        obs_video_info info{};
-        if (!ReadFollowCanvasVideo(canvas_, info)) { *error = obs_module_text("Dual.Error.CanvasMissing"); return false; }
-        if (info.output_width != static_cast<uint32_t>(config.width) || info.output_height != static_cast<uint32_t>(config.height)) {
-            *error = obs_module_text("Dual.Error.CanvasSize"); return false;
+        if (const auto problem = FollowCanvasVideoError(canvas_, config.width, config.height)) {
+            *error = obs_module_text(problem);
+            return false;
         }
-        outputWidth_ = info.output_width; outputHeight_ = info.output_height;
+        outputWidth_ = config.width; outputHeight_ = config.height;
         return true;
     }
     source_ = obs_get_source_by_uuid(config.sceneUuid.c_str());
@@ -121,10 +120,7 @@ bool LayoutScene::CreatePreview(const LayoutVideoConfig& config, QString* error)
 video_t* LayoutScene::Video() const { return canvas_ ? obs_canvas_get_video(canvas_) : nullptr; }
 void LayoutScene::Render() const { if (canvas_) obs_canvas_render(canvas_); }
 bool LayoutScene::SourceExists() const {
-    if (followsCanvas_) {
-        obs_video_info info{};
-        return ReadFollowCanvasVideo(canvas_, info) && info.output_width == outputWidth_ && info.output_height == outputHeight_;
-    }
+    if (followsCanvas_) return !FollowCanvasVideoError(canvas_, outputWidth_, outputHeight_);
     if (!source_ || obs_source_removed(source_)) return false;
     auto canvas = obs_source_get_canvas(source_);
     const bool available = canvas && !obs_canvas_removed(canvas);
@@ -134,12 +130,7 @@ bool LayoutScene::SourceExists() const {
 int LayoutScene::BaseWidth() const { obs_video_info info{}; return canvas_ && obs_canvas_get_video_info(canvas_, &info) ? static_cast<int>(info.base_width) : 0; }
 int LayoutScene::BaseHeight() const { obs_video_info info{}; return canvas_ && obs_canvas_get_video_info(canvas_, &info) ? static_cast<int>(info.base_height) : 0; }
 const char* LayoutScene::AvailabilityError() const {
-    if (followsCanvas_) {
-        obs_video_info info{};
-        if (!ReadFollowCanvasVideo(canvas_, info)) return "Dual.Error.CanvasMissing";
-        if (info.output_width != outputWidth_ || info.output_height != outputHeight_) return "Dual.Error.CanvasSize";
-        return nullptr;
-    }
+    if (followsCanvas_) return FollowCanvasVideoError(canvas_, outputWidth_, outputHeight_);
     return SourceExists() ? nullptr : "Dual.Error.SceneMissing";
 }
 

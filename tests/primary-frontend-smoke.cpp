@@ -70,6 +70,11 @@ void Tick() {
         provider->setCurrentIndex(1); stage = 2; return;
     }
     if (stage == 2) {
+        OBSCanvasAutoRelease mainCanvas = obs_get_main_canvas();
+        auto landscapeScene = settings->findChild<QComboBox*>("landscapeScene");
+        if (!Require(mainCanvas && landscapeScene && landscapeScene->findData(
+            QStringLiteral("canvas:") + QString::fromUtf8(obs_canvas_get_uuid(mainCanvas))) > 0,
+            "OBS main canvas follow option is missing from primary Video settings")) return;
         // File dialogs update the input via setText, not textEdited.
         auto method = settings->findChild<QComboBox*>("connectionMethod");
         method->setCurrentIndex(2);

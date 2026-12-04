@@ -1,4 +1,5 @@
 #include "primary-canvas.h"
+#include "canvas-source.h"
 #include "layout-scene.h"
 #include "generated-layout.h"
 #include <obs.hpp>
@@ -11,7 +12,7 @@ void RemoveReplacedPrimaryCanvases(const OutputTargetConfig& before, const Outpu
 {
     if (!remove) remove = [](obs_canvas_t* canvas) { obs_frontend_remove_canvas(canvas); };
     for (const auto* old : {&before.dualLayout.portrait, &before.dualLayout.landscape}) {
-        if (old->canvasUuid.empty() || old->canvasUuid == after.dualLayout.portrait.canvasUuid ||
+        if (old->followCanvas || old->canvasUuid.empty() || old->canvasUuid == after.dualLayout.portrait.canvasUuid ||
             old->canvasUuid == after.dualLayout.landscape.canvasUuid) continue;
         OBSSourceAutoRelease scene = obs_get_source_by_uuid(old->sceneUuid.c_str());
         OBSSourceAutoRelease input = GeneratedLayoutInput(scene);
@@ -41,6 +42,14 @@ bool PreparePrimaryCanvases(OutputTargetConfig& config, QString* error, PrimaryC
     if (!obs_get_video_info(&info)) { *error = "OBS video is unavailable."; return false; }
     for (size_t i = 0; i < 2; ++i) {
         const auto& layout = i == 0 ? config.dualLayout.portrait : config.dualLayout.landscape;
+        if (layout.followCanvas) {
+            OBSCanvasAutoRelease canvas = obs_get_canvas_by_uuid(layout.canvasUuid.c_str());
+            if (const auto problem = FollowCanvasVideoError(canvas, layout.width, layout.height)) {
+                *error = obs_module_text(problem);
+                return false;
+            }
+            continue;
+        }
         OBSSourceAutoRelease source = obs_get_source_by_uuid(layout.sceneUuid.c_str());
         if (!source || !obs_source_is_scene(source) || obs_source_removed(source)) { *error = obs_module_text("Dual.Error.SceneMissing"); return false; }
         sources[i] = source.Get();

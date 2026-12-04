@@ -798,8 +798,26 @@ static void CheckCanvasFollowing()
         && !widget.Validate(target), "A removed canvas remains selected, preserves its name and blocks Save");
     widget.Load(target.dualLayout); widget.Save(target.dualLayout);
     Check(target.dualLayout.portrait.canvasName == "Aitum Vertical", "Missing canvas name survives reload without accumulating labels");
+
+    catalog.liveCanvases.push_back({"vertical-canvas", "Aitum Vertical", 1080, 1920});
+    catalog.canvases.push_back({"vertical-canvas", "Aitum Vertical"});
+    catalog.scenes.push_back({"vertical-scene", "Fixed vertical scene", "vertical-canvas"});
     DualLayoutWidget primary(nullptr, [&] { return catalog; }); primary.SetAccess(true); primary.SetNativeCanvasMode(true);
-    Check(primary.findChild<QComboBox*>("portraitScene")->findData("canvas:main-canvas") < 0, "Primary Settings Stream offers only its existing scene inputs");
+    primary.Load(copy->targets.front()->dualLayout);
+    auto primaryScene = primary.findChild<QComboBox*>("portraitScene");
+    auto primaryCanvas = primary.findChild<QComboBox*>("portraitNativeCanvas");
+    Check(primaryScene->currentData() == "canvas:vertical-canvas" && primaryCanvas->isHidden() &&
+        primaryScene->findData("canvas:main-canvas") == 1 && primary.Validate(*copy->targets.front()),
+        "Primary settings reload and validate both live canvas selections");
+    primaryScene->setCurrentIndex(primaryScene->findData("vertical-scene"));
+    primaryScene->activated(primaryScene->currentIndex());
+    Check(!primaryCanvas->isHidden(), "The fixed-scene canvas control returns when a scene is selected");
+    primaryCanvas->setCurrentIndex(primaryCanvas->findData("vertical-canvas"));
+    primaryCanvas->activated(primaryCanvas->currentIndex());
+    primary.Save(target.dualLayout);
+    Check(target.dualLayout.portrait.sceneUuid == "vertical-scene" && !target.dualLayout.portrait.followCanvas &&
+        target.dualLayout.portrait.canvasUuid == "vertical-canvas" && target.dualLayout.landscape.followCanvas && primary.Validate(target),
+        "Selecting a native canvas by its fixed-scene control still selects the first scene on that canvas");
 }
 
 static void CheckSingleSceneDualSetup()

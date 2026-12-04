@@ -100,7 +100,7 @@ class SettingsBridge : public QObject {
         if (!host.busy()) {
             host.commit(next, enabled);
             config = next; saved = EncodePrimaryConfig(next); savedEnabled = enabled;
-            loading = true; connection->Load(config); connection->LayoutSettings()->SetNativeCanvasMode(true); loading = false;
+            loading = true; connection->Load(config); loading = false;
         }
         if (role == QDialogButtonBox::AcceptRole) dialog->close();
     }
@@ -154,7 +154,8 @@ public:
         }
         connection->SetLayoutPreview([this](const LayoutVideoConfig& value) { ShowLayoutPreview(value, dialog); });
         connection->LayoutSettings()->editEncoder = [this](const std::string& id, nlohmann::json& params, int& bitrate, bool audio) { return EditLayoutEncoder(dialog, id, params, bitrate, audio); };
-        connection->Load(config); connection->LayoutSettings()->SetNativeCanvasMode(true);
+        connection->LayoutSettings()->SetNativeCanvasMode(true);
+        connection->Load(config);
         connection->SetContentChangedCallback([this] { Changed(); });
         // File pickers, account import and QR login use setText(), which does
         // not emit textEdited. They must mark Apply dirty just like typing.

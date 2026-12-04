@@ -120,8 +120,7 @@ bool DualLayoutWidget::Validate(const OutputTargetConfig& config)
                 const auto canvas = std::find_if(catalog.liveCanvases.begin(), catalog.liveCanvases.end(), [&](const auto& item) {
                     return item.id == QString::fromStdString(v.canvasUuid);
                 });
-                if (nativeCanvasMode_) issue = {"Dual.Error.CanvasPrimary", portrait, InvalidField::Scene};
-                else if (canvas == catalog.liveCanvases.end()) issue = {"Dual.Error.CanvasMissing", portrait, InvalidField::Scene};
+                if (canvas == catalog.liveCanvases.end()) issue = {"Dual.Error.CanvasMissing", portrait, InvalidField::Scene};
                 else if (canvas->width != v.width || canvas->height != v.height) issue = {"Dual.Error.CanvasSize", portrait, InvalidField::Scene};
                 else if (!contains(catalog.videoEncoders, v.encoderId)) issue = {"Dual.Error.Encoder", portrait, InvalidField::Encoder};
                 else if (!contains(catalog.audioEncoders, LayoutAudio(config.dualLayout, portrait).encoderId)) issue = {"Dual.Error.Audio", portrait, InvalidField::AudioEncoder};
@@ -276,12 +275,18 @@ DualLayoutWidget::VideoFields DualLayoutWidget::AddVideo(const QString& prefix, 
     });
     QObject::connect(f.canvas, &QComboBox::activated, this, [this, prefix] {
         auto& fields = prefix == "portrait" ? portrait_ : landscape_;
-        OBSCanvasAutoRelease canvas = obs_get_canvas_by_uuid(fields.canvas->currentData().toString().toUtf8().constData());
+        const auto canvasId = fields.canvas->currentData().toString().toUtf8();
+        OBSCanvasAutoRelease canvas = obs_initialized() && !canvasId.isEmpty() ? obs_get_canvas_by_uuid(canvasId.constData()) : nullptr;
         obs_video_info info{};
         if (canvas && obs_canvas_get_video_info(canvas, &info)) { fields.width->setValue(info.output_width); fields.height->setValue(info.output_height); }
         fields.scene->setCurrentIndex(0);
         RefreshCatalog();
-        if (fields.scene->count() > 1) fields.scene->setCurrentIndex(1);
+        for (int i = 1; i < fields.scene->count(); ++i) {
+            if (fields.scene->itemData(i).toString().startsWith("canvas:")) continue;
+            fields.scene->setCurrentIndex(i);
+            break;
+        }
+        if (changed_) changed_();
     });
     return f;
 }
@@ -302,17 +307,17 @@ DualLayoutWidget::DualLayoutWidget(QWidget* parent, std::function<DualUiCatalog(
     auto settings = new QVBoxLayout(settings_);
     settings->setAlignment(Qt::AlignTop);
     settings->setContentsMargins(0, 0, 0, 0);
-    auto refresh = new QPushButton(obs_module_text("Dual.RefreshSources"), settings_);
-    refresh->setObjectName("refreshDualSources");
-    refresh->setAutoDefault(false);
-    settings->addWidget(refresh);
-    QObject::connect(refresh, &QPushButton::clicked, this, [this] { RefreshCatalog(); });
     videoSettings_ = new QWidget(settings_);
     videoSettings_->setObjectName("dualVideoSettings");
     auto videoLayout = new QVBoxLayout(videoSettings_);
     videoLayout->setContentsMargins(0, 0, 0, 0);
     videoError_ = new QLabel(videoSettings_); videoError_->setObjectName("dualVideoError");
     videoError_->setWordWrap(true); videoError_->setTextFormat(Qt::PlainText); videoError_->hide(); videoLayout->addWidget(videoError_);
+    auto refresh = new QPushButton(obs_module_text("Dual.RefreshSources"), videoSettings_);
+    refresh->setObjectName("refreshDualSources");
+    refresh->setAutoDefault(false);
+    videoLayout->addWidget(refresh, 0, Qt::AlignLeft);
+    QObject::connect(refresh, &QPushButton::clicked, this, [this] { RefreshCatalog(); if (changed_) changed_(); });
     auto columns = new QHBoxLayout;
     videoLayout->addLayout(columns);
     columns->setSpacing(20);
@@ -396,17 +401,18 @@ void DualLayoutWidget::RefreshCatalog()
     for (auto f : {&portrait_, &landscape_}) {
         Choices(f->canvas, catalog.canvases, true);
         f->canvas->setItemText(0, obs_module_text("Primary.NewCanvas"));
+        const auto sourceId = f->scene->currentData().toString();
+        const bool follows = sourceId.startsWith("canvas:");
+        if (follows) f->canvas->setCurrentIndex(0);
+        f->canvas->setVisible(nativeCanvasMode_ && !follows);
+        f->canvasLabel->setVisible(nativeCanvasMode_ && !follows);
         QVector<DualChoice> scenes;
-        if (!nativeCanvasMode_) {
-            for (const auto& canvas : catalog.liveCanvases)
-                scenes.push_back({"canvas:" + canvas.id, QString::fromUtf8(obs_module_text("Dual.CanvasSource")).arg(canvas.name)});
-        }
+        for (const auto& canvas : catalog.liveCanvases)
+            scenes.push_back({"canvas:" + canvas.id, QString::fromUtf8(obs_module_text("Dual.CanvasSource")).arg(canvas.name)});
         const auto selected = nativeCanvasMode_ ? f->canvas->currentData().toString() : QString();
         for (const auto& scene : catalog.scenes) if (selected.isEmpty() || scene.canvasId == selected) scenes.push_back(scene);
         Choices(f->scene, scenes, true);
         f->scene->setItemText(0, obs_module_text("Dual.SelectScene"));
-        const auto sourceId = f->scene->currentData().toString();
-        const bool follows = !nativeCanvasMode_ && sourceId.startsWith("canvas:");
         for (const auto& canvas : catalog.liveCanvases) {
             const auto index = f->scene->findData("canvas:" + canvas.id);
             if (index >= 0) f->scene->setItemData(index, canvas.name, Qt::UserRole + 2);
@@ -511,7 +517,6 @@ void DualLayoutWidget::Save(DualLayoutConfig& c) const
 bool DualLayoutWidget::Enabled() const { return mode_->currentData().toBool(); }
 void DualLayoutWidget::SetNativeCanvasMode(bool enabled) {
     nativeCanvasMode_ = enabled;
-    for (auto f : {&portrait_, &landscape_}) { f->canvas->setVisible(enabled); f->canvasLabel->setVisible(enabled); }
     RefreshCatalog();
 }
 void DualLayoutWidget::Visibility()

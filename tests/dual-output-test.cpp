@@ -963,6 +963,61 @@ static void PrimaryFixtures(const QString& cookiePath, obs_scene_t* portrait, ob
         if (!screenshots.isEmpty()) {
             for (int i = 0; i < 3; ++i) { tabs->setCurrentIndex(i); QApplication::processEvents(); dialog.grab().save(screenshots + "/primary-settings-" + QString::number(i) + ".png"); }
         }
+        {
+            OBSCanvasAutoRelease main = obs_get_main_canvas();
+            OBSSourceAutoRelease previous = obs_canvas_get_channel(main, 0);
+            OBSSourceAutoRelease transition = obs_source_create("test_fade", "Primary following fade", nullptr, nullptr);
+            Check(bool(transition), "Create the primary canvas transition");
+            obs_transition_set_size(transition, 320, 180);
+            obs_transition_set(transition, obs_scene_get_source(landscape));
+            obs_canvas_set_channel(main, 0, transition);
+            const auto followMain = QStringLiteral("canvas:") + QString::fromUtf8(obs_canvas_get_uuid(main));
+            const int followIndex = landscapeScene->findData(followMain);
+            Check(followIndex > 0, "Primary Video offers the live OBS main canvas");
+            tabs->setCurrentIndex(1);
+            landscapeScene->setCurrentIndex(followIndex);
+            landscapeScene->activated(followIndex);
+            Check(apply->isEnabled() && !dialog.findChild<QSpinBox*>("landscapeWidth")->isEnabled() &&
+                dialog.findChild<QPushButton*>("refreshDualSources")->isVisible(), "Following locks dimensions and enables Apply in primary Video");
+            const auto count = canvases.size();
+            apply->click();
+            OBSSourceAutoRelease program = obs_canvas_get_channel(main, 0);
+            Check(!apply->isEnabled() && canvases.size() == count && program == transition && saved.dualLayout.landscape.followCanvas &&
+                saved.dualLayout.landscape.sceneUuid.empty() && !saved.dualLayout.portrait.followCanvas,
+                "Primary Apply saves a mixed layout without creating a canvas or changing the followed program source");
+
+            const auto savedJson = EncodePrimaryConfig(saved);
+            auto restored = DecodePrimaryConfig(savedJson.c_str());
+            DualLayoutWidget restoredEditor;
+            restoredEditor.SetNativeCanvasMode(true);
+            restoredEditor.SetAccess(true);
+            restoredEditor.Load(restored.dualLayout);
+            Check(restoredEditor.findChild<QComboBox*>("landscapeScene")->currentData() == followMain && restoredEditor.Validate(restored),
+                "The reloaded primary profile restores the live selection and validates with its existing fixed scene");
+            restored.dualLayout.landscape.width += 2;
+            Check(!PreparePrimaryCanvases(restored, &error, create, remove) && error == obs_module_text("Dual.Error.CanvasSize"),
+                "Primary preparation rejects a stale canvas resolution");
+
+            OBSDataAutoRelease outputSettings = obs_data_create();
+            obs_data_set_string(outputSettings, "tiktok_config", savedJson.c_str());
+            OBSServiceAutoRelease service = obs_service_create(TikTokPrimaryServiceId, "primary live canvas fixture", outputSettings, nullptr);
+            OBSOutputAutoRelease output = obs_output_create(TikTokPrimaryOutputId, "primary live canvas fixture", nullptr, nullptr);
+            obs_output_set_service(output, service);
+            for (auto& sample : stats) sample.Reset();
+            Check(obs_output_start(output), "Start the native primary output with the saved mixed layout");
+            Until([&] { return obs_output_active(output) && stats[0].center > 50 && stats[1].center > 150; });
+            Check(stats[0].center < 90, "Primary fixed portrait stays red while the followed landscape starts green");
+            Check(obs_transition_start(transition, OBS_TRANSITION_MODE_AUTO, 1000, obs_scene_get_source(portrait)),
+                "Switch the main canvas scene through its transition");
+            Until([] { return stats[1].center > 90 && stats[1].center < 150; });
+            Until([] { return stats[1].center > 50 && stats[1].center < 90; });
+            Check(stats[0].center > 50 && stats[0].center < 90, "Primary landscape follows the transition while portrait stays on its fixed scene");
+            obs_output_stop(output);
+            Until([] { return !PrimaryTikTokBusy(); });
+            OBSSourceAutoRelease current = obs_canvas_get_channel(main, 0);
+            Check(current == transition && !obs_canvas_removed(main), "Starting and stopping primary output leaves the followed canvas in place");
+            obs_canvas_set_channel(main, 0, previous);
+        }
         auto provider = dialog.findChild<QComboBox*>("primaryStreamingProvider"); provider->setCurrentIndex(0);
         Check(dialog.findChild<QLineEdit*>("customServer")->text() == "rtmp://previous/live", "Switching back restores prior native server");
         apply->click(); Check(!enabled, "Switching away disables managed service");

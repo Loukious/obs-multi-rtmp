@@ -12,3 +12,11 @@ inline bool ReadFollowCanvasVideo(obs_canvas_t* canvas, obs_video_info& info)
         && obs_canvas_get_video_info(canvas, &info)
         && info.base_width && info.base_height && info.output_width && info.output_height;
 }
+
+inline const char* FollowCanvasVideoError(obs_canvas_t* canvas, uint32_t width, uint32_t height)
+{
+    obs_video_info info{};
+    if (!ReadFollowCanvasVideo(canvas, info)) return "Dual.Error.CanvasMissing";
+    if (info.output_width != width || info.output_height != height) return "Dual.Error.CanvasSize";
+    return nullptr;
+}
