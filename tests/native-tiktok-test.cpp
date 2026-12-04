@@ -504,13 +504,15 @@ void DualFixtures()
     account.rapidapi_key = "fixture"; account.device_id = "11"; account.install_id = "12";
     account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n";
     QJsonValue multi = true, allowed = true, used = false;
-    QJsonValue success = 0;
+    QJsonValue success = 0, thresholdStatus = 0, settingsStatus = 0, accessStatus = 0;
+    bool restrictionsEnabled = true, sourceExempt = false;
+    int settingsCalls = 0, accessCalls = 0;
     bool existing = false, created = false, lost = false;
     int creates = 0;
     QJsonObject room{{"id_str", "9001"}, {"stream_id_str", "9002"}, {"owner_user_id_str", "9003"},
         {"stream_url", QJsonObject{{"rtmp_push_url", "rtmp://fixture/live/portrait"}}},
         {"multi_stream_url", QJsonObject{{"rtmp_push_url", "rtmp://fixture/live/landscape"}}}};
-    tiktok_http_fixture = [&](const QByteArray&, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) -> TikTokHttpFixtureResponse {
+    tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) -> TikTokHttpFixtureResponse {
         const auto path = url.path();
         if (path == "/get_domains/v4/") return {200, "{}"};
         if (path == "/webcast/game/basic/region_check/") return {200, R"({"status_code":0,"data":{"priority_region":"gb"}})"};
@@ -520,7 +522,17 @@ void DualFixtures()
             return {200, Json({{"status_code", success}, {"data", QJsonObject{{"allow_multi_stream", multi}}}})};
         }
         if (path == "/webcast/anchor_tool/threshold/check/")
-            return {200, Json({{"status_code", 0}, {"data", QJsonObject{{"allowed", allowed}, {"dual_canvas_used", used}, {"days_to_reach", 3}}}})};
+            return {200, Json({{"status_code", thresholdStatus}, {"data", QJsonObject{{"allowed", allowed}, {"dual_canvas_used", used}, {"days_to_reach", 3}}}})};
+        if (path == "/webcast/game/studio/setting/") {
+            ++settingsCalls;
+            return {200, Json({{"status_code", settingsStatus}, {"data", QJsonObject{{"sensitive_restricted_config", QJsonObject{{"enable", restrictionsEnabled}}}}}})};
+        }
+        if (path == "/webcast/game/basic/list_check/") {
+            ++accessCalls;
+            Check(method == "POST" && QJsonDocument::fromJson(body).object().value("item_name").toArray() == QJsonArray{"source_access_whitelist"},
+                "Source exemption lookup posts the Studio JSON item list");
+            return {200, Json({{"status_code", accessStatus}, {"data", QJsonObject{{"in_list", QJsonObject{{"source_access_whitelist", sourceExempt}}}}}})};
+        }
         if (path == "/webcast/room/continue/") return {200, Json({{"data", (existing || created) ? QJsonObject{{"room", room}} : QJsonObject{}}})};
         if (path == "/webcast/room/create/") {
             ++creates; created = true;
@@ -541,6 +553,33 @@ void DualFixtures()
     success = 0;
     allowed = false; Check(lookup_tiktok_dual_access(account).available == false && check_tiktok_dual_access(account).contains("25 minutes") &&
         check_tiktok_dual_access(account).contains("48 hours"), "Locked access explains remaining 25-minute sessions and validation delay like the original app");
+    restrictionsEnabled = false;
+    const auto previousAccessCalls = accessCalls;
+    Check(lookup_tiktok_dual_access(account).available == true, "Studio disabling sensitive restrictions removes the threshold lock");
+    Check(accessCalls == previousAccessCalls, "Disabled restrictions need no source exemption request");
+    multi = false;
+    Check(lookup_tiktok_dual_access(account).available == false, "Disabled restrictions cannot override negative scene permission");
+    multi = true; restrictionsEnabled = true; sourceExempt = true;
+    Check(lookup_tiktok_dual_access(account).available == true, "Source access exemption removes desktop threshold lock");
+    accessStatus = 5;
+    Check(lookup_tiktok_dual_access(account).available == false, "Failed exemption response cannot grant access");
+    restrictionsEnabled = false; settingsStatus = 5;
+    Check(lookup_tiktok_dual_access(account).available == false, "Failed settings response cannot disable the lock");
+    settingsStatus = 0; accessStatus = 0; sourceExempt = false;
+    account.mobile = true;
+    const auto previousSettingsCalls = settingsCalls;
+    Check(lookup_tiktok_dual_access(account).available == false, "Android does not inherit desktop settings exemptions");
+    Check(settingsCalls == previousSettingsCalls, "Android does not request Studio settings");
+    account.mobile = false; restrictionsEnabled = true;
+    allowed = QJsonValue(QJsonValue::Null);
+    Check(lookup_tiktok_dual_access(account).available == true, "Absent desktop threshold flags default to no added lock");
+    account.mobile = true;
+    Check(lookup_tiktok_dual_access(account).available == false, "Missing Android threshold flag does not unlock dual");
+    account.mobile = false; allowed = false; thresholdStatus = 5;
+    Check(lookup_tiktok_dual_access(account).available == true, "Failed desktop threshold lookup adds no restriction");
+    account.mobile = true;
+    Check(!lookup_tiktok_dual_access(account).available.has_value(), "Failed Android threshold lookup stays unknown");
+    account.mobile = false; thresholdStatus = 0;
     used = true; Check(check_tiktok_dual_access(account).isEmpty(), "Prior dual access accepted");
     multi = "false"; Check(!check_tiktok_dual_access(account).isEmpty(), "String false never enables dual access");
     multi = "unknown"; Check(check_tiktok_dual_access(account).contains("verify"), "Malformed eligibility stays unknown");

@@ -1062,15 +1062,32 @@ TikTokDualAccess lookup_tiktok_dual_access(TikTokStudioAccountCredentials accoun
         if (!*multi) return {false, QStringLiteral("Dual layout is not unlocked for this TikTok account.")};
         const auto threshold = signed_request(session, account, "GET", "https://" + host + "/webcast/anchor_tool/threshold/check/", studio_params(account));
         detail = threshold.error.isEmpty() ? webcast_error(threshold.object, "Dual layout") : threshold.error;
-        if (!detail.isEmpty()) {
-            if (!threshold.retryable) return {std::nullopt, detail};
-            if (firstError.isEmpty()) firstError = detail;
-            continue;
-        }
-        const auto t = threshold.object.value("data").toObject();
+        const bool thresholdSuccess = detail.isEmpty() && threshold.object.value("status_code").toVariant().toString() == "0";
+        const auto t = thresholdSuccess ? threshold.object.value("data").toObject() : QJsonObject{};
         const auto allowed = flag(t.value("allowed")), used = flag(t.value("dual_canvas_used"));
-        if (threshold.object.value("status_code").toVariant().toString() != "0" || (!allowed && !used)) continue;
-        if (*multi && (allowed.value_or(false) || used.value_or(false))) return {true, {}};
+        if (!account.mobile) {
+            // Studio defaults absent threshold flags to true and treats a
+            // failed optional threshold lookup as adding no restriction.
+            if (!thresholdSuccess || allowed.value_or(true) || used.value_or(true)) return {true, {}};
+            const auto settings = signed_request(session, account, "GET", "https://" + host + "/webcast/game/studio/setting/", studio_params(account));
+            if (settings.error.isEmpty() && settings.object.value("status_code").toVariant().toString() == "0") {
+                const auto enable = settings.object.value("data").toObject().value("sensitive_restricted_config").toObject().value("enable");
+                if (flag(enable) == false) return {true, {}};
+            }
+            const QByteArray body = QJsonDocument(QJsonObject{{"item_name", QJsonArray{"source_access_whitelist"}}}).toJson(QJsonDocument::Compact);
+            const auto access = signed_request(session, account, "POST", "https://" + host + "/webcast/game/basic/list_check/", studio_params(account), body, "application/json");
+            if (access.error.isEmpty() && access.object.value("status_code").toVariant().toString() == "0" &&
+                flag(access.object.value("data").toObject().value("in_list").toObject().value("source_access_whitelist")).value_or(false)) return {true, {}};
+        } else {
+            // Android retains its strict, independently verified unlock gate.
+            if (!detail.isEmpty()) {
+                if (!threshold.retryable) return {std::nullopt, detail};
+                if (firstError.isEmpty()) firstError = detail;
+                continue;
+            }
+            if (!thresholdSuccess || (!allowed && !used)) continue;
+            if (allowed.value_or(false) || used.value_or(false)) return {true, {}};
+        }
         const int days = t.value("days_to_reach").toVariant().toInt();
         if (*multi && days > 0) return {false, QString("Dual layout is locked by the new-user restriction. Go LIVE %1 more time(s) for 25 minutes each on LIVE Studio. Validation may take up to 48 hours.").arg(days)};
         return {false, QStringLiteral("Dual layout is not unlocked for this TikTok account.")};
