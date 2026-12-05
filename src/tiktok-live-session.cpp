@@ -1,3 +1,4 @@
+#include "tiktok-mobile-output.h"
 // Native OBS packet integration adapted from TikTok Live OBS (GPL-3.0-only).
 // See data/licenses/tiktok-live-obs.txt for attribution and source revision.
 #include "tiktok-live-session.h"
@@ -82,6 +83,7 @@ struct TikTokLiveSession::State {
     TikTokStudioLive live;
     HostedSigningServiceConfig signer;
     FrameSignInput frameInput;
+    QByteArray startupMetadata;
     struct Feed {
         State* owner;
         std::unique_ptr<SignedSeiSession> metadata;
@@ -239,7 +241,19 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
             s.frameInput.uid = s.live.owner_user_id;
             s.frameInput.room_id = s.live.room_id;
             SignedSeiConfig sei{s.frameInput.aid, s.frameInput.uid, s.frameInput.device_id, s.frameInput.room_id, account.mobile};
-            auto batch = FrameSignClient::fetch_batch(s.signer, s.frameInput, QDateTime::currentSecsSinceEpoch(), 300, 1, &s.cancelled);
+            s.frameInput.signed_index->store(1);
+            const auto signingMs = QDateTime::currentMSecsSinceEpoch();
+            s.startupMetadata.clear();
+            if (account.mobile) {
+                auto startupInput = s.frameInput;
+                startupInput.frame_type = "1";
+                const auto startup = FrameSignClient::fetch_batch(s.signer, startupInput, signingMs / 1000, 1, 1, &s.cancelled, signingMs);
+                if (!startup.valid()) { s.Fail(startup.error); return; }
+                const auto result = startup.signatures.first();
+                if (result.frame_type != "1") { s.Fail("The signer returned invalid mobile startup metadata."); return; }
+                s.startupMetadata = result.compact_json();
+            }
+            auto batch = FrameSignClient::fetch_batch(s.signer, s.frameInput, signingMs / 1000, 300, 1, &s.cancelled, signingMs);
             if (!batch.valid()) { s.Fail(batch.error); return; }
             for (auto output : outputs) {
                 auto feed = std::make_unique<State::Feed>();
@@ -265,6 +279,12 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
         s.error = obs_module_text("Dual.Cancelled"); s.failed = true;
     }
     if (s.failed) { Stop(); return false; }
+    for (const auto &feed : s.feeds) {
+        auto *settings = obs_output_get_settings(feed->output);
+        obs_data_set_string(settings, TikTokStartupMetadataSetting, s.startupMetadata.constData());
+        obs_output_update(feed->output, settings);
+        obs_data_release(settings);
+    }
     if (config.monitorTikTokViolations) {
         auto context = MakeTikTokSafetyContext(config);
         context.account = s.live.account; context.userId = s.live.owner_user_id;
@@ -286,10 +306,11 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
     s.signatures = std::thread([&s] {
         qint64 nextMobile = QDateTime::currentSecsSinceEpoch() + 15;
         while (!s.Wait(1)) {
-            const auto now = QDateTime::currentSecsSinceEpoch();
+            const auto signingMs = QDateTime::currentMSecsSinceEpoch();
+            const auto now = signingMs / 1000;
             if (s.frameInput.mobile ? now < nextMobile : s.feeds.front()->metadata->cache_last_timestamp() > now + 60) continue;
             try {
-                const auto batch = FrameSignClient::fetch_batch(s.signer, s.frameInput, now, 300, 1, &s.cancelled);
+                const auto batch = FrameSignClient::fetch_batch(s.signer, s.frameInput, now, 300, 1, &s.cancelled, signingMs);
                 if (batch.valid()) {
                     for (const auto& feed : s.feeds) feed->metadata->merge_signatures(batch.signatures);
                     nextMobile = QDateTime::currentSecsSinceEpoch() + 15;

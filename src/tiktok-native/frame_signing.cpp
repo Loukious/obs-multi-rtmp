@@ -209,7 +209,7 @@ QByteArray FrameSignResult::compact_json() const
 
 FrameSignBatch FrameSignClient::fetch_batch(const HostedSigningServiceConfig &service, const FrameSignInput &input,
 	qint64 start_timestamp_seconds, int duration_seconds, int step_seconds,
-	const std::atomic_bool *cancelled)
+	const std::atomic_bool *cancelled, qint64 signing_timestamp_ms)
 {
 	FrameSignBatch batch;
 	if (!service.valid()) {
@@ -223,7 +223,7 @@ FrameSignBatch FrameSignClient::fetch_batch(const HostedSigningServiceConfig &se
 	path += input.mobile ? QStringLiteral("framesign") : QStringLiteral("framesign/batch");
 	endpoint.setPath(path);
 
-	const QJsonObject sign_input{
+	QJsonObject sign_input{
 		{QStringLiteral("aid"), input.aid},
 		{QStringLiteral("uid"), input.uid},
 		{QStringLiteral("did"), input.device_id},
@@ -231,6 +231,27 @@ FrameSignBatch FrameSignClient::fetch_batch(const HostedSigningServiceConfig &se
 		{QStringLiteral("frametype"), input.frame_type},
 		{QStringLiteral("timestamp"), QString::number(start_timestamp_seconds)},
 	};
+    if (input.mobile) {
+        if (!input.signed_index || start_timestamp_seconds < 0 ||
+            start_timestamp_seconds > std::numeric_limits<qint64>::max() / 1000) {
+            batch.error = "Invalid mobile frame-signing timestamp or index state.";
+            return batch;
+        }
+        const qint64 timestampMs = signing_timestamp_ms >= 0 ? signing_timestamp_ms : start_timestamp_seconds * 1000;
+        qint64 timestamp = timestampMs;
+        if (input.mobile_implementation == "ios") {
+            // Match iOS %.0f (nearest second, ties to even). Android retains ms.
+            timestamp = timestampMs / 1000;
+            const auto remainder = timestampMs % 1000;
+            if (remainder > 500 || (remainder == 500 && timestamp % 2)) ++timestamp;
+        }
+        sign_input["timestamp"] = QString::number(timestamp);
+        if (input.frame_type == "1") {
+            if (input.mobile_implementation == "ios") sign_input["index"] = "0";
+        } else {
+            sign_input["index"] = QString::number(input.signed_index->fetch_add(1));
+        }
+    }
 	QJsonObject request{
 		{QStringLiteral("payload"), sign_input},
 		{QStringLiteral("start_timestamp"), start_timestamp_seconds},
@@ -301,7 +322,7 @@ FrameSignBatch FrameSignClient::parse_batch_response(const QByteArray &body, lon
 		const QJsonObject item = value.toObject();
 		const qint64 timestamp = normalized_timestamp(item);
 		const FrameSignResult result = normalized_result(item, input);
-		if (timestamp > 0 && result.valid() && (!input.mobile || result.sign_version == "2.0"))
+		if (timestamp > 0 && result.valid() && (!input.mobile || (result.sign_version == "2.0" && result.frame_type == input.frame_type)))
 			batch.signatures.insert(timestamp, result);
 	}
 	if (batch.signatures.isEmpty())

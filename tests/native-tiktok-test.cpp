@@ -410,6 +410,72 @@ void IOSFixtures()
     Check(initialize_tiktok_account(registering).isEmpty() && registering.device_profile == saved && registrations == 1, "Saved iOS installation is reused without registering again");
 }
 
+void MobileFrameInputFixtures()
+{
+    HostedSigningServiceConfig service; service.api_key = "fixture";
+    FrameSignInput android; android.mobile = true; android.aid = "1233";
+    android.uid = "1"; android.device_id = "2"; android.room_id = "3";
+    QJsonObject sent;
+    bool fail = false;
+    int calls = 0;
+    tiktok_http_fixture = [&](const QByteArray&, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) {
+        ++calls;
+        Check(url.path() == "/framesign" || url.path() == "/framesign/batch", "Frame input tests only call existing signing routes");
+        sent = QJsonDocument::fromJson(body).object();
+        if (fail) return TikTokHttpFixtureResponse{503, "{}"};
+        return TikTokHttpFixtureResponse{200, Json({{"signResult", QJsonObject{
+            {"frametype", sent.value("payload").toObject().value("frametype")}, {"lid", "1877999593"},
+            {"signinfo", "fixture"}, {"signvalue", "fixture"}, {"signversion", "2.0"}}}})};
+    };
+    auto batch = FrameSignClient::fetch_batch(service, android, 1700000000, 300, 1, nullptr, 1700000000123);
+    auto payload = sent.value("payload").toObject();
+    Check(batch.valid() && payload.value("timestamp") == "1700000000123" && payload.value("index") == "1",
+        "Android signs exact Unix milliseconds and initial SDK index 1");
+    Check(batch.first_timestamp() == 1700000000, "Mobile cache slots stay in seconds despite Android's signed millisecond field");
+    auto copy = android;
+    FrameSignClient::fetch_batch(service, copy, 1700000030, 300, 1, nullptr, 1700000030456);
+    payload = sent.value("payload").toObject();
+    Check(payload.value("timestamp") == "1700000030456" && payload.value("index") == "2", "Copies of a room's signing input share its request counter");
+    fail = true;
+    Check(!FrameSignClient::fetch_batch(service, android, 1700000060).valid(), "Signer failures remain errors");
+    Check(sent.value("payload").toObject().value("index") == "3", "Failed signing attempts consume their mobile index");
+    fail = false;
+    FrameSignClient::fetch_batch(service, android, 1700000090);
+    Check(sent.value("payload").toObject().value("index") == "4", "Retries cannot reuse a previously submitted index");
+    FrameSignInput fresh; fresh.mobile = true;
+    FrameSignClient::fetch_batch(service, fresh, 1700000000);
+    Check(sent.value("payload").toObject().value("index") == "1", "A new room starts with its own SDK counter");
+    FrameSignInput ios; ios.mobile = true; ios.mobile_implementation = "ios";
+    const QList<QPair<qint64, QString>> cases{{1700000000123, "1700000000"}, {1700000000789, "1700000001"},
+        {1700000000500, "1700000000"}, {1700000001500, "1700000002"}};
+    int index = 0;
+    for (const auto& [ms, expected] : cases) {
+        FrameSignClient::fetch_batch(service, ios, ms / 1000, 300, 1, nullptr, ms);
+        payload = sent.value("payload").toObject();
+        Check(sent.value("implementation") == "ios" && payload.value("timestamp") == expected &&
+            payload.value("index") == QString::number(++index), "iOS retains rounded Unix seconds and increments the signed index");
+    }
+    for (auto input : {android, ios}) {
+        const auto counter = input.signed_index->load();
+        input.frame_type = "1";
+        const auto startup = FrameSignClient::fetch_batch(service, input, 1700000000, 1, 1, nullptr, 1700000000789);
+        const auto payload = sent.value("payload").toObject();
+        Check(startup.valid() && startup.signatures.first().frame_type == "1", "Startup requests a separate type-1 signature");
+        Check(input.signed_index->load() == counter, "Startup never consumes a periodic signed index");
+        Check(input.mobile_implementation == "ios" ? payload.value("index") == "0" : !payload.contains("index"),
+            "iOS startup uses index zero; Android startup omits the periodic index");
+    }
+    FrameSignInput pc; pc.uid = "1"; pc.device_id = "2"; pc.room_id = "3";
+    FrameSignClient::fetch_batch(service, pc, 1700000000, 300, 1, nullptr, 1700000000789);
+    const QJsonObject expected{{"aid", "8311"}, {"uid", "1"}, {"did", "2"}, {"roomid", "3"},
+        {"frametype", "2"}, {"timestamp", "1700000000"}};
+    Check(sent.value("payload").toObject() == expected && !sent.contains("implementation"), "Desktop's six-field payload remains unchanged");
+    Check(pc.signed_index->load() == 1, "Desktop signing does not consume a mobile counter");
+    const auto before = calls;
+    android.signed_index.reset();
+    Check(!FrameSignClient::fetch_batch(service, android, 1700000000).valid() && calls == before, "Invalid mobile counter state fails before a signing request");
+}
+
 void SigningFixtures()
 {
     HostedSigningServiceConfig service;
@@ -1049,6 +1115,7 @@ int main(int argc, char **argv)
             LiveFixtures(mobile, false, true);
         }
         IOSFixtures();
+        MobileFrameInputFixtures();
         SigningFixtures();
         QuotaFixtures();
         LiveSafetyFixtures();

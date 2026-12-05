@@ -1,4 +1,5 @@
-﻿#include "pch.h"
+﻿#include "tiktok-mobile-output.h"
+#include "pch.h"
 
 #include <list>
 #include <regex>
@@ -626,6 +627,7 @@ bool obs_module_load()
         SetRapidApiQuotaDirectory(QString::fromUtf8(quotaDirectory));
         bfree(quotaDirectory);
     }
+    RegisterTikTokMobileOutput();
     RegisterPrimaryTikTokOutput();
     InstallPrimaryTikTokFrontend();
     QMetaObject::invokeMethod(mainwin, []() {

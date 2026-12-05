@@ -1,3 +1,4 @@
+#include "tiktok-mobile-output.h"
 #include "primary-output.h"
 #include "dual-output-session.h"
 #include "connection-settings.h"
@@ -121,7 +122,7 @@ public:
 
     bool StartSingle() {
         OBSDataAutoRelease outputSettings = obs_output_get_settings(hold);
-        child = OBSOutputAutoRelease(obs_output_create("rtmp_output", "TikTok primary transport", outputSettings, nullptr)).Get();
+        child = OBSOutputAutoRelease(obs_output_create(config.connectionMethod == ConnectionMethod::TikTokLiveStudio && config.tiktokClient != "pc" ? TikTokMobileOutputId : "rtmp_output", "TikTok primary transport", outputSettings, nullptr)).Get();
         childService = OBSServiceAutoRelease(obs_service_create("rtmp_custom", "TikTok primary transport", nullptr, nullptr)).Get();
         if (!child || !childService) { error = "Could not create the TikTok transport."; return false; }
         auto video = obs_output_get_video_encoder(hold), audio = obs_output_get_audio_encoder(hold, 0);

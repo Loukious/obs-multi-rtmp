@@ -11,6 +11,7 @@
 #include <QJsonObject>
 
 #include <atomic>
+#include <memory>
 
 struct FrameSignInput {
 	QString aid = QStringLiteral("8311");
@@ -22,6 +23,9 @@ struct FrameSignInput {
 	bool mobile = false;
 	QJsonObject sdk_context;
 	QString mobile_implementation = QStringLiteral("mobile");
+    // Per-room SDK request index, independent of the outer video SEI index.
+    // Copies share the counter so concurrent/retried requests cannot reuse it.
+    std::shared_ptr<std::atomic<qint64>> signed_index = std::make_shared<std::atomic<qint64>>(1);
 };
 
 struct FrameSignResult {
@@ -51,7 +55,7 @@ class FrameSignClient final {
 public:
 	static FrameSignBatch fetch_batch(const HostedSigningServiceConfig &service, const FrameSignInput &input,
 		qint64 start_timestamp_seconds, int duration_seconds = 300, int step_seconds = 1,
-		const std::atomic_bool *cancelled = nullptr);
+		const std::atomic_bool *cancelled = nullptr, qint64 signing_timestamp_ms = -1);
 	static FrameSignBatch parse_batch_response(const QByteArray &body, long http_status,
 		const FrameSignInput &input);
 };

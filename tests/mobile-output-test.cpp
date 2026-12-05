@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Offline integration: real libobs capture lifecycle and real FFmpeg FLV muxing.
+#include "tiktok-mobile-output.h"
+#include <obs.hpp>
+#include <obs-module.h>
+#include <QApplication>
+#include <QTemporaryDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QThread>
+#include <QElapsedTimer>
+#include <Windows.h>
+#include <atomic>
+#include <iostream>
+#include <stdexcept>
+
+static void Check(bool ok, const char *why) { if (!ok) throw std::runtime_error(why); }
+static const char *Name(void *) { return "Offline mobile fixture"; }
+static void RegisterCodecs()
+{
+    obs_encoder_info video{};
+    video.id = "mobile_test_h264"; video.type = OBS_ENCODER_VIDEO; video.codec = "h264";
+    video.get_name = Name;
+    video.create = [](obs_data_t *, obs_encoder_t *encoder) -> void * { return encoder; };
+    video.destroy = [](void *) {};
+    video.get_video_info = [](void *, video_scale_info *i) { i->format = VIDEO_FORMAT_I420; };
+    video.get_extra_data = [](void *, uint8_t **data, size_t *size) {
+        static auto extra = QByteArray::fromHex("0142c00dffe100186742c00ddc1419f9f0110000030001000003003c8f142b8001000468ce0fc8");
+        *data = reinterpret_cast<uint8_t *>(extra.data()); *size = extra.size(); return true;
+    };
+    video.encode = [](void *, encoder_frame *frame, encoder_packet *packet, bool *received) {
+        // Synthetic black 320x180 IDR slices, generated offline with libx264.
+        static auto data = QByteArray::fromHex("000000016588843a2628000902c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75e0000000016502888843a2628000902c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75e000000016501422210e898a000240b272727272727272727272727272727272727275d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d780");
+        packet->data = reinterpret_cast<uint8_t *>(data.data()); packet->size = data.size();
+        packet->pts = packet->dts = frame->pts; packet->type = OBS_ENCODER_VIDEO;
+        packet->keyframe = true; *received = true; return true;
+    };
+    obs_register_encoder(&video);
+    obs_encoder_info audio{};
+    audio.id = "mobile_test_aac"; audio.type = OBS_ENCODER_AUDIO; audio.codec = "aac";
+    audio.get_name = Name; audio.create = video.create; audio.destroy = video.destroy;
+    audio.get_frame_size = [](void *) -> size_t { return 1024; };
+    audio.get_audio_info = [](void *, audio_convert_info *i) { i->format = AUDIO_FORMAT_FLOAT_PLANAR; };
+    audio.get_extra_data = [](void *, uint8_t **data, size_t *size) {
+        static uint8_t extra[]{0x11, 0x90, 0x56, 0xe5, 0}; *data = extra; *size = sizeof(extra); return true;
+    };
+    audio.encode = [](void *, encoder_frame *frame, encoder_packet *packet, bool *received) {
+        static auto data = QByteArray::fromHex("de02004c61766336322e32382e31303200422008c11838");
+        packet->data = reinterpret_cast<uint8_t *>(data.data()); packet->size = data.size();
+        packet->pts = packet->dts = frame->pts; packet->type = OBS_ENCODER_AUDIO;
+        *received = true; return true;
+    };
+    obs_register_encoder(&audio);
+    obs_service_info service{}; service.id = "mobile_test_service"; service.get_name = Name;
+    service.create = [](obs_data_t *settings, obs_service_t *) -> void * { obs_data_addref(settings); return settings; };
+    service.destroy = [](void *data) { obs_data_release(static_cast<obs_data_t *>(data)); };
+    service.get_connect_info = [](void *data, uint32_t type) {
+        return obs_data_get_string(static_cast<obs_data_t *>(data), type == OBS_SERVICE_CONNECT_INFO_SERVER_URL ? "server" : "key");
+    };
+    service.get_protocol = [](void *) { return "RTMP"; };
+    obs_register_service(&service);
+}
+
+int main(int argc, char **argv)
+{
+    QApplication app(argc, argv);
+    try {
+        Check(argc > 1, "OBS data directory required");
+#pragma warning(suppress: 4996)
+        obs_add_data_path((QByteArray(argv[1]) + '/').constData());
+        Check(obs_startup("en-US", nullptr, nullptr), "OBS startup failed");
+        wchar_t modulePath[32768]{};
+        GetModuleFileNameW(GetModuleHandleW(L"obs.dll"), modulePath, 32768);
+        const auto graphics = (QFileInfo(QString::fromWCharArray(modulePath)).absolutePath() + "/libobs-d3d11.dll").toUtf8();
+        obs_video_info video{}; video.graphics_module = graphics.constData(); video.fps_num = 30000; video.fps_den = 1001;
+        video.base_width = video.output_width = 320; video.base_height = video.output_height = 180;
+        video.output_format = VIDEO_FORMAT_NV12; video.colorspace = VIDEO_CS_709; video.range = VIDEO_RANGE_PARTIAL;
+        video.gpu_conversion = true; video.scale_type = OBS_SCALE_BICUBIC;
+        Check(obs_reset_video(&video) == OBS_VIDEO_SUCCESS, "Video initialization failed");
+        obs_audio_info audio{48000, SPEAKERS_STEREO}; Check(obs_reset_audio(&audio), "Audio initialization failed");
+        RegisterCodecs(); RegisterTikTokMobileOutput();
+        {
+            QTemporaryDir temp; Check(temp.isValid(), "Temporary folder failed");
+            OBSDataAutoRelease settings = obs_data_create();
+            const QByteArray startup = R"({"frametype":"1","lid":"1","signinfo":"fixture","signvalue":"fixture","signversion":"2.0"})";
+            obs_data_set_string(settings, TikTokStartupMetadataSetting, startup.constData());
+            OBSOutputAutoRelease output = obs_output_create(TikTokMobileOutputId, "mobile test", settings, nullptr);
+            OBSDataAutoRelease serviceSettings = obs_data_create();
+            obs_data_set_string(serviceSettings, "server", argc > 2 ? argv[2] : temp.path().toUtf8().constData());
+            obs_data_set_string(serviceSettings, "key", "mobile.flv");
+            OBSServiceAutoRelease service = obs_service_create("mobile_test_service", "test", serviceSettings, nullptr);
+            OBSEncoder v = obs_video_encoder_create("mobile_test_h264", "video", nullptr, nullptr);
+            OBSEncoder a = obs_audio_encoder_create("mobile_test_aac", "audio", nullptr, 0, nullptr);
+            obs_encoder_set_video(v, obs_get_video()); obs_encoder_set_audio(a, obs_get_audio());
+            obs_output_set_video_encoder(output, v); obs_output_set_audio_encoder(output, a, 0); obs_output_set_service(output, service);
+            obs_output_set_reconnect_settings(output, 0, 0);
+            std::atomic_bool stopped{false};
+            signal_handler_connect(obs_output_get_signal_handler(output), "stop", [](void *p, calldata_t *) {
+                *static_cast<std::atomic_bool *>(p) = true;
+            }, &stopped);
+            // Restart the same output to exercise worker cleanup and fresh FLV headers.
+            for (int attempt = 0; attempt < (argc > 2 ? 1 : 2); ++attempt) {
+                stopped = false;
+                Check(obs_output_start(output), "Mobile output did not start");
+                QElapsedTimer timer; timer.start();
+                while (obs_output_get_total_bytes(output) < 4096 && !stopped && timer.elapsed() < 5000) {
+                    app.processEvents(); QThread::msleep(10);
+                }
+                Check(!stopped && obs_output_get_total_bytes(output) >= 4096, "Mobile output did not mux video packets");
+                if (argc > 2) { QThread::msleep(1200); app.processEvents(); }
+                obs_output_stop(output);
+                while (!stopped && timer.elapsed() < 7000) { app.processEvents(); QThread::msleep(10); }
+                Check(stopped, "Mobile output did not stop promptly");
+                if (argc > 2) continue;  // caller checks metadata captured by the local RTMP receiver
+                QFile file(temp.filePath("mobile.flv")); Check(file.open(QIODevice::ReadOnly), "FLV fixture not written");
+                const auto bytes = file.readAll();
+                Check(bytes.startsWith("FLV"), "Invalid FLV output");
+                Check(bytes.size() > 24 && static_cast<uint8_t>(bytes[13]) == 18, "Missing FLV script metadata tag");
+                const auto scriptSize = (static_cast<uint8_t>(bytes[14]) << 16) |
+                    (static_cast<uint8_t>(bytes[15]) << 8) | static_cast<uint8_t>(bytes[16]);
+                const auto metadata = bytes.mid(24, scriptSize);
+                Check(metadata.contains("onMetaData") && metadata.contains("signResult") && metadata.contains(startup),
+                    "Type-1 signature missing from real muxer metadata");
+                bool sawAudio = false;
+                int previousVideoMs = -1, videoFrames = 0;
+                for (qsizetype pos = 13; pos + 15 <= bytes.size();) {
+                    const auto size = (static_cast<uint8_t>(bytes[pos + 1]) << 16) |
+                        (static_cast<uint8_t>(bytes[pos + 2]) << 8) | static_cast<uint8_t>(bytes[pos + 3]);
+                    if (pos + 15 + size > bytes.size()) break;
+                    if (size > 1 && bytes[pos + 12] == 1) {
+                        const auto tag = static_cast<uint8_t>(bytes[pos]);
+                        sawAudio |= tag == 8;
+                        if (tag == 9) {
+                            const auto ms = (static_cast<uint8_t>(bytes[pos + 4]) << 16) |
+                                (static_cast<uint8_t>(bytes[pos + 5]) << 8) | static_cast<uint8_t>(bytes[pos + 6]);
+                            if (previousVideoMs >= 0) {
+                                const auto delta = ms - previousVideoMs;
+                                Check(delta == 33 || delta == 34, "Video timestamps must follow the OBS fractional frame rate");
+                            }
+                            previousVideoMs = ms;
+                            ++videoFrames;
+                        }
+                    }
+                    pos += 15 + size;
+                }
+                Check(videoFrames >= 2 && sawAudio, "Muxer must emit both video and silent AAC packets");
+            }
+        }
+        obs_shutdown();
+        std::cout << "Mobile output metadata, media packets, stop and restart passed\n";
+        return 0;
+    } catch (const std::exception &error) { std::cerr << error.what() << '\n'; return 1; }
+}

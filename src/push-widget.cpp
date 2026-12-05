@@ -1,3 +1,4 @@
+#include "tiktok-mobile-output.h"
 #include "pch.h"
 #include "helpers.h"
 #include <regex>
@@ -851,7 +852,8 @@ public:
 	        	blog(LOG_ERROR, TAG "Invalid protocol \"%s\", maybe broken config file.", config_->protocol.c_str());
 	        	protocolInfo = GetProtocolInfos()->GetList();
 	        }
-            auto output_id = protocolInfo->outputId;
+            auto output_id = config_->connectionMethod == ConnectionMethod::TikTokLiveStudio && config_->tiktokClient != "pc"
+                ? TikTokMobileOutputId : protocolInfo->outputId;
 
             blog(LOG_DEBUG, "Streaming to output: %s", output_id);
 

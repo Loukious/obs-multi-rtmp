@@ -18,6 +18,7 @@
 #include "primary-output.h"
 #include "primary-settings.h"
 #include "streamlabs-api.h"
+#include "tiktok-mobile-output.h"
 #include "tiktok-safety.h"
 #include "tiktok-native/http_fixture.hpp"
 #include "tiktok-native/request_cancellation.hpp"
@@ -1490,6 +1491,7 @@ int main(int argc, char** argv) {
         Check(obs_reset_video(&video) == OBS_VIDEO_SUCCESS, "D3D11 video initialization");
         obs_audio_info audio{48000, SPEAKERS_STEREO}; Check(obs_reset_audio(&audio), "Audio initialization");
         RegisterSources(); RegisterCaptureCodecs(); RegisterTransport(); RegisterPrimaryTikTokOutput(); InstallHttpFixture();
+        RegisterTikTokMobileOutput();
         SingleSceneFixture();
         SingleSceneEditorFixture();
         {
