@@ -26,7 +26,8 @@ inline void LiveSafetyFixtures()
     bool listed = true, button = true, timeout = false, malformed = false, reject = false, refreshFailure = false, wrongDetail = false;
     bool failFirstList = false;
     bool numericAccount = false;
-    QString mutationPath, lookupId;
+    QString mutationPath, lookupId, requestedRoom;
+    QJsonArray extraRecords;
     QJsonObject mutationBody, signature;
     tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders& headers, const QByteArray& body) -> TikTokHttpFixtureResponse {
         const auto path = url.path();
@@ -37,6 +38,7 @@ inline void LiveSafetyFixtures()
             {numericAccount ? "user_id" : "user_id_str", numericAccount ? QJsonValue(user.toLongLong()) : QJsonValue(user)}, {"username", "fixture"}}}})};
         if (path == "/webcast/eco/violation_list/") {
             ++listCalls;
+            requestedRoom = query.queryItemValue("room_id");
             if (failFirstList) { failFirstList = false; return {503, R"({"message":"fixture host unavailable"})"}; }
             Check(method == "GET" && (query.queryItemValue("violation_list_type") == "0" || query.queryItemValue("violation_list_type") == "1"), "Violation list type sent in signed GET query");
             Check(query.queryItemValue("aid") == (signature.value("implementation") == "mobile" ? "1233" : "8311"), "Violation list uses the selected desktop/mobile request identity");
@@ -49,7 +51,9 @@ inline void LiveSafetyFixtures()
                 });
                 Check(contentTypes == 1, "Android violation GET sends a single Content-Type header");
             }
-            return {200, Json({{"status_code", 0}, {"data", QJsonObject{{"active_count", 0}, {"records", listed ? QJsonArray{record} : QJsonArray{}}}}})};
+            auto records = extraRecords;
+            if (listed) records.prepend(record);
+            return {200, Json({{"status_code", 0}, {"data", QJsonObject{{"active_count", 0}, {"records", records}}}})};
         }
         if (path == "/webcast/perception/violation/info/") {
             ++detailCalls; lookupId = query.queryItemValue("punish_id");
@@ -88,6 +92,26 @@ inline void LiveSafetyFixtures()
         snapshot.context.account.live_webcast_host == "webcast16-normal-useast5.tiktokv.us", "Successful fallback host clears the previous safety request error");
     auto mobile = context; mobile.account.mobile = true;
     Check(CheckTikTokViolations(mobile).records.size() == 1, "Android uses the same active-list detection contract");
+    {
+        const auto unspecifiedRoom = record;
+        auto previousRoom = record;
+        previousRoom["violation_id_str"] = "101";
+        previousRoom["live_info"] = QJsonObject{{"room_id_str", "9000000000000000002"}};
+        extraRecords = {previousRoom, unspecifiedRoom};
+        record["live_info"] = QJsonObject{{"room_id", QJsonValue(qint64{9000000000000000001})}};
+        auto current = mobile;
+        current.roomId = "9000000000000000001";
+        snapshot = CheckTikTokViolations(current);
+        Check(snapshot.error.isEmpty() && requestedRoom == current.roomId &&
+            snapshot.records == QVector<QJsonObject>{record, unspecifiedRoom},
+            "Room checks send the exact ID, exclude other rooms and retain unattributed records");
+        Check(TikTokViolationSummary(record).contains(current.roomId), "Violation details preserve the exact room ID");
+        snapshot = CheckTikTokViolations(context);
+        Check(snapshot.error.isEmpty() && requestedRoom.isEmpty() && snapshot.records.size() == 3,
+            "Manual checks can still view records from other rooms");
+        extraRecords = {};
+        record = unspecifiedRoom;
+    }
     auto state = LoadTikTokAppeal(context, record);
     Check(state.error.isEmpty() && state.canSubmit && lookupId == "200" && mutations == 0, "Details verify account membership and punishment ID without appealing");
     const auto reasons = TikTokAppealReasons();

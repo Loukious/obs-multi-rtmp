@@ -33,6 +33,12 @@ QString ViolationId(const QJsonObject& record)
     auto id = Id(record.value("violation_id_str"));
     return id.isEmpty() ? Id(record.value("violation_id")) : id;
 }
+QString ViolationRoomId(const QJsonObject& record)
+{
+    const auto live = record.value("live_info").toObject();
+    const auto id = Id(live.value("room_id_str"));
+    return id.isEmpty() ? Id(live.value("room_id")) : id;
+}
 int Status(const QJsonValue& value)
 {
     return value.isDouble() && value.toDouble() == value.toInt(-1) ? value.toInt(-1) : -1;
@@ -104,13 +110,21 @@ void DesktopForAppeal(TikTokSafetyContext& context)
     context.pcProfile.insert("device_id", account.device_id);
     context.pcProfile.insert("install_id", account.install_id);
 }
-QVector<QJsonObject> Records(TikTokSafetyContext& context, int kind)
+QVector<QJsonObject> Records(TikTokSafetyContext& context, int kind, const QString& roomId = {})
 {
-    const auto data = Request(context, "eco/violation_list/", {{"violation_list_type", QString::number(kind)}});
+    QJsonObject query{{"violation_list_type", QString::number(kind)}};
+    if (!roomId.isEmpty()) query["room_id"] = roomId;
+    const auto data = Request(context, "eco/violation_list/", query);
     const auto list = data.value("records");
     if (!list.isUndefined() && !list.isNull() && !list.isArray()) throw Failure{"TikTok returned an invalid violation list."};
     QVector<QJsonObject> records;
-    for (const auto& value : list.toArray()) if (value.isObject()) records.append(value.toObject());
+    for (const auto& value : list.toArray()) {
+        if (!value.isObject()) continue;
+        const auto record = value.toObject();
+        const auto recordRoom = ViolationRoomId(record);
+        // Keep account-level records and records with no room information.
+        if (roomId.isEmpty() || recordRoom.isEmpty() || recordRoom == roomId) records.append(record);
+    }
     return records;
 }
 QString Redact(QString error, const TikTokSafetyContext& context)
@@ -154,7 +168,11 @@ QString TikTokViolationSummary(const QJsonObject& record)
     const auto title = punish.value("punish_title").toString("LIVE violation");
     auto reason = punish.value("punish_reason").toString();
     if (reason.isEmpty()) reason = punish.value("moderation_info").toString();
-    return reason.isEmpty() ? title : title + "\n" + reason;
+    QStringList summary{title};
+    if (!reason.isEmpty()) summary.append(reason);
+    const auto room = ViolationRoomId(record);
+    if (!room.isEmpty()) summary.append(QStringLiteral("LIVE room: %1").arg(room));
+    return summary.join('\n');
 }
 
 TikTokAppealRoute TikTokViolationRoute(const QJsonObject& record)
@@ -217,7 +235,7 @@ TikTokSafetySnapshot CheckTikTokViolations(TikTokSafetyContext context)
     try {
         CheckCookies(result.context);
         if (result.context.userId.isEmpty()) VerifyAccount(result.context);
-        result.records = Records(result.context, 0); // Type 0 records are authoritative even when counters say zero.
+        result.records = Records(result.context, 0, result.context.roomId); // Type 0 is authoritative even when counters say zero.
     } catch (const Failure& failure) { result.error = Redact(failure.message, result.context); }
     return result;
 }

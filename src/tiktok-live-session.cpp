@@ -289,7 +289,7 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
     }
     if (config.monitorTikTokViolations) {
         auto context = MakeTikTokSafetyContext(config);
-        context.account = s.live.account; context.userId = s.live.owner_user_id;
+        context.account = s.live.account; context.userId = s.live.owner_user_id; context.roomId = s.live.room_id;
         s.safety = std::make_unique<TikTokSafetyMonitor>(std::move(context));
     }
     if (!s.live.account.mobile)

@@ -5,7 +5,7 @@
 
 struct TikTokSafetyContext {
     TikTokStudioAccountCredentials account;
-    QString cookiePath, userId, label;
+    QString cookiePath, userId, label, roomId;
     QJsonObject pcProfile;
     QByteArray cookieIdentity;
 };
