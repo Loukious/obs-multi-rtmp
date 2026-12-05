@@ -14,9 +14,9 @@ static QJsonObject MakeTestObservation()
 {
     return {
         {"record_time", QDateTime::currentMSecsSinceEpoch()},
-        {"micro_sound", 0},
+        {"micro_sound", 100},
         {"user_mute", 0},
-        {"has_microphones", false},
+        {"has_microphones", true},
         {"video_input", false},
         {"browser_url", QJsonArray{}},
         {"game_program", QJsonArray{}},

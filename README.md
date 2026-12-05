@@ -108,7 +108,7 @@ With `ENABLE_CONNECTION_TESTS=ON`, the Windows `dual-output-test` runs real libo
 
 While a native LIVE Studio session is streaming, OBS batches source observations and sends them to the active room's TikTok webcast host. The plugin uses the connected account's cookie session and request signer. Reports default to every 30 seconds and use the intervals returned by TikTok when available. Reporting applies to single and dual layouts and uses RapidAPI signing quota.
 
-Reports use fixed observation values: a current timestamp, zero sound and mute values, false microphone/video flags, empty browser lists, and zero browser coverage. For the Gaming category with a selected game, `game_program` contains matching Windows executable names from Discord’s public games-v1.json CDN feed (cached until OBS restarts); unmatched games leave it empty. OBS does not inspect sources or microphone meters for these reports. Operation activity flags use fixed values. If a report fails, OBS logs the failure and continues streaming.
+Reports use the current timestamp and fixed observation values. `micro_sound` is `100`, `has_microphones` is `true`, and `user_mute` is `0`. `video_input` is `false`, the browser lists are empty, and browser coverage is zero. For the Gaming category with a selected game, `game_program` contains matching Windows executable names from Discord’s public games-v1.json CDN feed, cached until OBS restarts. Unmatched games leave it empty. Source observations and operation activity flags use fixed values. If a report fails, OBS logs the failure and continues streaming.
 
 ## Support the original developer
 ### [paypal / 贝宝](https://paypal.me/sorayuki0)

@@ -534,7 +534,7 @@ static void TnsFixture(const OutputTargetConfig& config, const QJsonArray& gameP
         const auto next = tnsReports.last().value("details").toArray().last().toObject();
         Check(tnsTransportMatches && first.value("user_id").toString() == "9003" && first.value("room_id").toString() == "9001",
             "Signed TNS JSON goes to the room's HTTPS host with the current string IDs");
-        const QJsonObject expected{{"micro_sound", 0}, {"user_mute", 0}, {"has_microphones", false},
+        const QJsonObject expected{{"micro_sound", 100}, {"user_mute", 0}, {"has_microphones", true},
             {"video_input", false}, {"browser_url", QJsonArray{}}, {"game_program", gamePrograms},
             {"browser_info", QJsonObject{{"single_browser_info", QJsonArray{}}, {"total_cover_ratio", 0.0}}}};
         for (const auto& report : tnsReports) {
