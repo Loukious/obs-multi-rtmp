@@ -10,12 +10,13 @@ class QSpinBox;
 class QCheckBox;
 class QGroupBox;
 class QLabel;
+class QPushButton;
 
 struct DualChoice { QString id, name, canvasId; };
 struct DualGeneratedLayout { QString sceneId, canvasId, inputId, inputName; };
 struct DualCanvasChoice { QString id, name; int width = 0, height = 0; };
 struct DualUiCatalog {
-    QVector<DualChoice> scenes, videoEncoders, audioEncoders, canvases;
+    QVector<DualChoice> scenes, videoEncoders, audioEncoders, canvases, streamingEncoders;
     QVector<DualGeneratedLayout> generated;
     QString currentSceneId;
     QVector<DualCanvasChoice> liveCanvases;
@@ -40,10 +41,11 @@ public:
     void ShowVideoError(const QString& message);
 private:
     struct AudioFields { QWidget* widget; QComboBox *track, *encoder; QSpinBox* bitrate; nlohmann::json params = nlohmann::json::object(); };
-    struct VideoFields { QGroupBox* group; QComboBox *scene, *encoder, *fit, *canvas; QWidget* canvasLabel; QSpinBox *width, *height, *bitrate, *fps; AudioFields audio; nlohmann::json params = nlohmann::json::object(); std::optional<LayoutVideoConfig> prepared; QString inputId; };
+    struct VideoFields { QGroupBox* group; QComboBox *scene, *encoder, *fit, *canvas; QWidget* canvasLabel; QSpinBox *width, *height, *bitrate, *fps; QPushButton* advanced; AudioFields audio; nlohmann::json params = nlohmann::json::object(); std::optional<LayoutVideoConfig> prepared; QString inputId; };
     AudioFields AddAudio(const QString& prefix, QWidget* parent);
     VideoFields AddVideo(const QString& prefix, const char* title, QWidget* parent);
     void RefreshCatalog();
+    void UpdateVideoEncoderControls(const VideoFields& fields);
     void Visibility();
     void UpdateBandwidth();
     static void LoadAudio(AudioFields& fields, const LayoutAudioConfig& config);

@@ -1,6 +1,7 @@
 #include "dual-output-session.h"
 #include "dual-layout-widget.h"
 #include "layout-scene.h"
+#include "streaming-video-encoder.h"
 #include "tiktok-live-session.h"
 #include <obs.hpp>
 #include <obs-module.h>
@@ -61,6 +62,34 @@ OBSEncoder MakeAudio(const LayoutAudioConfig& config, const std::string& name)
     if (encoder) obs_encoder_set_audio(encoder, obs_get_audio());
     return encoder.Get();
 }
+
+OBSEncoder MakeVideo(const LayoutVideoConfig& config, const std::string& name, video_t* video)
+{
+    const auto codec = obs_get_encoder_codec(config.encoderId.c_str());
+    if (!codec || (strcmp(codec, "h264") && strcmp(codec, "hevc"))) return {};
+    OBSDataAutoRelease settings = obs_encoder_defaults(config.encoderId.c_str());
+    if (!settings) settings = obs_data_create();
+    obs_data_set_int(settings, "keyint_sec", 2);
+    obs_data_set_string(settings, "rate_control", "CBR");
+    OBSDataAutoRelease saved = obs_data_create_from_json(config.encoderParams.is_object() ? config.encoderParams.dump().c_str() : "{}");
+    obs_data_apply(settings, saved);
+    obs_data_set_int(settings, "bitrate", config.bitrate);
+    OBSEncoderAutoRelease encoder = obs_video_encoder_create(config.encoderId.c_str(), name.c_str(), settings, nullptr);
+    if (encoder) {
+        obs_encoder_set_video(encoder, video);
+        obs_encoder_set_frame_rate_divisor(encoder, static_cast<uint32_t>(config.fpsDivisor));
+    }
+    return encoder.Get();
+}
+
+OBSEncoder ResolveStreamingVideo(obs_output_t* output, const LayoutVideoConfig& config)
+{
+    OBSCanvasAutoRelease canvas = obs_get_canvas_by_uuid(config.canvasUuid.c_str());
+    for (const auto& track : ReadStreamingVideoEncoders(output, canvas)) {
+        if (track.id == config.encoderId) return track.encoder;
+    }
+    return {};
+}
 }
 
 struct DualOutputSession::State {
@@ -79,7 +108,8 @@ DualOutputSession::DualOutputSession(QObject* parent, int startupTimeoutMs) : QO
 }
 DualOutputSession::~DualOutputSession() { Finish(); }
 
-bool DualOutputSession::Start(const OutputTargetConfig& config, std::function<void(const nlohmann::json&)> saveDevices)
+bool DualOutputSession::Start(const OutputTargetConfig& config, std::function<void(const nlohmann::json&)> saveDevices,
+    obs_output_t* streamingOutput)
 {
     auto& s = *state_;
     if (s.running || s.live) return false;
@@ -97,22 +127,19 @@ bool DualOutputSession::Start(const OutputTargetConfig& config, std::function<vo
         auto& f = *feed;
         s.feeds[i] = std::move(feed);
         if (!f.scene.Create(cfg, &s.error)) { Finish(); return false; }
-        const auto codec = obs_get_encoder_codec(cfg.encoderId.c_str());
-        if (!codec || (strcmp(codec, "h264") && strcmp(codec, "hevc"))) { s.error = obs_module_text("Dual.Error.Encoder"); Finish(); return false; }
-        OBSDataAutoRelease settings = obs_encoder_defaults(cfg.encoderId.c_str());
-        if (!settings) settings = obs_data_create();
-        obs_data_set_int(settings, "bitrate", cfg.bitrate);
-        obs_data_set_int(settings, "keyint_sec", 2);
-        obs_data_set_string(settings, "rate_control", "CBR");
-        OBSDataAutoRelease saved = obs_data_create_from_json(cfg.encoderParams.is_object() ? cfg.encoderParams.dump().c_str() : "{}");
-        obs_data_apply(settings, saved);
-        obs_data_set_int(settings, "bitrate", cfg.bitrate);
-        OBSEncoderAutoRelease video = obs_video_encoder_create(cfg.encoderId.c_str(), (name + "-video").c_str(), settings, nullptr);
-        f.video = video.Get();
+        if (IsStreamingVideoEncoder(cfg.encoderId)) {
+            f.video = ResolveStreamingVideo(streamingOutput, cfg);
+            if (!f.video) {
+                s.error = QString::fromUtf8(obs_module_text(portrait ? "Dual.Portrait" : "Dual.Landscape")) +
+                    ": " + obs_module_text("Dual.Error.StreamingEncoderUnavailable");
+                Finish();
+                return false;
+            }
+        } else {
+            f.video = MakeVideo(cfg, name + "-video", f.scene.Video());
+        }
         f.audio = config.dualLayout.sameAudio ? shared : MakeAudio(LayoutAudio(config.dualLayout, portrait), name + "-audio");
         if (!f.video || !f.audio) { s.error = obs_module_text("Dual.Error.Encoder"); Finish(); return false; }
-        obs_encoder_set_video(f.video, f.scene.Video());
-        obs_encoder_set_frame_rate_divisor(f.video, static_cast<uint32_t>(cfg.fpsDivisor));
         OBSDataAutoRelease outputSettings = obs_data_create_from_json(config.outputParam.is_object() ? config.outputParam.dump().c_str() : "{}");
         f.output = obs_output_create("rtmp_output", name.c_str(), outputSettings, nullptr);
         OBSDataAutoRelease serviceSettings = obs_data_create();
@@ -130,6 +157,11 @@ bool DualOutputSession::Start(const OutputTargetConfig& config, std::function<vo
     s.preparing = false;
     if (!prepared || s.stopping) {
         s.error = s.live->Error(); Finish(); return false;
+    }
+    if (ReusesStreamingVideo(config.dualLayout) && !obs_output_active(streamingOutput)) {
+        s.error = obs_module_text("Dual.Error.StreamingEncoderUnavailable");
+        Finish();
+        return false;
     }
     for (size_t i = 0; i < s.feeds.size(); ++i) {
         auto& f = *s.feeds[i];

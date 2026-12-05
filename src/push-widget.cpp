@@ -15,8 +15,25 @@
 #include "connection-settings.h"
 #include "tiktok-live-session.h"
 #include "dual-output-session.h"
+#include "primary-output.h"
+#include "streaming-video-encoder.h"
 
 #include "obs.hpp"
+
+static bool UsesObsStreamingEncoder(const std::optional<std::string>& id)
+{
+    return !id || id->empty() || *id == OBS_STREAMING_ENC_PLACEHOLDER;
+}
+
+static bool UsesPrimaryTikTokDualEncoders(const OutputTargetConfig& config)
+{
+    if (config.UsesDualLayout() ||
+        (!UsesObsStreamingEncoder(config.videoConfig) && !UsesObsStreamingEncoder(config.audioConfig))) return false;
+    OBSService service = obs_frontend_get_streaming_service();
+    if (!service || std::string_view(obs_service_get_id(service)) != TikTokPrimaryServiceId) return false;
+    OBSDataAutoRelease settings = obs_service_get_settings(service);
+    return DecodePrimaryConfig(obs_data_get_string(settings, "tiktok_config")).UsesDualLayout();
+}
 
 static nlohmann::json OBSDataToJson(obs_data_t* data)
 {
@@ -188,6 +205,7 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
     std::shared_ptr<SharedSceneView> scene_view_;
     bool isUseDelay_ = false;
     std::atomic_bool isStarting_ = false;
+    bool pendingSyncStart_ = false;
 
     bool isConnecting_ = false;
     bool isReconnecting_ = false;
@@ -389,7 +407,7 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
 
     OBSEncoder GetVideoEncoder() {
         auto config_id = config_->videoConfig.value_or(OBS_STREAMING_ENC_PLACEHOLDER);
-        if (config_id == "" || config_id == OBS_STREAMING_ENC_PLACEHOLDER) {
+        if (UsesObsStreamingEncoder(config_->videoConfig)) {
             OBSOutputAutoRelease stream_output = obs_frontend_get_streaming_output();
             OBSEncoder enc = obs_output_get_video_encoder(stream_output);
             using_main_video_encoder_ = true;
@@ -430,13 +448,12 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
     }
 
     OBSEncoder GetAudioEncoder(int trackIdx = 0, std::optional<int> mixerId = std::nullopt) {
-        auto config_id = config_->audioConfig.value_or(OBS_STREAMING_ENC_PLACEHOLDER);
-        if (config_id == "" || config_id == OBS_STREAMING_ENC_PLACEHOLDER) {
+        if (UsesObsStreamingEncoder(config_->audioConfig)) {
             OBSOutputAutoRelease stream_output = obs_frontend_get_streaming_output();
             OBSEncoder enc = obs_output_get_audio_encoder(stream_output, 0);
             using_main_audio_encoder_ = true;
             return enc.Get();
-        } else if (config_id == OBS_RECORDING_ENC_PLACEHOLDER) {
+        } else if (*config_->audioConfig == OBS_RECORDING_ENC_PLACEHOLDER) {
             OBSOutputAutoRelease stream_output = obs_frontend_get_recording_output();
             OBSEncoder enc = obs_output_get_audio_encoder(stream_output, 0);
             using_main_audio_encoder_ = true;
@@ -786,6 +803,7 @@ public:
 
 
     void StartStreaming() override {
+        pendingSyncStart_ = false;
         bool expected = false;
         if (IsBusy() || !isStarting_.compare_exchange_strong(expected, true))
             return;
@@ -801,16 +819,23 @@ public:
             SetMsg(obs_module_text(error));
             return;
         }
+        if (!obs_frontend_streaming_active() && UsesPrimaryTikTokDualEncoders(*config_)) {
+            SetMsg(obs_module_text("Error.MainTikTokEncoderNotReady"));
+            return;
+        }
 
         // recreate output
         ReleaseOutput();
 
         if (config_->UsesDualLayout()) {
+            OBSOutputAutoRelease streamingOutput;
+            if (ReusesStreamingVideo(config_->dualLayout)) streamingOutput = obs_frontend_get_streaming_output();
+            const auto target = config_;
             dualSession_ = std::make_unique<DualOutputSession>();
-            const bool started = dualSession_->Start(*config_, [this](const nlohmann::json& devices) {
+            const bool started = dualSession_->Start(*target, [this](const nlohmann::json& devices) {
                 config_->tiktokDeviceProfiles = devices;
                 SaveMultiOutputConfig();
-            });
+            }, streamingOutput);
             UpdateStreamStatus();
             if (started) timer_->start(250);
             return;
@@ -921,6 +946,7 @@ public:
     }
 
     void StopStreaming() override {
+        pendingSyncStart_ = false;
         if (dualSession_) { dualSession_->Stop(); UpdateStreamStatus(); return; }
         if (!IsBusy())
             return;
@@ -963,14 +989,24 @@ public:
             || ev == obs_frontend_event::OBS_FRONTEND_EVENT_PROFILE_LIST_CHANGED
         ) {
             Stop();
-        } else if (ev == obs_frontend_event::OBS_FRONTEND_EVENT_STREAMING_STARTING) {
-            if (!IsBusy() && config_->syncStart) {
-                StartStop();
+        } else if (ev == OBS_FRONTEND_EVENT_STREAMING_STARTING || ev == OBS_FRONTEND_EVENT_STREAMING_STARTED) {
+            if (IsBusy() || !config_->syncStart) return;
+            const bool waitForEncoder = config_->UsesDualLayout() ? ReusesStreamingVideo(config_->dualLayout)
+                : UsesPrimaryTikTokDualEncoders(*config_);
+            if (ev == OBS_FRONTEND_EVENT_STREAMING_STARTING && !waitForEncoder) {
+                StartStreaming();
+            } else if (ev == OBS_FRONTEND_EVENT_STREAMING_STARTED && waitForEncoder) {
+                // Starting a native target can enter a Qt event loop. Let the
+                // frontend finish delivering STREAMING_STARTED first.
+                pendingSyncStart_ = true;
+                QMetaObject::invokeMethod(this, [this] {
+                    if (std::exchange(pendingSyncStart_, false) && config_->syncStart && obs_frontend_streaming_active())
+                        StartStreaming();
+                }, Qt::QueuedConnection);
             }
-        } else if (ev == obs_frontend_event::OBS_FRONTEND_EVENT_STREAMING_STOPPING) {
-            if (IsBusy() && config_->syncStop) {
-                StartStop();
-            }
+        } else if (ev == OBS_FRONTEND_EVENT_STREAMING_STOPPING || ev == OBS_FRONTEND_EVENT_STREAMING_STOPPED) {
+            pendingSyncStart_ = false;
+            if (ev == OBS_FRONTEND_EVENT_STREAMING_STOPPING && IsBusy() && config_->syncStop) StopStreaming();
         }
     }
 
@@ -1092,6 +1128,7 @@ public:
     void SetEnabled(bool enabled) override
     {
         config_->enabled = enabled;
+        if (!enabled) pendingSyncStart_ = false;
         if (enabled_cb_ && enabled_cb_->isChecked() != enabled)
             enabled_cb_->setChecked(enabled);
         if (!enabled && IsRunning()) {
@@ -1115,6 +1152,7 @@ public:
 
     void Stop()
     {
+        pendingSyncStart_ = false;
         if (IsBusy())
         {
             if (dualSession_) dualSession_->Stop();

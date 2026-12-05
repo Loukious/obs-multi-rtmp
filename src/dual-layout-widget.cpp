@@ -1,7 +1,7 @@
 #include "dual-layout-widget.h"
 #include "settings-validation.h"
 #include "generated-layout.h"
-#include "canvas-source.h"
+#include "streaming-video-encoder.h"
 #include <obs-frontend-api.h>
 #include <obs-module.h>
 #include <obs.h>
@@ -60,6 +60,22 @@ DualUiCatalog ReadDualUiCatalog()
         return std::any_of(result.generated.begin(), result.generated.end(), [&](const auto& generated) { return generated.canvasId == canvas.id; }) &&
             std::none_of(result.scenes.begin(), result.scenes.end(), [&](const auto& scene) { return scene.canvasId == canvas.id; });
     });
+    OBSOutputAutoRelease stream = obs_frontend_get_streaming_output();
+    if (stream && (obs_output_get_flags(stream) & OBS_OUTPUT_MULTI_TRACK_VIDEO)) {
+        for (const auto& choice : result.liveCanvases) {
+            OBSCanvasAutoRelease canvas = obs_get_canvas_by_uuid(choice.id.toUtf8().constData());
+            for (const auto& track : ReadStreamingVideoEncoders(stream, canvas)) {
+                OBSDataAutoRelease settings = obs_encoder_get_settings(track.encoder);
+                const auto bitrate = obs_data_get_int(settings, "bitrate");
+                const auto fps = video_output_get_frame_rate(obs_encoder_parent_video(track.encoder)) / track.fpsDivisor;
+                auto label = QString::fromUtf8(obs_module_text("Dual.StreamingEncoderTrack"))
+                    .arg(track.track + 1).arg(track.width).arg(track.height).arg(fps, 0, 'g', 4)
+                    .arg(strcmp(track.codec, "h264") == 0 ? "H.264" : "HEVC");
+                if (bitrate > 0) label += QString::fromUtf8(obs_module_text("Dual.StreamingEncoderBitrate")).arg(bitrate);
+                result.streamingEncoders.push_back({QString::fromStdString(track.id), label, choice.id});
+            }
+        }
+    }
     OBSSourceAutoRelease current = obs_frontend_get_current_scene();
     if (current) result.currentSceneId = QString::fromUtf8(obs_source_get_uuid(current));
     const char* id = nullptr;
@@ -89,11 +105,15 @@ LayoutIssue CheckLayout(const OutputTargetConfig& config)
         if (v.followCanvas ? v.canvasUuid.empty() : v.sceneUuid.empty())
             return {v.followCanvas ? "Dual.Error.CanvasMissing" : "Dual.Error.Scene", portrait, InvalidField::Scene};
         if (v.encoderId.empty()) return {"Dual.Error.Encoder", portrait, InvalidField::Encoder};
+        const bool shareVideo = IsStreamingVideoEncoder(v.encoderId);
+        if (shareVideo && (!v.followCanvas ||
+            v.encoderId.rfind(std::string(StreamingVideoEncoderPrefix) + v.canvasUuid + ":", 0) != 0))
+            return {"Dual.Error.StreamingEncoderCanvas", portrait, InvalidField::Encoder};
         if (v.width < 64 || v.width > 4096 || v.width % 2) return {"Dual.Error.Resolution", portrait, InvalidField::Width};
         if (v.height < 64 || v.height > 4096 || v.height % 2 ||
             (portrait ? v.width >= v.height : v.width <= v.height)) return {"Dual.Error.Resolution", portrait, InvalidField::Height};
-        if (v.bitrate < 100 || v.bitrate > 50000) return {"Dual.Error.Bitrate", portrait, InvalidField::Bitrate};
-        if (v.fpsDivisor < 1 || v.fpsDivisor > 6) return {"Dual.Error.FPS", portrait, InvalidField::FPS};
+        if (!shareVideo && (v.bitrate < 100 || v.bitrate > 50000)) return {"Dual.Error.Bitrate", portrait, InvalidField::Bitrate};
+        if (!shareVideo && (v.fpsDivisor < 1 || v.fpsDivisor > 6)) return {"Dual.Error.FPS", portrait, InvalidField::FPS};
         const auto& a = LayoutAudio(config.dualLayout, portrait);
         if (a.mixer < 0 || a.mixer >= MAX_AUDIO_MIXES) return {"Dual.Error.Audio", portrait, InvalidField::Track};
         if (a.encoderId.empty()) return {"Dual.Error.Audio", portrait, InvalidField::AudioEncoder};
@@ -122,7 +142,8 @@ bool DualLayoutWidget::Validate(const OutputTargetConfig& config)
                 });
                 if (canvas == catalog.liveCanvases.end()) issue = {"Dual.Error.CanvasMissing", portrait, InvalidField::Scene};
                 else if (canvas->width != v.width || canvas->height != v.height) issue = {"Dual.Error.CanvasSize", portrait, InvalidField::Scene};
-                else if (!contains(catalog.videoEncoders, v.encoderId)) issue = {"Dual.Error.Encoder", portrait, InvalidField::Encoder};
+                else if (IsStreamingVideoEncoder(v.encoderId) ? nativeCanvasMode_ : !contains(catalog.videoEncoders, v.encoderId))
+                    issue = {"Dual.Error.Encoder", portrait, InvalidField::Encoder};
                 else if (!contains(catalog.audioEncoders, LayoutAudio(config.dualLayout, portrait).encoderId)) issue = {"Dual.Error.Audio", portrait, InvalidField::AudioEncoder};
                 if (issue.key) break;
                 continue;
@@ -260,10 +281,10 @@ DualLayoutWidget::VideoFields DualLayoutWidget::AddVideo(const QString& prefix, 
     form->addRow(obs_module_text("Dual.VideoBitrate"), f.bitrate);
     f.fps->setToolTip(obs_module_text("Dual.FPSHint"));
     form->addRow(obs_module_text("Dual.FPSDivisor"), f.fps);
-    auto advanced = new QPushButton(obs_module_text("Dual.AdvancedEncoder"), f.group);
-    advanced->setObjectName(prefix + "VideoAdvanced"); advanced->setAutoDefault(false);
-    form->addRow(advanced);
-    QObject::connect(advanced, &QPushButton::clicked, this, [this, prefix] {
+    f.advanced = new QPushButton(obs_module_text("Dual.AdvancedEncoder"), f.group);
+    f.advanced->setObjectName(prefix + "VideoAdvanced"); f.advanced->setAutoDefault(false);
+    form->addRow(f.advanced);
+    QObject::connect(f.advanced, &QPushButton::clicked, this, [this, prefix] {
         auto& v = prefix == "portrait" ? portrait_ : landscape_;
         int bitrate = v.bitrate->value();
         if (editEncoder && editEncoder(v.encoder->currentData().toString().toStdString(), v.params, bitrate, false)) {
@@ -272,6 +293,10 @@ DualLayoutWidget::VideoFields DualLayoutWidget::AddVideo(const QString& prefix, 
     });
     QObject::connect(f.encoder, &QComboBox::activated, this, [this, prefix] {
         (prefix == "portrait" ? portrait_ : landscape_).params = nlohmann::json::object();
+    });
+    QObject::connect(f.encoder, &QComboBox::currentIndexChanged, this, [this, prefix] {
+        UpdateVideoEncoderControls(prefix == "portrait" ? portrait_ : landscape_);
+        UpdateBandwidth();
     });
     QObject::connect(f.canvas, &QComboBox::activated, this, [this, prefix] {
         auto& fields = prefix == "portrait" ? portrait_ : landscape_;
@@ -422,10 +447,27 @@ void DualLayoutWidget::RefreshCatalog()
             }
         }
         f->width->setEnabled(selected.isEmpty() && !follows); f->height->setEnabled(selected.isEmpty() && !follows); f->fit->setEnabled(selected.isEmpty() && !follows);
-        Choices(f->encoder, catalog.videoEncoders, false);
+        auto encoders = catalog.videoEncoders;
+        const bool portrait = f == &portrait_;
+        if (!nativeCanvasMode_ && follows && (portrait ? f->width->value() < f->height->value() : f->width->value() > f->height->value())) {
+            for (const auto& track : catalog.streamingEncoders)
+                if (sourceId == "canvas:" + track.canvasId) encoders.push_back(track);
+        }
+        Choices(f->encoder, encoders, false);
+        f->encoder->setToolTip(!nativeCanvasMode_ && follows ? obs_module_text("Dual.StreamingEncoderHint") : "");
+        UpdateVideoEncoderControls(*f);
         Choices(f->audio.encoder, catalog.audioEncoders, false);
     }
     Choices(shared_.encoder, catalog.audioEncoders, false);
+    UpdateBandwidth();
+}
+
+void DualLayoutWidget::UpdateVideoEncoderControls(const VideoFields& f)
+{
+    const bool shared = IsStreamingVideoEncoder(f.encoder->currentData().toString().toStdString());
+    f.bitrate->setEnabled(!shared);
+    f.fps->setEnabled(!shared);
+    f.advanced->setEnabled(!shared);
 }
 
 static void Select(QComboBox* box, const QString& id, const QString& name = {})
@@ -472,7 +514,9 @@ void DualLayoutWidget::LoadVideo(VideoFields& f, const LayoutVideoConfig& c, con
     f.params = c.encoderParams; f.fps->setValue(c.fpsDivisor);
     Select(f.scene, sceneId, sceneName);
     if (c.followCanvas) f.scene->setItemData(f.scene->currentIndex(), QString::fromStdString(c.canvasName), Qt::UserRole + 2);
-    Select(f.encoder, QString::fromStdString(c.encoderId));
+    if (c.encoderId.empty()) f.encoder->setCurrentIndex(-1);
+    else Select(f.encoder, QString::fromStdString(c.encoderId),
+        IsStreamingVideoEncoder(c.encoderId) ? QString::fromUtf8(obs_module_text("Dual.StreamingEncoderSelected")) : QString());
     f.width->setValue(c.width); f.height->setValue(c.height); f.bitrate->setValue(c.bitrate); f.fit->setCurrentIndex(c.crop ? 1 : 0); LoadAudio(f.audio, c.audio);
 }
 void DualLayoutWidget::SaveVideo(const VideoFields& f, LayoutVideoConfig& c)
@@ -530,6 +574,9 @@ void DualLayoutWidget::Visibility()
 }
 void DualLayoutWidget::UpdateBandwidth()
 {
+    const bool sharedVideo = IsStreamingVideoEncoder(portrait_.encoder->currentData().toString().toStdString()) ||
+        IsStreamingVideoEncoder(landscape_.encoder->currentData().toString().toStdString());
+    bandwidth_->setVisible(!sharedVideo);
     const int audio = sameAudio_->isChecked() ? 2 * shared_.bitrate->value() : portrait_.audio.bitrate->value() + landscape_.audio.bitrate->value();
     bandwidth_->setText(QString::fromUtf8(obs_module_text("Dual.Bandwidth")).arg(portrait_.bitrate->value() + landscape_.bitrate->value() + audio));
 }

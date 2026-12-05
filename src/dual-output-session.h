@@ -10,7 +10,8 @@ class DualOutputSession : public QObject {
 public:
     explicit DualOutputSession(QObject* parent = nullptr, int startupTimeoutMs = 60000);
     ~DualOutputSession() override;
-    bool Start(const OutputTargetConfig& config, std::function<void(const nlohmann::json&)> saveDevices);
+    bool Start(const OutputTargetConfig& config, std::function<void(const nlohmann::json&)> saveDevices,
+        obs_output_t* streamingOutput = nullptr);
     void Stop();
     bool Running() const;
     bool Live() const;

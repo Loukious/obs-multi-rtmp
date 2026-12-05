@@ -1,0 +1,56 @@
+#pragma once
+
+#include "canvas-source.h"
+#include "output-config.h"
+#include <obs.hpp>
+#include <cstring>
+#include <string_view>
+#include <vector>
+
+inline constexpr std::string_view StreamingVideoEncoderPrefix = "obs-streaming:";
+
+inline bool IsStreamingVideoEncoder(std::string_view id)
+{
+    return id.rfind(StreamingVideoEncoderPrefix, 0) == 0;
+}
+
+inline bool ReusesStreamingVideo(const DualLayoutConfig& config)
+{
+    return IsStreamingVideoEncoder(config.portrait.encoderId) || IsStreamingVideoEncoder(config.landscape.encoderId);
+}
+
+struct StreamingVideoEncoder {
+    OBSEncoder encoder;
+    size_t track;
+    const char* codec;
+    uint32_t width, height, fpsDivisor;
+    std::string id;
+};
+
+inline std::vector<StreamingVideoEncoder> ReadStreamingVideoEncoders(obs_output_t* output, obs_canvas_t* canvas)
+{
+    std::vector<StreamingVideoEncoder> result;
+    obs_video_info info{};
+    if (!output || !(obs_output_get_flags(output) & OBS_OUTPUT_MULTI_TRACK_VIDEO) ||
+        !obs_output_active(output) || !ReadFollowCanvasVideo(canvas, info)) return result;
+
+    auto* video = obs_canvas_get_video(canvas);
+    for (size_t track = 0; track < MAX_OUTPUT_VIDEO_ENCODERS; ++track) {
+        OBSEncoder encoder = obs_output_get_video_encoder2(output, track);
+        if (!encoder || !obs_encoder_active(encoder) || obs_encoder_parent_video(encoder) != video) continue;
+        const auto* codec = obs_encoder_get_codec(encoder);
+        if (!codec || (strcmp(codec, "h264") && strcmp(codec, "hevc"))) continue;
+        const auto width = obs_encoder_get_width(encoder), height = obs_encoder_get_height(encoder);
+        if (width < 64 || width > 4096 || width % 2 || height < 64 || height > 4096 || height % 2 ||
+            width == height || (width > height) != (info.output_width > info.output_height)) continue;
+        const auto divisor = obs_encoder_get_frame_rate_divisor(encoder);
+        if (!divisor) continue;
+        // OBS recreates and can reorder renditions at stream start. Check the
+        // canvas, slot and format again before using a saved selection.
+        const auto id = std::string(StreamingVideoEncoderPrefix) + obs_canvas_get_uuid(canvas) + ":" +
+            std::to_string(track) + ":" + codec + ":" + std::to_string(width) + "x" + std::to_string(height) +
+            ":" + std::to_string(divisor);
+        result.push_back({encoder, track, codec, width, height, divisor, id});
+    }
+    return result;
+}

@@ -859,6 +859,46 @@ static void CheckSingleSceneDualSetup()
         roundtrip.landscape.canvasUuid == "landscape-canvas", "Changing a composition rebuilds only that layout from the actual source scene");
 }
 
+static void CheckSharedStreamingEncoders()
+{
+    const QString portraitId = "obs-streaming:vertical:1:h264:720x1280:2";
+    const QString landscapeId = "obs-streaming:main:0:h264:1920x1080:1";
+    DualUiCatalog catalog{{{"scene", "Fixed scene"}}, {{"test_h264", "H.264"}}, {{"ffmpeg_aac", "AAC"}}};
+    catalog.liveCanvases = {{"main", "OBS main", 1920, 1080}, {"vertical", "Vertical", 1080, 1920}};
+    catalog.streamingEncoders = {{portraitId, "OBS portrait", "vertical"}, {landscapeId, "OBS landscape", "main"}};
+    DualLayoutWidget widget(nullptr, [&] { return catalog; });
+    widget.SetAccess(true);
+    OutputTargetConfig target;
+    target.id = "shared-video";
+    target.connectionMethod = ConnectionMethod::TikTokLiveStudio;
+    target.dualLayout.enabled = true;
+    target.dualLayout.portrait.followCanvas = target.dualLayout.landscape.followCanvas = true;
+    target.dualLayout.portrait.canvasUuid = "vertical";
+    target.dualLayout.landscape.canvasUuid = "main";
+    widget.Load(target.dualLayout);
+    auto portrait = widget.findChild<QComboBox*>("portraitVideoEncoder");
+    auto landscape = widget.findChild<QComboBox*>("landscapeVideoEncoder");
+    Check(portrait->findData(portraitId) >= 0 && portrait->findData(landscapeId) < 0 &&
+        landscape->findData(landscapeId) >= 0 && landscape->findData(portraitId) < 0, "Only tracks on the layout's live canvas are offered");
+    portrait->setCurrentIndex(portrait->findData(portraitId));
+    landscape->setCurrentIndex(landscape->findData(landscapeId));
+    widget.Save(target.dualLayout);
+    Check(widget.Validate(target) && !widget.findChild<QSpinBox*>("portraitVideoBitrate")->isEnabled() &&
+        !widget.findChild<QSpinBox*>("landscapeFPSDivisor")->isEnabled() &&
+        !widget.findChild<QPushButton*>("portraitVideoAdvanced")->isEnabled(), "Shared video keeps the OBS encoder settings");
+    MultiOutputConfig config;
+    config.targets.push_back(std::make_shared<OutputTargetConfig>(target));
+    auto copy = DeserializeMultiOutputConfig(SerializeMultiOutputConfig(config));
+    catalog.streamingEncoders.clear();
+    widget.Load(copy->targets.front()->dualLayout);
+    widget.Save(target.dualLayout);
+    Check(portrait->currentData() == portraitId && landscape->currentData() == landscapeId &&
+        widget.Validate(target), "Saved OBS tracks remain selected and can be saved while offline");
+    target.dualLayout.portrait.followCanvas = false;
+    target.dualLayout.portrait.sceneUuid = "scene";
+    Check(!widget.Validate(target), "Reusing a streaming encoder requires the encoder's live canvas");
+}
+
 static void CheckLoginControls()
 {
     ConnectionSettingsWidget widget(new QWidget);
@@ -968,6 +1008,7 @@ int main(int argc, char** argv)
         CheckDualLayout(argc > 2 ? QString::fromLocal8Bit(argv[2]) : QString());
         CheckSingleSceneDualSetup();
         CheckCanvasFollowing();
+        CheckSharedStreamingEncoders();
         CheckAccounts();
         CheckAutomaticAndroidProfile();
         CheckCategories();

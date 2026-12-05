@@ -5,6 +5,7 @@
 #include "layout-scene.h"
 #include "shared-scene-view.h"
 #include "output-scene.h"
+#include "streaming-video-encoder.h"
 #include "edit-widget.h"
 #include "edit-targets-dialog.h"
 #include "push-widget.h"
@@ -1372,6 +1373,103 @@ static void CanvasFollowingFixture(const QString& cookiePath) {
     std::cout << "PASS: native canvas switches, transitions, mixed inputs, live preview, removal and signed stop teardown\n";
 }
 
+static std::atomic_int multitrackPackets{0};
+static std::atomic_bool multitrackSignedPacket{false};
+
+static void SharedStreamingEncoderFixture(const QString& cookiePath)
+{
+    obs_output_info output{};
+    output.id = "test_multitrack";
+    output.flags = OBS_OUTPUT_VIDEO | OBS_OUTPUT_ENCODED | OBS_OUTPUT_MULTI_TRACK_VIDEO;
+    output.get_name = Name;
+    output.create = [](obs_data_t*, obs_output_t* handle) -> void* { return handle; };
+    output.destroy = [](void*) {};
+    output.start = [](void* data) {
+        auto handle = static_cast<obs_output_t*>(data);
+        return obs_output_initialize_encoders(handle, 0) && obs_output_begin_data_capture(handle, 0);
+    };
+    output.stop = [](void* data, uint64_t) { obs_output_signal_stop(static_cast<obs_output_t*>(data), OBS_OUTPUT_SUCCESS); };
+    output.encoded_packet = [](void*, encoder_packet* packet) {
+        if (!packet) return;
+        if (QByteArrayView(reinterpret_cast<const char*>(packet->data), static_cast<qsizetype>(packet->size)).contains("signResult"))
+            multitrackSignedPacket = true;
+        ++multitrackPackets;
+    };
+    obs_register_output(&output);
+
+    OBSCanvasAutoRelease main = obs_get_main_canvas();
+    obs_video_info info{};
+    Check(obs_get_video_info(&info), "Main video for the multitrack fixture");
+    info.base_width = info.output_width = 180;
+    info.base_height = info.output_height = 320;
+    OBSCanvasAutoRelease vertical = obs_canvas_create("Multitrack portrait", &info, ACTIVATE | SCENE_REF);
+    Check(bool(vertical), "Native portrait canvas for the multitrack fixture");
+
+    OBSOutputAutoRelease stream = obs_output_create("test_multitrack", "Fixture Enhanced Broadcasting", nullptr, nullptr);
+    Check(bool(stream), "Create the fixture multitrack output");
+    std::unique_ptr<obs_encoder_group_t, decltype(&obs_encoder_group_destroy)> group(obs_encoder_group_create(), obs_encoder_group_destroy);
+    OBSEncoderAutoRelease landscape = obs_video_encoder_create("test_h264", "Fixture landscape track", nullptr, nullptr);
+    OBSEncoderAutoRelease landscapeScaled = obs_video_encoder_create("test_h264", "Fixture scaled landscape track", nullptr, nullptr);
+    OBSEncoderAutoRelease portrait = obs_video_encoder_create("test_h264", "Fixture portrait track", nullptr, nullptr);
+    Check(group && landscape && landscapeScaled && portrait, "Create three fixture streaming encoders");
+    obs_encoder_set_video(landscape, obs_canvas_get_video(main));
+    obs_encoder_set_video(landscapeScaled, obs_canvas_get_video(main));
+    obs_encoder_set_scaled_size(landscapeScaled, 160, 90);
+    obs_encoder_set_video(portrait, obs_canvas_get_video(vertical));
+    obs_encoder_set_frame_rate_divisor(portrait, 2);
+    Check(obs_encoder_set_group(landscape, group.get()) && obs_encoder_set_group(landscapeScaled, group.get()) &&
+        obs_encoder_set_group(portrait, group.get()), "Group the fixture encoders as Enhanced Broadcasting does");
+    obs_output_set_video_encoder2(stream, landscape, 0);
+    obs_output_set_video_encoder2(stream, landscapeScaled, 1);
+    obs_output_set_video_encoder2(stream, portrait, 2);
+    Check(ReadStreamingVideoEncoders(stream, main).empty(), "Inactive multitrack output offers no reusable encoders");
+    Check(obs_output_start(stream), "Start the fixture multitrack output");
+    Until([] { return multitrackPackets > 3; });
+    const auto mainTracks = ReadStreamingVideoEncoders(stream, main);
+    const auto verticalTracks = ReadStreamingVideoEncoders(stream, vertical);
+    Check(mainTracks.size() == 2 && mainTracks[0].encoder == landscape && mainTracks[1].encoder == landscapeScaled &&
+        mainTracks[1].width == 160 && mainTracks[1].height == 90 && verticalTracks.size() == 1 &&
+        verticalTracks.front().encoder == portrait && verticalTracks.front().fpsDivisor == 2,
+        "Find scaled and frame-divided tracks on the correct canvases");
+
+    OutputTargetConfig config;
+    config.id = "shared-multitrack";
+    config.connectionMethod = ConnectionMethod::TikTokLiveStudio;
+    config.rapidApiKey = "fixture";
+    config.cookieFilePath = cookiePath.toStdString();
+    config.tiktokDeviceProfiles = {{"pc", {{"device_id", "11"}, {"install_id", "12"}}}};
+    config.dualLayout.enabled = true;
+    config.dualLayout.sharedAudio.encoderId = "test_aac";
+    config.dualLayout.sharedAudio.mixer = 4;
+    auto& p = config.dualLayout.portrait;
+    auto& l = config.dualLayout.landscape;
+    p.followCanvas = l.followCanvas = true;
+    p.canvasUuid = obs_canvas_get_uuid(vertical); p.width = 180; p.height = 320;
+    l.canvasUuid = obs_canvas_get_uuid(main); l.width = 320; l.height = 180;
+    l.encoderId = mainTracks.front().id;
+    p.encoderId = verticalTracks.front().id + ":stale";
+    const int encoderCountBefore = encoderCount;
+    const int createsBefore = creates;
+    DualOutputSession session;
+    Check(!session.Start(config, {}, stream) && session.Error().contains("Dual.Error.StreamingEncoderUnavailable") &&
+        creates == createsBefore, "A missing rendition fails before opening a TikTok room");
+    p.encoderId = verticalTracks.front().id;
+    for (auto& sample : stats) sample.Reset();
+    if (!session.Start(config, {}, stream)) throw std::runtime_error("Share both streaming encoders: " + session.Error().toStdString());
+    Until([&] { return session.Live() && stats[0].signedSize && stats[1].signedSize; });
+    Check(session.VideoEncoder(true) == portrait && session.VideoEncoder(false) == landscape &&
+        encoderCount == encoderCountBefore + 1 && !multitrackSignedPacket,
+        "TikTok reuses both grouped encoders and adds its signing only to its own packets");
+    session.Stop();
+    Until([&] { return !session.Running(); });
+    const int packetsAfter = multitrackPackets;
+    Until([&] { return multitrackPackets > packetsAfter && encoderCount == encoderCountBefore; });
+    obs_output_force_stop(stream);
+    Until([&] { return !obs_output_active(stream); });
+    obs_canvas_remove(vertical);
+    std::cout << "PASS: active OBS multitrack encoders are shared by canvas without modifying the primary stream\n";
+}
+
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     try {
@@ -1454,6 +1552,7 @@ int main(int argc, char** argv) {
             PrimaryFixtures(cookie.fileName(), portrait, landscape, argc > 2 ? QString::fromUtf8(argv[2]) : QString());
             RunFixtures(cookie.fileName(), portrait, landscape);
             CanvasFollowingFixture(cookie.fileName());
+            SharedStreamingEncoderFixture(cookie.fileName());
             samples.request_stop(); samples.join();
             for (int i = 0; i < 3; ++i) obs_set_output_source(i, nullptr);
             // The main canvas owns scene references in OBS 32.2. Remove our
