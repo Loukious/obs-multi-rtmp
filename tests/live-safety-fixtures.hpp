@@ -2,6 +2,7 @@
 #include "live_safety.hpp"
 #include "tiktok_studio_session.hpp"
 #include <QUrlQuery>
+#include <algorithm>
 
 inline QJsonObject SafetyRecord()
 {
@@ -39,6 +40,15 @@ inline void LiveSafetyFixtures()
             if (failFirstList) { failFirstList = false; return {503, R"({"message":"fixture host unavailable"})"}; }
             Check(method == "GET" && (query.queryItemValue("violation_list_type") == "0" || query.queryItemValue("violation_list_type") == "1"), "Violation list type sent in signed GET query");
             Check(query.queryItemValue("aid") == (signature.value("implementation") == "mobile" ? "1233" : "8311"), "Violation list uses the selected desktop/mobile request identity");
+            if (signature.value("implementation") == "mobile") {
+                Check(signature.value("body_base64").isNull(), "Android signs violation GETs as bodyless requests");
+                Check(signature.value("params").isString() && signature.value("params").toString().isEmpty() &&
+                    signature.value("url").toString().toUtf8() == url.toEncoded(), "Android signs the exact violation request URL without appending the query again");
+                const auto contentTypes = std::count_if(headers.begin(), headers.end(), [](const auto& header) {
+                    return header.first.compare("Content-Type", Qt::CaseInsensitive) == 0;
+                });
+                Check(contentTypes == 1, "Android violation GET sends a single Content-Type header");
+            }
             return {200, Json({{"status_code", 0}, {"data", QJsonObject{{"active_count", 0}, {"records", listed ? QJsonArray{record} : QJsonArray{}}}}})};
         }
         if (path == "/webcast/perception/violation/info/") {

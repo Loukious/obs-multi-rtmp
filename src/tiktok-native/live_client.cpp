@@ -472,7 +472,8 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 		headers.push_back({"X-Gorgon", signatures.x_gorgon});
 	}
 	headers += extra_headers;
-	headers.push_back({"Content-Type", content_type});
+	if (!account.mobile)
+		headers.push_back({"Content-Type", content_type});
 	headers.push_back({"Pragma", "no-cache"});
 	headers.push_back({"Cache-Control", "no-cache"});
 	headers.push_back({"X-Khronos", signatures.x_khronos});

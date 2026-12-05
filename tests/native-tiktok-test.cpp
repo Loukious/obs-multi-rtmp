@@ -124,7 +124,10 @@ void MobileDeviceFixtures()
         ++requests;
         Check(method == "POST" && url.host() == "log-va.tiktokv.com" && url.path() == "/service/2/device_register/", "Android registration uses only the direct bootstrap endpoint");
         Check(headers.contains({"x-ss-stub", QCryptographicHash::hash(body, QCryptographicHash::Md5).toHex()}), "Native request sends the hashed registration bytes");
-        for (const auto& [name, value] : headers) Check(name.toLower() != "x-rapidapi-key" && name.toLower() != "cookie", "Bootstrap sends no account credentials");
+        for (const auto& [name, value] : headers) {
+            Check(name.toLower() != "x-rapidapi-key" && name.toLower() != "cookie", "Bootstrap sends no account credentials");
+            Check(name.compare("accept-encoding", Qt::CaseInsensitive) != 0, "Bootstrap leaves response encoding negotiation to libcurl");
+        }
         return TikTokHttpFixtureResponse{200, fail ? QByteArray(R"({"status_code":7,"message":"Error","data":{"description":"Android device registration denied"}})") :
             QByteArray(R"({"data":{"device_id_str":"9876543210987654321","install_id_str":"8765432109876543210","device_token":"fixture","ssid":"saved"}})")};
     };
@@ -154,7 +157,7 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
         ".tiktok.com\tTRUE\t/\tTRUE\t0\tstore-idc\tc-alisg\n";
     int creates = 0, finishes = 0, prepares = 0;
     bool created = false;
-    QByteArray signedBody, signedQuery;
+    QByteArray signedBody, signedUrl;
     QJsonObject room{{"id_str", "9001"}, {"stream_id_str", "9002"}, {"owner_user_id_str", "9003"},
         {"stream_url", QJsonObject{{"rtmp_push_url", incompleteRoom ? "bad-url" : "rtmp://ingest.example/live/key?fixture=1"}}}};
     tiktok_http_fixture = [&](const QByteArray &method, const QUrl &url, const TikTokHttpHeaders &headers,
@@ -166,12 +169,13 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
         if (path == "/signatures") {
             const auto request = QJsonDocument::fromJson(body).object();
             Check(request.value("aid").toString() == (mobile ? "1233" : "8311"), "signer aid matches selected client");
-            signedQuery = request.value("params").toString().toUtf8();
             if (mobile) {
                 Check(request.value("implementation") == "mobile" && request.value("install_id") == account.install_id,
                     "Android signer gets implementation and install ID");
                 signedBody = QByteArray::fromBase64(request.value("body_base64").toString().toLatin1());
-                Check(!request.value("url").toString().isEmpty() && request.value("headers").isObject(), "Android signer receives URL and headers");
+                signedUrl = request.value("url").toString().toUtf8();
+                Check(!signedUrl.isEmpty() && request.value("params").toString().isEmpty() && request.value("headers").isObject(),
+                    "Android signer receives the full URL and headers without a second query");
             }
             return {200, R"({"headers":{"x-khronos":"1700000000","x-ladon":"ladon","x-argus":"argus","x-gorgon":"gorgon"}})"};
         }
@@ -205,7 +209,7 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
             if (mobile) {
                 Check(!form.hasQueryItem("live_studio") && !query.hasQueryItem("live_mode"), "Android camera LIVE excludes desktop fields");
                 Check(form.queryItemValue("chat_l_2") == "1" && form.queryItemValue("age_restricted") == "4", "mobile LIVE options");
-                Check(body == signedBody && url.query(QUrl::FullyEncoded).toUtf8() == signedQuery, "sign exactly the transmitted mobile bytes");
+                Check(body == signedBody && url.toEncoded() == signedUrl, "sign exactly the transmitted mobile URL and body");
                 bool gorgon = false;
                 for (const auto &[name, value] : headers) if (name == "X-Gorgon" && value == "gorgon") gorgon = true;
                 Check(gorgon, "Android signed request includes X-Gorgon");

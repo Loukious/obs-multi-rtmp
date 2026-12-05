@@ -135,7 +135,8 @@ TikTokRequestSignatureHeaders RapidApiRequestSigner::fetch(const HostedSigningSe
 		{QStringLiteral("aid"), input.aid},
 		{QStringLiteral("device_id"), input.device_id},
 		{QStringLiteral("license_id"), 1877999593},
-		{QStringLiteral("params"), QString::fromUtf8(input.encoded_query)},
+		// The mobile URL already contains the complete query. The signer appends any separate params.
+		{QStringLiteral("params"), input.mobile ? QStringLiteral("") : QString::fromUtf8(input.encoded_query)},
 		{QStringLiteral("stub"), QString::fromLatin1(input.body_stub)},
 	};
 	if (input.mobile) {
@@ -143,7 +144,8 @@ TikTokRequestSignatureHeaders RapidApiRequestSigner::fetch(const HostedSigningSe
 		if (!input.sdk_context.isEmpty()) payload.insert("sdk_context", input.sdk_context);
 		payload.insert("url", input.url);
 		payload.insert("headers", input.headers);
-		payload.insert("body_base64", QString::fromLatin1(input.body.toBase64()));
+		// The signer hashes an explicitly empty body, but a bodyless GET has no body to hash.
+		payload.insert("body_base64", input.body.isNull() ? QJsonValue(QJsonValue::Null) : QJsonValue(QString::fromLatin1(input.body.toBase64())));
 		payload.insert("install_id", input.install_id);
 	}
 	const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);

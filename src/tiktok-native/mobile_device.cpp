@@ -265,7 +265,8 @@ MobileRegistrationRequest prepare_mobile_registration(const QJsonObject& profile
     require(raw.size() <= 32768, "Android registration payload exceeds 32 KiB.");
     MobileRegistrationRequest request;
     request.body = encoding == "json" ? raw : encoding == "ttencrypt" ? encrypt_mobile_registration(gzip(raw), seed) : gzip(raw);
-    request.headers = {{"content-type", "application/json; charset=utf-8"}, {"accept-encoding", "gzip"},
+    // CurlSession advertises only the response encodings supported by its libcurl build.
+    request.headers = {{"content-type", "application/json; charset=utf-8"},
         {"accept", "application/json"}, {"x-tt-request-tag", header.contains("device_id") && header.contains("install_id") ? "t=0;n=0" : "t=0;n=1"},
         {"x-ss-stub", QCryptographicHash::hash(encoding == "json-gzip" ? raw : request.body, QCryptographicHash::Md5).toHex()}};
     if (encoding == "gzip") { query["tt_data"] = "a"; request.headers[0].second = "application/octet-stream;tt-data=a"; }
