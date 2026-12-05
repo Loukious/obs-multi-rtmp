@@ -1496,6 +1496,7 @@ static void SharedStreamingEncoderFixture(const QString& cookiePath)
     obs_encoder_set_video(landscape, obs_canvas_get_video(main));
     obs_encoder_set_video(landscapeScaled, obs_canvas_get_video(main));
     obs_encoder_set_scaled_size(landscapeScaled, 160, 90);
+    obs_encoder_set_gpu_scale_type(landscapeScaled, OBS_SCALE_BICUBIC);
     obs_encoder_set_video(portrait, obs_canvas_get_video(vertical));
     obs_encoder_set_frame_rate_divisor(portrait, 2);
     Check(obs_encoder_set_group(landscape, group.get()) && obs_encoder_set_group(landscapeScaled, group.get()) &&
@@ -1504,10 +1505,13 @@ static void SharedStreamingEncoderFixture(const QString& cookiePath)
     obs_output_set_video_encoder2(stream, landscapeScaled, 1);
     obs_output_set_video_encoder2(stream, portrait, 2);
     Check(ReadStreamingVideoEncoders(stream, main).empty(), "Inactive multitrack output offers no reusable encoders");
+    CaptureStreamingVideoEncoderCanvases(stream);
     Check(obs_output_start(stream), "Start the fixture multitrack output");
     Until([] { return multitrackPackets > 3; });
     const auto mainTracks = ReadStreamingVideoEncoders(stream, main);
     const auto verticalTracks = ReadStreamingVideoEncoders(stream, vertical);
+    Check(obs_encoder_parent_video(landscapeScaled) != obs_canvas_get_video(main),
+        "OBS GPU scaling puts the encoder on a separate video mix");
     Check(mainTracks.size() == 2 && mainTracks[0].encoder == landscape && mainTracks[1].encoder == landscapeScaled &&
         mainTracks[1].width == 160 && mainTracks[1].height == 90 && verticalTracks.size() == 1 &&
         verticalTracks.front().encoder == portrait && verticalTracks.front().fpsDivisor == 2,
@@ -1534,19 +1538,20 @@ static void SharedStreamingEncoderFixture(const QString& cookiePath)
     DualOutputSession session;
     Check(!session.Start(config, {}, stream) && session.Error().contains("Dual.Error.StreamingEncoderUnavailable") &&
         creates == createsBefore, "A missing rendition fails before opening a TikTok room");
-    p.encoderId = verticalTracks.front().id;
+    p.encoderId = AutomaticStreamingVideoEncoderId(p.canvasUuid);
     for (auto& sample : stats) sample.Reset();
     if (!session.Start(config, {}, stream)) throw std::runtime_error("Share both streaming encoders: " + session.Error().toStdString());
     Until([&] { return session.Live() && stats[0].signedSize && stats[1].signedSize; });
     Check(session.VideoEncoder(true) == portrait && session.VideoEncoder(false) == landscape &&
         encoderCount == encoderCountBefore + 1 && !multitrackSignedPacket,
-        "TikTok reuses both grouped encoders and adds its signing only to its own packets");
+        "Automatic portrait and explicit landscape reuse share the grouped encoders without modifying primary packets");
     session.Stop();
     Until([&] { return !session.Running(); });
     const int packetsAfter = multitrackPackets;
     Until([&] { return multitrackPackets > packetsAfter && encoderCount == encoderCountBefore; });
     obs_output_force_stop(stream);
     Until([&] { return !obs_output_active(stream); });
+    CaptureStreamingVideoEncoderCanvases(nullptr);
     obs_canvas_remove(vertical);
     std::cout << "PASS: active OBS multitrack encoders are shared by canvas without modifying the primary stream\n";
 }

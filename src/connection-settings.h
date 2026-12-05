@@ -29,7 +29,7 @@ public:
     bool Validate();
     void SetMethodChangedCallback(std::function<void()> callback);
     void SetContentChangedCallback(std::function<void()> callback);
-    bool UsesDualLayout() const;
+    bool ShowsDualLayout() const;
     void SetLayoutPreview(std::function<void(const LayoutVideoConfig&)> callback);
     DualLayoutWidget* LayoutSettings() const { return dual_; }
 

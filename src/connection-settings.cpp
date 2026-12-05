@@ -454,9 +454,9 @@ void ConnectionSettingsWidget::SetContentChangedCallback(std::function<void()> c
     category_->SetContentChangedCallback(std::move(callback));
 }
 
-bool ConnectionSettingsWidget::UsesDualLayout() const
+bool ConnectionSettingsWidget::ShowsDualLayout() const
 {
-    return static_cast<ConnectionMethod>(method_->currentData().toInt()) == ConnectionMethod::TikTokLiveStudio && dual_->Enabled();
+    return static_cast<ConnectionMethod>(method_->currentData().toInt()) == ConnectionMethod::TikTokLiveStudio && dual_->ShowsDualLayout();
 }
 void ConnectionSettingsWidget::UpdateDualAccess()
 {

@@ -30,6 +30,8 @@ public:
     void Load(const DualLayoutConfig& config);
     void Save(DualLayoutConfig& config) const;
     bool Enabled() const;
+    bool ShowsDualLayout() const { return Enabled() || pendingSavedDual_; }
+    void RefreshCatalog();
     void SetChangedCallback(std::function<void()> callback) { changed_ = std::move(callback); }
     std::function<void(const LayoutVideoConfig&)> preview;
     std::function<bool(const std::string&, nlohmann::json&, int&, bool)> editEncoder;
@@ -44,7 +46,6 @@ private:
     struct VideoFields { QGroupBox* group; QComboBox *scene, *encoder, *fit, *canvas; QWidget* canvasLabel; QSpinBox *width, *height, *bitrate, *fps; QPushButton* advanced; AudioFields audio; nlohmann::json params = nlohmann::json::object(); std::optional<LayoutVideoConfig> prepared; QString inputId; };
     AudioFields AddAudio(const QString& prefix, QWidget* parent);
     VideoFields AddVideo(const QString& prefix, const char* title, QWidget* parent);
-    void RefreshCatalog();
     void UpdateVideoEncoderControls(const VideoFields& fields);
     void Visibility();
     void UpdateBandwidth();

@@ -436,8 +436,8 @@ class EditTargetPanelImpl: public EditTargetPanel
             updateServiceTab();
             connectionSettings_ = new ConnectionSettingsWidget(serviceSettings_, tab);
             connectionSettings_->SetContentChangedCallback([this] {
-                if (singleVideo_) singleVideo_->setVisible(!connectionSettings_->UsesDualLayout());
-                if (singleAudio_) singleAudio_->setVisible(!connectionSettings_->UsesDualLayout());
+                if (singleVideo_) singleVideo_->setVisible(!connectionSettings_->ShowsDualLayout());
+                if (singleAudio_) singleAudio_->setVisible(!connectionSettings_->ShowsDualLayout());
                 NotifyContentSizeChanged();
             });
             connectionSettings_->SetLayoutPreview([this](const LayoutVideoConfig& config) { ShowLayoutPreview(config, this); });
@@ -462,7 +462,9 @@ class EditTargetPanelImpl: public EditTargetPanel
             tab->addTab(outputSettings_, obs_module_text("Tab.Output"));
         }
 
-        QObject::connect(tab, &QTabWidget::currentChanged, [this](int) {
+        QObject::connect(tab, &QTabWidget::currentChanged, [this, tab](int index) {
+            if (tab->widget(index) == videoPage_ && connectionSettings_->ShowsDualLayout())
+                connectionSettings_->LayoutSettings()->RefreshCatalog();
             NotifyContentSizeChanged();
         });
 

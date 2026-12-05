@@ -61,7 +61,7 @@ DualUiCatalog ReadDualUiCatalog()
             std::none_of(result.scenes.begin(), result.scenes.end(), [&](const auto& scene) { return scene.canvasId == canvas.id; });
     });
     OBSOutputAutoRelease stream = obs_frontend_get_streaming_output();
-    if (stream && (obs_output_get_flags(stream) & OBS_OUTPUT_MULTI_TRACK_VIDEO)) {
+    if (stream) {
         for (const auto& choice : result.liveCanvases) {
             OBSCanvasAutoRelease canvas = obs_get_canvas_by_uuid(choice.id.toUtf8().constData());
             for (const auto& track : ReadStreamingVideoEncoders(stream, canvas)) {
@@ -386,7 +386,12 @@ DualLayoutWidget::DualLayoutWidget(QWidget* parent, std::function<DualUiCatalog(
     audioLayout->addWidget(hint);
     layout->addWidget(settings_);
     QObject::connect(mode_, &QComboBox::currentIndexChanged, this, [this] { Visibility(); });
-    QObject::connect(mode_, &QComboBox::activated, this, [this] { pendingSavedDual_ = false; });
+    QObject::connect(mode_, &QComboBox::activated, this, [this] {
+        if (pendingSavedDual_) {
+            pendingSavedDual_ = false;
+            Visibility();
+        }
+    });
     QObject::connect(sameAudio_, &QCheckBox::toggled, this, [this](bool shared) {
         if (!shared && !independentInitialized_) {
             LayoutAudioConfig audio; SaveAudio(shared_, audio);
@@ -449,12 +454,18 @@ void DualLayoutWidget::RefreshCatalog()
         f->width->setEnabled(selected.isEmpty() && !follows); f->height->setEnabled(selected.isEmpty() && !follows); f->fit->setEnabled(selected.isEmpty() && !follows);
         auto encoders = catalog.videoEncoders;
         const bool portrait = f == &portrait_;
-        if (!nativeCanvasMode_ && follows && (portrait ? f->width->value() < f->height->value() : f->width->value() > f->height->value())) {
+        const auto canvas = std::find_if(catalog.liveCanvases.begin(), catalog.liveCanvases.end(),
+            [&](const auto& item) { return sourceId == "canvas:" + item.id; });
+        const bool canReuse = !nativeCanvasMode_ && canvas != catalog.liveCanvases.end() &&
+            (portrait ? canvas->width < canvas->height : canvas->width > canvas->height);
+        if (canReuse) {
+            encoders.push_back({QString::fromStdString(AutomaticStreamingVideoEncoderId(canvas->id.toStdString())),
+                QString::fromUtf8(obs_module_text("Dual.StreamingEncoderAutomatic")), canvas->id});
             for (const auto& track : catalog.streamingEncoders)
-                if (sourceId == "canvas:" + track.canvasId) encoders.push_back(track);
+                if (canvas->id == track.canvasId) encoders.push_back(track);
         }
         Choices(f->encoder, encoders, false);
-        f->encoder->setToolTip(!nativeCanvasMode_ && follows ? obs_module_text("Dual.StreamingEncoderHint") : "");
+        f->encoder->setToolTip(canReuse ? obs_module_text("Dual.StreamingEncoderHint") : "");
         UpdateVideoEncoderControls(*f);
         Choices(f->audio.encoder, catalog.audioEncoders, false);
     }
@@ -565,8 +576,9 @@ void DualLayoutWidget::SetNativeCanvasMode(bool enabled) {
 }
 void DualLayoutWidget::Visibility()
 {
-    settings_->setVisible(Enabled()); shared_.widget->setVisible(sameAudio_->isChecked());
-    videoSettings_->setVisible(Enabled()); audioSettings_->setVisible(Enabled());
+    const bool showDual = ShowsDualLayout();
+    settings_->setVisible(showDual); shared_.widget->setVisible(sameAudio_->isChecked());
+    videoSettings_->setVisible(showDual); audioSettings_->setVisible(showDual);
     portraitAudio_->setVisible(!sameAudio_->isChecked()); landscapeAudio_->setVisible(!sameAudio_->isChecked());
     portrait_.audio.widget->setVisible(!sameAudio_->isChecked()); landscape_.audio.widget->setVisible(!sameAudio_->isChecked());
     UpdateBandwidth();
@@ -582,13 +594,19 @@ void DualLayoutWidget::UpdateBandwidth()
 }
 void DualLayoutWidget::SetAccess(std::optional<bool> available, bool cameraLive)
 {
+    const bool showedDual = ShowsDualLayout();
     canDual_ = available.value_or(false) && cameraLive;
     auto item = static_cast<QStandardItemModel*>(mode_->model())->item(1);
     item->setEnabled(canDual_);
     item->setToolTip(obs_module_text(!cameraLive ? "Dual.Error.CameraOnly" : !available.has_value() ? "Dual.AccessUnknown" :
         !*available ? "Dual.AccessLocked" : "Dual.AccessAvailable"));
     mode_->setToolTip(item->toolTip());
-    if (!canDual_ && Enabled()) mode_->setCurrentIndex(0);
-    if (canDual_ && pendingSavedDual_) mode_->setCurrentIndex(1);
-    if (available.has_value() || !cameraLive) pendingSavedDual_ = false;
+    {
+        QSignalBlocker block(mode_);
+        if (!available.has_value() && cameraLive && Enabled()) pendingSavedDual_ = true;
+        if (!canDual_ && Enabled()) mode_->setCurrentIndex(0);
+        if (canDual_ && pendingSavedDual_) mode_->setCurrentIndex(1);
+        if (available.has_value() || !cameraLive) pendingSavedDual_ = false;
+    }
+    if (showedDual != ShowsDualLayout()) Visibility();
 }

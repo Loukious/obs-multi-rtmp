@@ -863,11 +863,11 @@ static void CheckSharedStreamingEncoders()
 {
     const QString portraitId = "obs-streaming:vertical:1:h264:720x1280:2";
     const QString landscapeId = "obs-streaming:main:0:h264:1920x1080:1";
+    const QString portraitAutomatic = "obs-streaming:vertical:auto";
+    const QString landscapeAutomatic = "obs-streaming:main:auto";
     DualUiCatalog catalog{{{"scene", "Fixed scene"}}, {{"test_h264", "H.264"}}, {{"ffmpeg_aac", "AAC"}}};
     catalog.liveCanvases = {{"main", "OBS main", 1920, 1080}, {"vertical", "Vertical", 1080, 1920}};
-    catalog.streamingEncoders = {{portraitId, "OBS portrait", "vertical"}, {landscapeId, "OBS landscape", "main"}};
     DualLayoutWidget widget(nullptr, [&] { return catalog; });
-    widget.SetAccess(true);
     OutputTargetConfig target;
     target.id = "shared-video";
     target.connectionMethod = ConnectionMethod::TikTokLiveStudio;
@@ -878,6 +878,19 @@ static void CheckSharedStreamingEncoders()
     widget.Load(target.dualLayout);
     auto portrait = widget.findChild<QComboBox*>("portraitVideoEncoder");
     auto landscape = widget.findChild<QComboBox*>("landscapeVideoEncoder");
+    Check(widget.ShowsDualLayout() && !widget.Enabled() && !widget.VideoSettings()->isHidden(),
+        "A saved Dual Layout shows its encoder settings during the eligibility check");
+    Check(portrait->findData(portraitAutomatic) >= 0 && portrait->findData(landscapeAutomatic) < 0 &&
+        landscape->findData(landscapeAutomatic) >= 0 && landscape->findData(portraitAutomatic) < 0,
+        "Automatic reuse is available before streaming and scoped to the followed canvas");
+    portrait->setCurrentIndex(portrait->findData(portraitAutomatic));
+    widget.Save(target.dualLayout);
+    Check(target.dualLayout.portrait.encoderId == portraitAutomatic.toStdString() && widget.Validate(target),
+        "The offline reuse selection can be saved");
+    widget.SetAccess(true);
+    catalog.streamingEncoders = {{portraitId, "OBS portrait", "vertical"}, {landscapeId, "OBS landscape", "main"}};
+    widget.RefreshCatalog();
+    Check(portrait->currentData() == portraitAutomatic, "Live tracks do not replace an automatic selection");
     Check(portrait->findData(portraitId) >= 0 && portrait->findData(landscapeId) < 0 &&
         landscape->findData(landscapeId) >= 0 && landscape->findData(portraitId) < 0, "Only tracks on the layout's live canvas are offered");
     portrait->setCurrentIndex(portrait->findData(portraitId));
@@ -897,6 +910,10 @@ static void CheckSharedStreamingEncoders()
     target.dualLayout.portrait.followCanvas = false;
     target.dualLayout.portrait.sceneUuid = "scene";
     Check(!widget.Validate(target), "Reusing a streaming encoder requires the encoder's live canvas");
+    widget.SetAccess(std::nullopt);
+    Check(widget.ShowsDualLayout() && !widget.VideoSettings()->isHidden(), "Rechecking access keeps the saved layout visible");
+    widget.SetAccess(false);
+    Check(!widget.ShowsDualLayout() && widget.VideoSettings()->isHidden(), "A confirmed restriction returns the editor to Single Layout");
 }
 
 static void CheckLoginControls()

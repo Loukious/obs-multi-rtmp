@@ -3,6 +3,7 @@
 #include "canvas-source.h"
 #include "output-config.h"
 #include <obs.hpp>
+#include <array>
 #include <cstring>
 #include <string_view>
 #include <vector>
@@ -12,6 +13,11 @@ inline constexpr std::string_view StreamingVideoEncoderPrefix = "obs-streaming:"
 inline bool IsStreamingVideoEncoder(std::string_view id)
 {
     return id.rfind(StreamingVideoEncoderPrefix, 0) == 0;
+}
+
+inline std::string AutomaticStreamingVideoEncoderId(std::string_view canvasId)
+{
+    return std::string(StreamingVideoEncoderPrefix) + std::string(canvasId) + ":auto";
 }
 
 inline bool ReusesStreamingVideo(const DualLayoutConfig& config)
@@ -27,17 +33,57 @@ struct StreamingVideoEncoder {
     std::string id;
 };
 
+struct StreamingVideoEncoderCanvases {
+    struct Track {
+        OBSWeakEncoder encoder;
+        OBSWeakCanvas canvas;
+    };
+    OBSWeakOutput output;
+    std::array<Track, MAX_OUTPUT_VIDEO_ENCODERS> tracks;
+};
+
+inline StreamingVideoEncoderCanvases streamingVideoEncoderCanvases;
+
+inline void CaptureStreamingVideoEncoderCanvases(obs_output_t* output)
+{
+    auto& captured = streamingVideoEncoderCanvases;
+    captured = {};
+    if (!output || obs_output_active(output) || !(obs_output_get_flags(output) & OBS_OUTPUT_MULTI_TRACK_VIDEO)) return;
+    captured.output = OBSGetWeakRef(output);
+    for (size_t track = 0; track < captured.tracks.size(); ++track) {
+        auto* encoder = obs_output_get_video_encoder2(output, track);
+        auto* video = encoder ? obs_encoder_parent_video(encoder) : nullptr;
+        if (!video) continue;
+        OBSWeakCanvas canvas;
+        auto match = std::pair{video, &canvas};
+        obs_enum_canvases([](void* param, obs_canvas_t* candidate) {
+            auto& [video, match] = *static_cast<std::pair<video_t*, OBSWeakCanvas*>*>(param);
+            if (obs_canvas_get_video(candidate) != video) return true;
+            *match = OBSGetWeakRef(candidate);
+            return false;
+        }, &match);
+        if (canvas) captured.tracks[track] = {OBSGetWeakRef(encoder), std::move(canvas)};
+    }
+}
+
 inline std::vector<StreamingVideoEncoder> ReadStreamingVideoEncoders(obs_output_t* output, obs_canvas_t* canvas)
 {
     std::vector<StreamingVideoEncoder> result;
     obs_video_info info{};
-    if (!output || !(obs_output_get_flags(output) & OBS_OUTPUT_MULTI_TRACK_VIDEO) ||
-        !obs_output_active(output) || !ReadFollowCanvasVideo(canvas, info)) return result;
+    if (!output || !obs_output_active(output) || !ReadFollowCanvasVideo(canvas, info)) return result;
 
     auto* video = obs_canvas_get_video(canvas);
+    const auto& captured = streamingVideoEncoderCanvases;
+    const bool sameOutput = captured.output && obs_weak_output_references_output(captured.output, output);
     for (size_t track = 0; track < MAX_OUTPUT_VIDEO_ENCODERS; ++track) {
         OBSEncoder encoder = obs_output_get_video_encoder2(output, track);
-        if (!encoder || !obs_encoder_active(encoder) || obs_encoder_parent_video(encoder) != video) continue;
+        if (!encoder || !obs_encoder_active(encoder)) continue;
+        if (obs_encoder_parent_video(encoder) != video) {
+            // GPU scaling can change the encoder's video pointer at startup.
+            const auto& binding = captured.tracks[track];
+            if (!sameOutput || !binding.encoder || !obs_weak_encoder_references_encoder(binding.encoder, encoder) ||
+                OBSGetStrongRef(binding.canvas).Get() != canvas) continue;
+        }
         const auto* codec = obs_encoder_get_codec(encoder);
         if (!codec || (strcmp(codec, "h264") && strcmp(codec, "hevc"))) continue;
         const auto width = obs_encoder_get_width(encoder), height = obs_encoder_get_height(encoder);

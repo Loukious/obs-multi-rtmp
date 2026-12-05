@@ -86,8 +86,9 @@ OBSEncoder MakeVideo(const LayoutVideoConfig& config, const std::string& name, v
 OBSEncoder ResolveStreamingVideo(obs_output_t* output, const LayoutVideoConfig& config)
 {
     OBSCanvasAutoRelease canvas = obs_get_canvas_by_uuid(config.canvasUuid.c_str());
+    const bool automatic = config.encoderId == AutomaticStreamingVideoEncoderId(config.canvasUuid);
     for (const auto& track : ReadStreamingVideoEncoders(output, canvas)) {
-        if (track.id == config.encoderId) return track.encoder;
+        if (automatic || track.id == config.encoderId) return track.encoder;
     }
     return {};
 }
