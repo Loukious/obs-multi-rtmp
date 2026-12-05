@@ -3,6 +3,7 @@
 #include "tiktok-mobile-output.h"
 
 #include <obs-module.h>
+#include <obs.hpp>
 #include <obs-avc.h>
 #include <obs-hevc.h>
 #include <QObject>
@@ -44,7 +45,9 @@ struct MobileOutput {
     obs_output_t *output;
     std::thread worker;
     QObject notifications;
-    std::mutex mutex;
+    std::mutex workerMutex;
+    uint64_t generation = 0;
+    std::mutex packetMutex;
     std::condition_variable wake;
     std::deque<Packet> queue;
     size_t queuedBytes = 0;
@@ -55,7 +58,17 @@ struct MobileOutput {
     int64_t baseDtsUs = 0;
 
     explicit MobileOutput(obs_output_t *value) : output(value) {}
-    ~MobileOutput() { stop = true; wake.notify_all(); if (worker.joinable()) worker.join(); }
+    ~MobileOutput() { CancelWorker(); }
+
+    void CancelWorker()
+    {
+        {
+            std::lock_guard lock(packetMutex);
+            stop = true;
+        }
+        wake.notify_all();
+        if (worker.joinable()) worker.join();
+    }
 
     static int Interrupt(void *opaque)
     {
@@ -110,7 +123,7 @@ struct MobileOutput {
         return true;
     }
 
-    void Run(std::string url, std::string startup)
+    void Run(std::string url, std::string startup, uint64_t runGeneration)
     {
         AVFormatContext *format = nullptr;
         bool capturing = false, header = false;
@@ -124,8 +137,11 @@ struct MobileOutput {
             if (status >= 0) {
                 Deadline();
                 AVDictionary *options = nullptr;
-                av_dict_set(&options, "rw_timeout", "5000000", 0);
-                status = avio_open2(&format->pb, url.c_str(), AVIO_FLAG_WRITE, &format->interrupt_callback, &options);
+                status = av_dict_set(&options, "rw_timeout", "5000000", 0);
+                if (status >= 0 && url.rfind("rtmps://", 0) == 0)
+                    status = av_dict_set(&options, "tls_verify", "1", 0);
+                if (status >= 0)
+                    status = avio_open2(&format->pb, url.c_str(), AVIO_FLAG_WRITE, &format->interrupt_callback, &options);
                 av_dict_free(&options);
             }
             if (status >= 0) { Deadline(); status = avformat_write_header(format, nullptr); header = status >= 0; }
@@ -137,7 +153,7 @@ struct MobileOutput {
             while (capturing && status >= 0 && !stop && !failed) {
                 Packet packet;
                 {
-                    std::unique_lock lock(mutex);
+                    std::unique_lock lock(packetMutex);
                     wake.wait(lock, [this] { return stop || failed || !queue.empty(); });
                     if (stop || failed) break;
                     packet = std::move(queue.front()); queue.pop_front(); queuedBytes -= packet.data.size();
@@ -183,20 +199,27 @@ struct MobileOutput {
             if (format->pb) { Deadline(); avio_closep(&format->pb); }
             avformat_free_context(format);
         }
-        const bool error = !stop && (failed || status < 0 || !capturing);
-        if (error) obs_output_set_last_error(output, "Mobile RTMP transport failed. Check the connection and H.264/HEVC + AAC encoders.");
+        if (stop) return;
+        obs_output_set_last_error(output, "Mobile RTMP transport failed. Check the connection and H.264/HEVC + AAC encoders.");
         // Do not log URLs, stream keys, or signed metadata.
         // Finish the worker before asking OBS to reconnect. Its reconnect thread
         // can call Start synchronously; signalling from the worker would let
         // that thread join this worker while this worker waits for OBS.
-        QMetaObject::invokeMethod(&notifications, [this, error] {
-            if (worker.joinable()) worker.join();
-            obs_output_signal_stop(output, error && !stop ? OBS_OUTPUT_DISCONNECTED : OBS_OUTPUT_SUCCESS);
+        QMetaObject::invokeMethod(&notifications, [this, runGeneration, weak = OBSGetWeakRef(output)] {
+            const auto activeOutput = OBSGetStrongRef(weak);
+            if (!activeOutput) return;
+            {
+                std::lock_guard lock(workerMutex);
+                if (stop || generation != runGeneration) return;
+                if (worker.joinable()) worker.join();
+            }
+            obs_output_signal_stop(activeOutput, stop ? OBS_OUTPUT_SUCCESS : OBS_OUTPUT_DISCONNECTED);
         }, Qt::QueuedConnection);
     }
 
     bool Start()
     {
+        std::lock_guard lock(workerMutex);
         if (worker.joinable()) worker.join();
         if (!obs_output_can_begin_data_capture(output, 0) || !obs_output_initialize_encoders(output, 0)) return false;
         auto *service = obs_output_get_service(output);
@@ -209,26 +232,30 @@ struct MobileOutput {
         std::string url = server;
         if (url.back() != '/') url += '/';
         url += key;
-        { std::lock_guard lock(mutex); queue.clear(); queuedBytes = 0; gotVideo = false; }
+        { std::lock_guard lock(packetMutex); queue.clear(); queuedBytes = 0; gotVideo = false; }
         stop = false; failed = false; totalBytes = 0; ioDeadline = 0;
-        worker = std::thread([this, url = std::move(url), startup = std::move(startup)] { Run(url, startup); });
+        worker = std::thread([this, url = std::move(url), startup = std::move(startup), runGeneration = ++generation] {
+            Run(url, startup, runGeneration);
+        });
         return true;
     }
 
     void Stop()
     {
-        stop = true; wake.notify_all();
-        // During OBS's reconnect delay the previous worker is already joined.
-        // There is then no worker left to deliver the cancellation signal.
-        if (!worker.joinable()) obs_output_signal_stop(output, OBS_OUTPUT_SUCCESS);
+        {
+            std::lock_guard lock(workerMutex);
+            CancelWorker();
+        }
+        // libobs can wait for this signal while releasing the output on the GUI thread.
+        obs_output_signal_stop(output, OBS_OUTPUT_SUCCESS);
     }
 
     void Push(encoder_packet *packet)
     {
+        std::lock_guard lock(packetMutex);
         if (stop || failed) return;
         if (!packet) { failed = true; wake.notify_all(); return; }
         if (packet->track_idx || !packet->data || !packet->size) return;
-        std::lock_guard lock(mutex);
         const bool video = packet->type == OBS_ENCODER_VIDEO;
         if (!gotVideo) {
             if (!video || !packet->keyframe) return;

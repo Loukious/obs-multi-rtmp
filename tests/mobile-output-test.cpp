@@ -84,7 +84,6 @@ int main(int argc, char **argv)
             OBSDataAutoRelease settings = obs_data_create();
             const QByteArray startup = R"({"frametype":"1","lid":"1","signinfo":"fixture","signvalue":"fixture","signversion":"2.0"})";
             obs_data_set_string(settings, TikTokStartupMetadataSetting, startup.constData());
-            OBSOutputAutoRelease output = obs_output_create(TikTokMobileOutputId, "mobile test", settings, nullptr);
             OBSDataAutoRelease serviceSettings = obs_data_create();
             obs_data_set_string(serviceSettings, "server", argc > 2 ? argv[2] : temp.path().toUtf8().constData());
             obs_data_set_string(serviceSettings, "key", "mobile.flv");
@@ -92,14 +91,22 @@ int main(int argc, char **argv)
             OBSEncoder v = obs_video_encoder_create("mobile_test_h264", "video", nullptr, nullptr);
             OBSEncoder a = obs_audio_encoder_create("mobile_test_aac", "audio", nullptr, 0, nullptr);
             obs_encoder_set_video(v, obs_get_video()); obs_encoder_set_audio(a, obs_get_audio());
-            obs_output_set_video_encoder(output, v); obs_output_set_audio_encoder(output, a, 0); obs_output_set_service(output, service);
-            obs_output_set_reconnect_settings(output, 0, 0);
             std::atomic_bool stopped{false};
-            signal_handler_connect(obs_output_get_signal_handler(output), "stop", [](void *p, calldata_t *) {
-                *static_cast<std::atomic_bool *>(p) = true;
-            }, &stopped);
-            // Restart the same output to exercise worker cleanup and fresh FLV headers.
-            for (int attempt = 0; attempt < (argc > 2 ? 1 : 2); ++attempt) {
+            const auto makeOutput = [&] {
+                OBSOutputAutoRelease output = obs_output_create(TikTokMobileOutputId, "mobile test", settings, nullptr);
+                Check(bool(output), "Create the mobile output");
+                obs_output_set_video_encoder(output, v);
+                obs_output_set_audio_encoder(output, a, 0);
+                obs_output_set_service(output, service);
+                obs_output_set_reconnect_settings(output, 0, 0);
+                signal_handler_connect(obs_output_get_signal_handler(output), "stop", [](void *p, calldata_t *) {
+                    *static_cast<std::atomic_bool *>(p) = true;
+                }, &stopped);
+                return output;
+            };
+            auto output = makeOutput();
+            // Restart the same output, then release active outputs directly from the GUI thread.
+            for (int attempt = 0; attempt < (argc > 2 ? 1 : 4); ++attempt) {
                 stopped = false;
                 Check(obs_output_start(output), "Mobile output did not start");
                 QElapsedTimer timer; timer.start();
@@ -107,6 +114,14 @@ int main(int argc, char **argv)
                     app.processEvents(); QThread::msleep(10);
                 }
                 Check(!stopped && obs_output_get_total_bytes(output) >= 4096, "Mobile output did not mux video packets");
+                if (attempt >= 2) {
+                    Check(obs_output_active(output), "Expected an active mobile output before GUI teardown");
+                    if (attempt == 3) obs_output_force_stop(output);
+                    output = nullptr;
+                    Check(stopped, "Releasing the output must complete the stop without processing GUI events");
+                    if (attempt == 2) output = makeOutput();
+                    continue;
+                }
                 if (argc > 2) { QThread::msleep(1200); app.processEvents(); }
                 obs_output_stop(output);
                 while (!stopped && timer.elapsed() < 7000) { app.processEvents(); QThread::msleep(10); }
