@@ -5,6 +5,7 @@
 #include "tiktok_studio_account.hpp"
 #include "tiktok_studio_game_tags.hpp"
 #include "../tiktok-live-settings.h"
+#include <QJsonArray>
 #include <QJsonObject>
 
 struct TikTokStudioLive {
@@ -29,6 +30,13 @@ TikTokDualAccess lookup_tiktok_dual_access(TikTokStudioAccountCredentials accoun
 QVector<TikTokStudioGameTag> fetch_tiktok_game_tags(const QByteArray &cookie_jar, QString *error);
 QString ping_tiktok_live(TikTokStudioLive &live, int status);
 QString end_tiktok_live(TikTokStudioLive &live);
+struct TikTokTnsIntervals {
+    int collectMs = 500;
+    int reportMs = 30000;
+};
+TikTokTnsIntervals fetch_tiktok_tns_intervals(TikTokStudioLive& live);
+bool report_tiktok_tns(TikTokStudioLive& live, const QJsonArray& details);
+QJsonArray lookup_tiktok_tns_game_programs(const QString& topic_id, const QString& game_id, const QString& game_name);
 QByteArray read_tiktok_cookie_file(const QString &path, QString *error);
 QString lookup_tiktok_username(TikTokStudioAccountCredentials account, QString *error);
 // Safety requests share the existing signer, cookies and regional host routing.

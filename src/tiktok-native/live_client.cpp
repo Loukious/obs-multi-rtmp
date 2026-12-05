@@ -28,6 +28,7 @@
 #include <QDir>
 #include <QTemporaryFile>
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <mutex>
 namespace {
@@ -1164,6 +1165,81 @@ QString ping_tiktok_live(TikTokStudioLive &live, int status)
 {
     CurlSession session(live.account.cookie_jar);
     return heartbeat_sync(session, &live.account, live.room_id, live.stream_id, status);
+}
+
+QJsonArray lookup_tiktok_tns_game_programs(const QString& topic_id, const QString& game_id, const QString& game_name)
+{
+    bool validId = false;
+    const auto id = game_id.toULongLong(&validId);
+    if (topic_id != "5" || !validId || !id || game_name.trimmed().isEmpty() || tiktok_cancel_requested()) return {};
+
+    static std::mutex mutex;
+    static DiscordGamePrograms games;
+    static bool loaded = false;
+    std::lock_guard lock(mutex);
+    if (tiktok_cancel_requested()) return {};
+    if (!loaded) {
+        // Public mapping only: no TikTok cookies, credentials, or signer calls.
+        CurlSession discovery;
+        const auto response = discovery.request("GET", "https://cdn.discordapp.com/detectables/games-v1.json",
+            {{"Accept", "application/json"}}, {}, "obs-multi-rtmp", 5000);
+        if (!response.error.isEmpty() || response.status != 200 || tiktok_cancel_requested()) return {};
+        const auto document = QJsonDocument::fromJson(response.body);
+        if (!document.isArray()) return {};
+        games = parse_discord_game_programs(document.array());
+        loaded = !games.isEmpty();
+    }
+    return discord_game_programs_for_name(games, game_name);
+}
+
+TikTokTnsIntervals fetch_tiktok_tns_intervals(TikTokStudioLive& live)
+{
+    auto& account = live.account;
+    TikTokTnsIntervals intervals;
+    if (account.mobile || !is_tiktok_session_host(account.live_webcast_host)) return intervals;
+
+    CurlSession session(account.cookie_jar);
+    auto params = studio_params(account);
+    params.append(QPair<QString, QString>{"scene", "1"});
+    const auto response = signed_request(session, account, "GET",
+        "https://" + account.live_webcast_host + "/webcast/game/basic/create_info/", params);
+    update_session_cookies(session, &account);
+    if (!response.error.isEmpty() || response.object.value("status_code").toVariant().toString() != "0")
+        return intervals;
+
+    const auto data = response.object.value("data").toObject();
+    const auto positiveMs = [&data](const char* key, int fallback) {
+        const auto field = data.value(QLatin1String(key));
+        if (field.isDouble()) {
+            const auto value = field.toInt();
+            return value > 0 ? value : fallback;
+        }
+        bool ok = false;
+        const auto value = field.toString().toLongLong(&ok);
+        return ok && value > 0 && value <= std::numeric_limits<int>::max() ? static_cast<int>(value) : fallback;
+    };
+    intervals.collectMs = positiveMs("cli_tns_collect_interval_ms", intervals.collectMs);
+    intervals.reportMs = positiveMs("tns_report_interval_ms", intervals.reportMs);
+    return intervals;
+}
+
+bool report_tiktok_tns(TikTokStudioLive& live, const QJsonArray& details)
+{
+    auto& account = live.account;
+    if (account.mobile || live.owner_user_id.isEmpty() || live.room_id.isEmpty() || details.isEmpty() ||
+        !is_tiktok_session_host(account.live_webcast_host)) return false;
+
+    // Observation and operation activity fields use fixed defaults.
+    const QJsonObject operation{{"is_allow_collect", 1}, {"keyboard_signal", 1}, {"mouse_signal", 1},
+        {"controller_signal", 0}, {"has_stream_deck_app", 0}, {"vad_signal", 1}};
+    const QJsonObject payload{{"user_id", live.owner_user_id}, {"room_id", live.room_id},
+        {"details", details}, {"operation_info", operation}};
+    CurlSession session(account.cookie_jar);
+    const auto response = signed_request(session, account, "POST",
+        "https://" + account.live_webcast_host + "/webcast/game/tns/piracy_info/", studio_params(account),
+        QJsonDocument(payload).toJson(QJsonDocument::Compact), "application/json", {}, 5000);
+    update_session_cookies(session, &account);
+    return response.error.isEmpty() && webcast_error(response.object, "TikTok LIVE source report").isEmpty();
 }
 
 QString end_tiktok_live(TikTokStudioLive &live)

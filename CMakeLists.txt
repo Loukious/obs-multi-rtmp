@@ -73,6 +73,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
   ./src/connection-settings.cpp
   src/rapidapi-quota-widget.cpp
   src/tiktok-safety.cpp
+  src/tiktok-tns-reporter.cpp
   src/connection-login.cpp
   src/streamlabs-desktop.cpp
   ./src/account-info.h
@@ -204,7 +205,7 @@ if(ENABLE_CONNECTION_TESTS)
     add_library(windows-loader-smoke MODULE tests/windows-loader-smoke.cpp)
     target_link_libraries(windows-loader-smoke PRIVATE Qt6::Widgets OBS::libobs OBS::obs-frontend-api)
     add_executable(dual-output-test tests/dual-output-test.cpp
-      src/tiktok-safety.cpp
+      src/tiktok-safety.cpp src/tiktok-tns-reporter.cpp
       src/rapidapi-quota-widget.cpp
       src/primary-canvas.cpp src/primary-output.cpp src/primary-settings.cpp
       src/dual-output-session.cpp src/dual-layout-widget.cpp src/layout-scene.cpp

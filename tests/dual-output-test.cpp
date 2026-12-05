@@ -27,6 +27,7 @@
 #include <graphics/vec4.h>
 #include <util/platform.h>
 #include <QApplication>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QFile>
@@ -56,6 +57,7 @@
 #include <atomic>
 #include <cmath>
 #include <iostream>
+#include <mutex>
 #include <thread>
 #include <Windows.h>
 
@@ -98,6 +100,11 @@ struct CaptureStats {
 static std::array<CaptureStats, 2> stats;
 static std::atomic_int outputCount{0}, encoderCount{0}, serviceCount{0};
 static std::atomic_int creates{0}, finishes{0}, batches{0}, heartbeats{0};
+static std::atomic_bool fastTns{false};
+static std::mutex tnsMutex;
+static QVector<QJsonObject> tnsReports;
+static QString tnsRoomHost;
+static bool tnsTransportMatches = true;
 static bool roomExists = false, incompatible = false, waitForCancel = false;
 static int streamlabsStarts = 0, streamlabsEnds = 0;
 static bool streamlabsReject = false;
@@ -263,13 +270,32 @@ static void RegisterSources() {
 }
 
 static void InstallHttpFixture() {
-    tiktok_http_fixture = [](const QByteArray&, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) -> TikTokHttpFixtureResponse {
+    tiktok_http_fixture = [](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders& headers, const QByteArray& body) -> TikTokHttpFixtureResponse {
         const auto path = url.path();
+        if (url.host() == "cdn.discordapp.com") {
+            Check(method == "GET" && path == "/detectables/games-v1.json" &&
+                headers == TikTokHttpHeaders{{"Accept", "application/json"}}, "Public game mapping carries no TikTok authentication");
+            return {200, R"([{"name":"Fixture Game","executables":[{"name":"bin/fixturegame.exe","os":"win32","is_launcher":false}]}])"};
+        }
         if (path == "/get_domains/v4/") return {200, "{}"};
         if (path == "/webcast/game/basic/region_check/") return {200, R"({"status_code":0,"data":{"priority_region":"gb"}})"};
         if (path == "/signatures") return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a","x-gorgon":"g"})"};
         if (path == "/webcast/eco/violation_list/") return {200, R"({"status_code":0,"data":{"active_count":0,"records":[]}})"};
-        if (path == "/webcast/game/basic/create_info/") return {200, R"({"status_code":0,"data":{"allow_multi_stream":true}})"};
+        if (path == "/webcast/game/basic/create_info/") {
+            if (fastTns) return {200, R"({"status_code":0,"data":{"allow_multi_stream":true,"tns_report_interval_ms":2000}})"};
+            return {200, R"({"status_code":0,"data":{"allow_multi_stream":true}})"};
+        }
+        if (path == "/webcast/game/tns/piracy_info/") {
+            if (!fastTns) return {200, R"({"status_code":0})"};
+            std::lock_guard lock(tnsMutex);
+            const auto stub = QCryptographicHash::hash(body, QCryptographicHash::Md5).toHex();
+            tnsTransportMatches &= method == "POST" && url.scheme() == "https" && url.host() == tnsRoomHost &&
+                QUrlQuery(url).queryItemValue("aid") == "8311" && headers.contains({"Content-Type", "application/json"}) &&
+                headers.contains({"X-SS-Stub", stub}) && headers.contains({"X-Khronos", "1"});
+            tnsReports.append(QJsonDocument::fromJson(body).object());
+            if (tnsReports.size() == 1) return {503, "{}"};
+            return {200, R"({"status_code":0})"};
+        }
         if (path == "/webcast/anchor_tool/threshold/check/") return {200, R"({"status_code":0,"data":{"allowed":true}})"};
         QJsonObject room{{"id_str", "9001"}, {"stream_id_str", "9002"}, {"owner_user_id_str", "9003"},
             {"stream_url", QJsonObject{{"rtmp_push_url", "rtmp://fixture/live/portrait"}}}};
@@ -280,6 +306,10 @@ static void InstallHttpFixture() {
             ++creates;
             lastCreateBody = QString::fromUtf8(body);
             if (nativeReject) return {200, R"({"status_code":4003019,"message":"Request failed","data":{"prompts":"LIVE restricted for this account"}})"};
+            if (fastTns) {
+                std::lock_guard lock(tnsMutex);
+                tnsRoomHost = url.host();
+            }
             roomExists = true; return {200, Json({{"data", room}})};
         }
         if (path == "/webcast/room/ping/anchor/") {
@@ -481,6 +511,49 @@ static void EditorFixture(const QString& cookiePath, obs_scene_t* portrait, obs_
     translations.clear();
 }
 
+static void TnsFixture(const OutputTargetConfig& config, const QJsonArray& gamePrograms = {})
+{
+    { std::lock_guard lock(tnsMutex); tnsReports.clear(); }
+    auto reportCount = [] { std::lock_guard lock(tnsMutex); return tnsReports.size(); };
+    fastTns = true;
+    DualOutputSession session;
+    Check(session.Start(config, {}), "Start TNS fixture session");
+    Check(reportCount() == 0, "TNS waits for live outputs and the first batch interval");
+    Until([&] { return reportCount() == 1; }, 6000);
+    Until([&] { return reportCount() == 2; }, 6000);
+    Check(session.Live(), "A rejected TNS batch leaves the TikTok session running");
+    session.Stop();
+    Until([&] { return !session.Running(); });
+    QElapsedTimer stopped; stopped.start();
+    Until([&] { return stopped.hasExpired(2300); }, 3000);
+    Check(reportCount() == 2, "Stopping the room discards later TNS batches");
+    {
+        std::lock_guard lock(tnsMutex);
+        const auto first = tnsReports.first();
+        const auto sample = first.value("details").toArray().last().toObject();
+        const auto next = tnsReports.last().value("details").toArray().last().toObject();
+        Check(tnsTransportMatches && first.value("user_id").toString() == "9003" && first.value("room_id").toString() == "9001",
+            "Signed TNS JSON goes to the room's HTTPS host with the current string IDs");
+        const QJsonObject expected{{"micro_sound", 0}, {"user_mute", 0}, {"has_microphones", false},
+            {"video_input", false}, {"browser_url", QJsonArray{}}, {"game_program", gamePrograms},
+            {"browser_info", QJsonObject{{"single_browser_info", QJsonArray{}}, {"total_cover_ratio", 0.0}}}};
+        for (const auto& report : tnsReports) {
+            for (const auto& value : report.value("details").toArray()) {
+                auto observation = value.toObject();
+                Check(observation.take("record_time").toInteger() > 1000000000000LL, "TNS observation has a current millisecond timestamp");
+                Check(observation == expected, "TNS observations contain only the requested fixed values");
+            }
+        }
+        Check(next.value("record_time").toInteger() > sample.value("record_time").toInteger() &&
+            first.value("operation_info").toObject() == QJsonObject{{"is_allow_collect", 1}, {"keyboard_signal", 1},
+                {"mouse_signal", 1}, {"controller_signal", 0}, {"has_stream_deck_app", 0}, {"vad_signal", 1}},
+            "TNS replaces a failed batch with fresh timestamps and preserves configured operation defaults");
+    }
+    fastTns = false;
+    AssertReleased();
+    std::cout << "PASS: fixed TikTok LIVE source reporting from real OBS outputs\n";
+}
+
 static void RunFixtures(const QString& cookiePath, obs_scene_t* portrait, obs_scene_t* landscape) {
     OutputTargetConfig config;
     config.id = "runtime"; config.connectionMethod = ConnectionMethod::TikTokLiveStudio;
@@ -499,6 +572,13 @@ static void RunFixtures(const QString& cookiePath, obs_scene_t* portrait, obs_sc
         v->audio.encoderParams = {{"fixture-quality", 7}};
     }
     config.dualLayout.portrait.fpsDivisor = 2;
+    config.dualLayout.sharedAudio.mixer = 2;
+    TnsFixture(config);
+    {
+        auto gaming = config;
+        gaming.tiktokTopicId = "5"; gaming.tiktokGameId = "123"; gaming.tiktokGameName = "Fixture Game";
+        TnsFixture(gaming, {"fixturegame.exe"});
+    }
     for (int audioMode = 0; audioMode < 4; ++audioMode) {
         for (auto& s : stats) s.Reset();
         config.dualLayout.sameAudio = audioMode == 2;

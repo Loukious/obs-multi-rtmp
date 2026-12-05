@@ -104,6 +104,12 @@ Dual layout requires TikTok account access and two distinct ingest endpoints. Su
 
 With `ENABLE_CONNECTION_TESTS=ON`, the Windows `dual-output-test` runs real libobs canvas rendering, audio mixing and packet callbacks against local capture codecs and offline TikTok responses. It checks swapped/equal/shared tracks, Fit/Crop, signing dimensions and counters, duplicate sessions, cancellation, partial startup failures and room cleanup. Actual TikTok delivery and hardware encoder capacity still require a live test on the intended account.
 
+## TikTok LIVE Studio source reporting
+
+While a native LIVE Studio session is streaming, OBS batches source observations and sends them to the active room's TikTok webcast host. The plugin uses the connected account's cookie session and request signer. Reports default to every 30 seconds and use the intervals returned by TikTok when available. Reporting applies to single and dual layouts and uses RapidAPI signing quota.
+
+Reports use fixed observation values: a current timestamp, zero sound and mute values, false microphone/video flags, empty browser lists, and zero browser coverage. For the Gaming category with a selected game, `game_program` contains matching Windows executable names from Discord’s public games-v1.json CDN feed (cached until OBS restarts); unmatched games leave it empty. OBS does not inspect sources or microphone meters for these reports. Operation activity flags use fixed values. If a report fails, OBS logs the failure and continues streaming.
+
 ## Support the original developer
 ### [paypal / 贝宝](https://paypal.me/sorayuki0)
 

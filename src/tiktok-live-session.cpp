@@ -3,6 +3,7 @@
 // See data/licenses/tiktok-live-obs.txt for attribution and source revision.
 #include "tiktok-live-session.h"
 #include "tiktok-safety.h"
+#include "tiktok-tns-reporter.h"
 #include "tiktok-native/live_client.hpp"
 #include "tiktok-native/sei_metadata.hpp"
 #include "tiktok-native/mobile_profile.hpp"
@@ -92,6 +93,7 @@ struct TikTokLiveSession::State {
     std::vector<std::unique_ptr<Feed>> feeds;
     QTimer monitor;
     std::unique_ptr<TikTokSafetyMonitor> safety;
+    std::unique_ptr<TikTokTnsReporter> reporter;
     std::atomic_bool cancelled{false}, failed{false}, sending{false};
     std::mutex errorMutex, wakeMutex;
     QString error;
@@ -290,6 +292,9 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
         context.account = s.live.account; context.userId = s.live.owner_user_id;
         s.safety = std::make_unique<TikTokSafetyMonitor>(std::move(context));
     }
+    if (!s.live.account.mobile)
+        s.reporter = std::make_unique<TikTokTnsReporter>(s.live, outputs, QString::fromStdString(config.tiktokTopicId),
+            QString::fromStdString(config.tiktokGameId), QString::fromStdString(config.tiktokGameName));
     for (const auto& feed : s.feeds) obs_output_add_packet_callback(feed->output, State::Packet, feed.get());
     s.monitor.start(250);
     s.heartbeat = std::thread([&s] {
@@ -332,6 +337,7 @@ void TikTokLiveSession::Stop()
     if (s.stopping) return;
     s.stopping = true;
     s.monitor.stop();
+    if (s.reporter) s.reporter->Stop();
     if (s.safety) {
         if (s.adopted) FinishTikTokSafety(std::move(s.safety));
         else s.safety.reset();
@@ -345,6 +351,7 @@ void TikTokLiveSession::Stop()
     if (!s.heartbeat.joinable() && !s.signatures.joinable() && s.live.room_id.isEmpty()) { s.ReleaseLeases(); return; }
     try {
         WaitForNetwork(obs_module_text("Connection.EndingLive"), [&] {
+            if (s.reporter) s.reporter->Wait();
             if (s.heartbeat.joinable()) s.heartbeat.join();
             if (s.signatures.joinable()) s.signatures.join();
             auto error = (s.live.created_by_us || s.adopted) ? end_tiktok_live(s.live) : QString();
@@ -369,8 +376,11 @@ QString TikTokLiveSession::Error() const
     return error;
 }
 void TikTokLiveSession::ConfirmStarted() {
-    if (!state_->adopted && state_->safety) state_->safety->Start();
-    state_->adopted = true;
+    auto& s = *state_;
+    if (s.adopted || s.stopping) return;
+    s.adopted = true;
+    if (s.safety) s.safety->Start();
+    if (s.reporter) s.reporter->Start();
 }
 void TikTokLiveSession::CancelPreparation() { state_->cancelled = true; state_->wake.notify_all(); }
 std::string TikTokLiveSession::Server(bool landscape) const { return (landscape ? state_->live.dual_server : state_->live.server).toStdString(); }

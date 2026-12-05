@@ -270,6 +270,49 @@ void GameCatalogueFixtures()
     Check(fetch_tiktok_game_tags(cookies, &error).isEmpty() && calls == before, "Cancelled game fetch performs no HTTP requests");
 }
 
+void DiscordGameProgramFixtures()
+{
+    const auto payload = QJsonDocument::fromJson(R"([
+      {"name":"Fixture: Game","aliases":["The Fixture Game"],"executables":[
+        {"name":"bin/fixturegame.exe","os":"win32","is_launcher":false},
+        {"name":">javaw.exe","os":"win32","is_launcher":false,"arguments":"fixture.Main"},
+        {"name":"bin/fixturegame.exe","os":"win32","is_launcher":false},
+        {"name":"fixture-launcher.exe","os":"win32","is_launcher":true},
+        {"name":"fixturegame.app","os":"darwin","is_launcher":false},
+        {"name":"*.exe","os":"win32","is_launcher":false}]},
+      {"name":"No Windows Game","executables":[{"name":"game.app","os":"darwin"}]}])").array();
+    const auto games = parse_discord_game_programs(payload);
+    const QJsonArray expected{"fixturegame.exe", "javaw.exe"};
+    Check(discord_game_programs_for_name(games, "  FIXTURE GAME ") == expected,
+        "Discord mapping matches normalized game names and returns unique Windows executable basenames");
+    Check(discord_game_programs_for_name(games, "the fixture game") == expected, "Discord aliases match selected game names");
+    Check(discord_game_programs_for_name(games, "Fixture").isEmpty() &&
+        discord_game_programs_for_name(games, "No Windows Game").isEmpty(), "Unmatched and non-Windows games stay empty");
+    int calls = 0;
+    bool fail = true;
+    tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders& headers, const QByteArray& body) {
+        ++calls;
+        Check(method == "GET" && url == QUrl("https://cdn.discordapp.com/detectables/games-v1.json") && body.isEmpty() &&
+            headers == TikTokHttpHeaders{{"Accept", "application/json"}}, "Discord mapping uses only a public unsigned request without account cookies or API keys");
+        return fail ? TikTokHttpFixtureResponse{503, "{}"} : TikTokHttpFixtureResponse{200, QJsonDocument(payload).toJson()};
+    };
+    for (const auto& id : {QString(), QStringLiteral("0"), QStringLiteral("not-an-id")})
+        Check(lookup_tiktok_tns_game_programs("5", id, "Fixture Game").isEmpty(), "Missing or invalid game selection stays empty");
+    Check(lookup_tiktok_tns_game_programs("6", "123", "Fixture Game").isEmpty() && calls == 0,
+        "Non-gaming categories never fetch the Discord mapping");
+    Check(lookup_tiktok_tns_game_programs("5", "123", "Fixture Game").isEmpty() && calls == 1,
+        "Unavailable Discord mapping leaves telemetry empty without failing streaming");
+    fail = false;
+    Check(lookup_tiktok_tns_game_programs("5", "123", "Fixture Game") == expected && calls == 2,
+        "Valid Gaming selection resolves its executable names");
+    Check(lookup_tiktok_tns_game_programs("5", "123", "The Fixture Game") == expected && calls == 2,
+        "Discord mapping is shared and cached for later sessions");
+    std::atomic_bool cancelled{true};
+    TikTokRequestCancellation cancel(&cancelled);
+    Check(lookup_tiktok_tns_game_programs("5", "123", "Fixture Game").isEmpty() && calls == 2,
+        "Cancelled game mapping does not perform network work");
+}
+
 void QuotaFixtures()
 {
     const qint64 observed = 1800000000;
@@ -1125,6 +1168,7 @@ int main(int argc, char **argv)
         LiveFixtures(true, false, false, "5", "screen_record", "2");
         LiveFixtures(true, false, false, "6", "screen_record", "2");
         GameCatalogueFixtures();
+        DiscordGameProgramFixtures();
         AccountFixtures();
         CategoryFixtures();
         StreamlabsErrorFixtures();
