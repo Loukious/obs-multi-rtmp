@@ -1,5 +1,6 @@
 #include "pch.h"
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -26,4 +27,5 @@ public:
     virtual void SetEnabled(bool enabled) = 0;
 };
 
-PushWidget* createPushWidget(const std::string& targetId, QWidget* parent = 0);
+PushWidget* createPushWidget(const std::string& targetId, QWidget* parent = nullptr,
+    std::function<void()> editTarget = {});

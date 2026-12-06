@@ -17,7 +17,12 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <limits>
 #include <vector>
+
+static constexpr char EditorConfigSection[] = "obs-multi-rtmp";
+static constexpr char EditorWidthKey[] = "EditTargetsWidth";
+static constexpr char EditorHeightKey[] = "EditTargetsHeight";
 
 class EditTargetsDialogImpl: public QDialog
 {
@@ -37,6 +42,8 @@ class EditTargetsDialogImpl: public QDialog
     QStackedWidget* rightStack_ = nullptr;
     QLabel* placeholder_ = nullptr;
     QPushButton* deleteButton_ = nullptr;
+    config_t* userConfig_ = nullptr;
+    QSize initialSize_;
 
     // Set while the list is changed programmatically, so the selection
     // handler doesn't act on intermediate states.
@@ -61,8 +68,13 @@ class EditTargetsDialogImpl: public QDialog
 
     QSize InitialDialogSize(const QWidget* parent) const
     {
-        QSize desired = sizeHint();
-        if (currentIndex_ >= 0 && currentIndex_ < (int)panels_.size() && panels_[currentIndex_]) {
+        const auto savedWidth = userConfig_ ? config_get_int(userConfig_, EditorConfigSection, EditorWidthKey) : 0;
+        const auto savedHeight = userConfig_ ? config_get_int(userConfig_, EditorConfigSection, EditorHeightKey) : 0;
+        const auto widest = (std::numeric_limits<int>::max)();
+        const bool hasSavedSize = savedWidth > 0 && savedWidth <= widest && savedHeight > 0 && savedHeight <= widest;
+        QSize desired = hasSavedSize ? QSize(static_cast<int>(savedWidth), static_cast<int>(savedHeight))
+                                     : sizeHint().expandedTo(QSize(1100, 700));
+        if (!hasSavedSize && currentIndex_ >= 0 && panels_[currentIndex_]) {
             auto panelSize = panels_[currentIndex_]->sizeHint();
             if (pages_[currentIndex_])
                 panelSize += QSize(pages_[currentIndex_]->frameWidth() * 2, pages_[currentIndex_]->frameWidth() * 2);
@@ -80,7 +92,11 @@ class EditTargetsDialogImpl: public QDialog
         }
 
         QScreen* currentScreen = parent && parent->screen() ? parent->screen() : QGuiApplication::primaryScreen();
-        return currentScreen ? desired.boundedTo(currentScreen->availableGeometry().size()) : desired;
+        if (currentScreen) {
+            const auto available = currentScreen->availableGeometry().size();
+            desired = desired.boundedTo((available - QSize(24, 48)).expandedTo(QSize(1, 1)));
+        }
+        return desired;
     }
 
     void RefreshCurrentItem()
@@ -261,7 +277,7 @@ class EditTargetsDialogImpl: public QDialog
 
     // Rebuilds the list and editor pages from config_. Used on construction and
     // after importing a config file.
-    void RebuildTargets()
+    void RebuildTargets(const std::string& initialTargetId = {})
     {
         updating_ = true;
 
@@ -279,10 +295,12 @@ class EditTargetsDialogImpl: public QDialog
         if (targets_.empty()) {
             rightStack_->setCurrentWidget(placeholder_);
         } else {
-            currentIndex_ = 0;
-            list_->setCurrentRow(0);
+            const auto selected = std::find_if(targets_.begin(), targets_.end(),
+                [&](const auto& target) { return target->id == initialTargetId; });
+            currentIndex_ = selected == targets_.end() ? 0 : static_cast<int>(selected - targets_.begin());
+            list_->setCurrentRow(currentIndex_);
             UpdateDeleteButton();
-            auto page = EnsurePage(0);
+            auto page = EnsurePage(currentIndex_);
             rightStack_->setCurrentWidget(page);
             page->verticalScrollBar()->setValue(0);
         }
@@ -378,10 +396,12 @@ class EditTargetsDialogImpl: public QDialog
     }
 
 public:
-    EditTargetsDialogImpl(MultiOutputConfig config, GlobalEditSnapshot snapshot, QWidget* parent = 0)
+    EditTargetsDialogImpl(MultiOutputConfig config, GlobalEditSnapshot snapshot, QWidget* parent,
+        const std::string& initialTargetId)
         : QDialog(parent)
         , config_(std::move(config))
         , snapshot_(std::move(snapshot))
+        , userConfig_(obs_frontend_get_user_config())
     {
         setWindowTitle(obs_module_text("EditTargets.Title"));
 
@@ -434,7 +454,7 @@ public:
 
         rightLayout->addWidget(rightStack_);
 
-        RebuildTargets();
+        RebuildTargets(initialTargetId);
 
         auto okButton = new QPushButton(obs_module_text("OK"), this);
         okButton->setObjectName("saveTargets");
@@ -488,13 +508,23 @@ public:
             SelectRow(row);
         });
 
-        list_->setCurrentRow(0);
         setMinimumSize(minimumSizeHint());
         resize(InitialDialogSize(parent));
         layout()->activate();
         const int leftWidth = splitter_->widget(0)->minimumSizeHint().width();
         splitter_->setSizes({ leftWidth, splitter_->width() - leftWidth });
         setSizeGripEnabled(true);
+        initialSize_ = size();
+    }
+
+    void SaveSize() const
+    {
+        const auto preferredSize = isMaximized() ? normalGeometry().size() : size();
+        if (!userConfig_ || preferredSize == initialSize_ || preferredSize.isEmpty())
+            return;
+        config_set_int(userConfig_, EditorConfigSection, EditorWidthKey, preferredSize.width());
+        config_set_int(userConfig_, EditorConfigSection, EditorHeightKey, preferredSize.height());
+        config_save_safe(userConfig_, "tmp", nullptr);
     }
 
     ~EditTargetsDialogImpl() override
@@ -518,14 +548,17 @@ public:
 std::optional<std::string> showEditTargetsDialog(
     const std::string& configJson,
     const GlobalEditSnapshot& snapshot,
-    QWidget* parent)
+    QWidget* parent,
+    const std::string& initialTargetId)
 {
     auto config = DeserializeMultiOutputConfig(configJson);
     if (!config.has_value())
         return std::nullopt;
 
-    EditTargetsDialogImpl dialog(std::move(*config), snapshot, parent);
-    if (dialog.exec() != QDialog::Accepted)
+    EditTargetsDialogImpl dialog(std::move(*config), snapshot, parent, initialTargetId);
+    const auto result = dialog.exec();
+    dialog.SaveSize();
+    if (result != QDialog::Accepted)
         return std::nullopt;
 
     return SerializeMultiOutputConfig(dialog.Config());

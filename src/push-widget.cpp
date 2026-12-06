@@ -8,6 +8,7 @@
 #include <optional>
 #include <tuple>
 #include <unordered_map>
+#include <QToolButton>
 #include "push-widget.h"
 #include "output-config.h"
 #include "output-scene.h"
@@ -176,13 +177,63 @@ public:
 };
 
 
+class TargetNameLabel : public QLabel
+{
+    QString name_;
+
+    void UpdateText()
+    {
+        setText(fontMetrics().elidedText(name_, Qt::ElideRight, contentsRect().width()));
+    }
+
+protected:
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QLabel::resizeEvent(event);
+        UpdateText();
+    }
+
+    void changeEvent(QEvent* event) override
+    {
+        QLabel::changeEvent(event);
+        if (event->type() == QEvent::StyleChange || event->type() == QEvent::FontChange)
+            UpdateText();
+    }
+
+public:
+    explicit TargetNameLabel(QWidget* parent) : QLabel(parent)
+    {
+        setTextFormat(Qt::PlainText);
+        setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+    }
+
+    QSize sizeHint() const override
+    {
+        return QSize(fontMetrics().horizontalAdvance(name_), fontMetrics().height());
+    }
+
+    QSize minimumSizeHint() const override
+    {
+        return QSize(0, fontMetrics().height());
+    }
+
+    void SetName(const QString& name)
+    {
+        name_ = name;
+        setToolTip(name);
+        setAccessibleName(name);
+        UpdateText();
+        updateGeometry();
+    }
+};
+
 class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
 {
     std::string targetid_;
     OutputTargetConfigPtr config_;
 
     QPushButton* btn_ = 0;
-    QLabel* name_ = 0;
+    TargetNameLabel* name_ = nullptr;
     QLabel* msg_ = 0;
     QLabel* status_dot_ = 0;
     QCheckBox* enabled_cb_ = 0;
@@ -641,7 +692,7 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
                 }
             }();
             
-            msg_->setText((std::string(strDuration) + "  " + strBps + "  " + strFps).c_str());
+            SetMsg(QString::fromStdString(std::string(strDuration) + "  " + strBps + "  " + strFps));
         }
 
         total_frames_ = new_frames;
@@ -653,7 +704,7 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
         if (!status_dot_)
             return;
 
-        const char* color = "#888888"; // stopped / idle
+        const char* color = nullptr;
         if (isReconnecting_ || isConnecting_)
             color = "#e6b800"; // connecting / reconnecting
         else if (!stopped && IsRunning())
@@ -661,7 +712,8 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
         else if (lastErrorCode_ != 0)
             color = "#e74c3c"; // last attempt failed
 
-        status_dot_->setStyleSheet(QString("color: %1;").arg(color));
+        status_dot_->setVisible(color != nullptr);
+        if (color) status_dot_->setStyleSheet(QString("color: %1;").arg(color));
     }
 
     OBS_MULTI_RTMP_DEFINE_WEAK_THIS()
@@ -683,7 +735,7 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
     }
 
 public:
-    PushWidgetImpl(const std::string& targetid, QWidget* parent = 0)
+    PushWidgetImpl(const std::string& targetid, QWidget* parent, std::function<void()> editTarget)
         : QWidget(parent)
         , targetid_(targetid)
     {
@@ -701,6 +753,8 @@ public:
         });
 
         auto layout = new QGridLayout(this);
+        layout->setContentsMargins(8, 4, 8, 4);
+        layout->setVerticalSpacing(4);
 
         layout->addWidget(enabled_cb_ = new QCheckBox(this), 0, 0);
         enabled_cb_->setToolTip(obs_module_text("Target.Enabled"));
@@ -708,14 +762,14 @@ public:
             SetEnabled(checked);
         });
 
-        // Status dot hugs the title: both live in a zero-spacing row layout.
         auto titleWidget = new QWidget(this);
         auto titleLayout = new QHBoxLayout(titleWidget);
         titleLayout->setContentsMargins(0, 0, 0, 0);
-        titleLayout->setSpacing(0);
+        titleLayout->setSpacing(4);
         titleLayout->addWidget(status_dot_ = new QLabel(u8"●", this));
-        titleLayout->addWidget(name_ = new QLabel(obs_module_text("NewStreaming"), this));
-        titleLayout->addStretch(1);
+        status_dot_->setObjectName("targetStatusDot");
+        titleLayout->addWidget(name_ = new TargetNameLabel(titleWidget), 1);
+        name_->setObjectName("outputTargetName");
         layout->addWidget(titleWidget, 0, 1);
 
         // Start/Stop shares the title row, pushed to the right edge.
@@ -724,23 +778,26 @@ public:
             StartStop();
         });
 
-        // Keep the button usable in narrow docks across OBS themes.
-        btn_->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Preferred);
-        btn_->setMinimumHeight(btn_->fontMetrics().height() + 8);
-        {
-            auto fm = btn_->fontMetrics();
-            auto startW = fm.horizontalAdvance(QString::fromUtf8(obs_module_text("Btn.Start")));
-            auto stopW = fm.horizontalAdvance(QString::fromUtf8(obs_module_text("Status.Stop")));
-            btn_->setMinimumWidth((startW > stopW ? startW : stopW) + 24);
+        // Let the style reserve enough room for the full text and its padding.
+        btn_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        if (editTarget) {
+            auto settings = new QToolButton(this);
+            settings->setObjectName("editOutputTarget");
+            settings->setProperty("class", "icon-gear");
+            settings->setText(QStringLiteral("\u2699"));
+            settings->setToolTip(obs_module_text("Btn.EditTarget"));
+            settings->setAccessibleName(settings->toolTip());
+            layout->addWidget(settings, 0, 3);
+            QObject::connect(settings, &QToolButton::clicked, this, std::move(editTarget));
         }
         // Title takes the remaining space so the button stays compact.
         layout->setColumnStretch(1, 1);
 
-        // Message text: keep it from soaking up spare height, otherwise the
-        // item grows taller than its content.
-        layout->addWidget(msg_ = new QLabel(u8"", this), 1, 0, 1, 3);
+        layout->addWidget(msg_ = new QLabel(this), 1, 0, 1, layout->columnCount());
+        msg_->setObjectName("targetStatusMessage");
         msg_->setWordWrap(true);
         msg_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
+        msg_->hide();
 
         LoadConfig();
         UpdateStatusDot();
@@ -1014,7 +1071,7 @@ public:
 
     void LoadConfig()
     {
-        name_->setText(QString::fromUtf8(config_->name));
+        name_->SetName(QString::fromUtf8(config_->name));
         if (enabled_cb_)
             enabled_cb_->setChecked(config_->enabled);
     }
@@ -1101,7 +1158,7 @@ public:
         total_frames_ = 0;
         total_bytes_ = 0;
         last_info_time_ = clock::now();
-        msg_->setText("");
+        SetMsg({});
     }
 
     bool IsRunning() override
@@ -1166,6 +1223,7 @@ public:
     {
         msg_->setText(msg);
         msg_->setToolTip(msg);
+        msg_->setVisible(!msg.isEmpty());
     }
 
     // obs logical
@@ -1290,6 +1348,6 @@ public:
     }
 };
 
-PushWidget* createPushWidget(const std::string& targetid, QWidget* parent) {
-    return new PushWidgetImpl(targetid, parent);
+PushWidget* createPushWidget(const std::string& targetid, QWidget* parent, std::function<void()> editTarget) {
+    return new PushWidgetImpl(targetid, parent, std::move(editTarget));
 }

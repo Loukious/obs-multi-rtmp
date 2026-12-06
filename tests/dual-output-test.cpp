@@ -358,6 +358,18 @@ static void GlobalEditorFixture(const QString& cookiePath, obs_scene_t* portrait
         config.targets.push_back(target);
     }
     const auto original = SerializeMultiOutputConfig(GlobalMultiOutputConfig());
+    const auto serialized = SerializeMultiOutputConfig(config);
+    bool selectedTarget = false;
+    QTimer::singleShot(0, [&] {
+        auto dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        auto list = dialog->findChild<QListWidget*>("targetList");
+        selectedTarget = list && list->currentRow() == 1;
+        dialog->reject();
+    });
+    Check(!showEditTargetsDialog(serialized, {}, nullptr, config.targets.back()->id) && selectedTarget,
+        "The per-target editor opens on the selected target");
+
     std::exception_ptr error;
     QTimer::singleShot(0, [&] {
         try {
@@ -382,7 +394,7 @@ static void GlobalEditorFixture(const QString& cookiePath, obs_scene_t* portrait
                 if (auto dialog = qobject_cast<QDialog*>(window); dialog && dialog->isVisible()) dialog->reject();
         }
     });
-    auto result = showEditTargetsDialog(SerializeMultiOutputConfig(config), {}, nullptr);
+    auto result = showEditTargetsDialog(serialized, {}, nullptr);
     if (error) std::rethrow_exception(error);
     Check(result.has_value() && DeserializeMultiOutputConfig(*result)->targets.back()->rapidApiKey == "fixture",
         "Global editor returns corrected configuration");
@@ -407,7 +419,14 @@ static void GlobalEditorFixture(const QString& cookiePath, obs_scene_t* portrait
     }
     GlobalMultiOutputConfig().targets.push_back(target);
     {
-        std::unique_ptr<PushWidget> widget(createPushWidget(target->id));
+        bool editRequested = false;
+        std::unique_ptr<PushWidget> widget(createPushWidget(target->id, nullptr, [&] { editRequested = true; }));
+        auto settings = widget->findChild<QAbstractButton*>("editOutputTarget");
+        Check(settings && widget->findChild<QLabel*>("targetStatusDot")->isHidden() &&
+            widget->findChild<QLabel*>("targetStatusMessage")->isHidden(),
+            "An idle dock row has a settings button and collapses empty status widgets");
+        settings->click();
+        Check(editRequested, "The settings button invokes the target editor");
         widget->StartStreaming();
         Check(widget->IsRunning() && widget->IsBusy(), "Dock reports dual startup as busy to protect editing and deletion");
         widget->StopStreaming();
@@ -493,7 +512,13 @@ static void EditorFixture(const QString& cookiePath, obs_scene_t* portrait, obs_
         Check(editor->findChild<QComboBox*>("portraitAudioEncoder")->width() < expandedWidth, "Audio dropdowns resize with the dialog");
     }
     tabs->setCurrentIndex(4); QApplication::processEvents();
-    Check(editor->findChild<QWidget*>("otherSettingsPage")->isVisible(), "Other settings stay accessible in dual mode"); capture("editor-other");
+    auto other = editor->findChild<QWidget*>("otherSettingsPage");
+    Check(other->isVisible(), "Other settings stay accessible in dual mode");
+    const auto sync = other->findChildren<QCheckBox*>(QString(), Qt::FindDirectChildrenOnly);
+    Check(sync.size() == 2 && sync.front()->y() < 48 &&
+        sync.back()->y() - (sync.front()->y() + sync.front()->height()) == 8,
+        "Sync controls sit together at the top of Other Settings");
+    capture("editor-other");
     mode->setCurrentIndex(0); tabs->setCurrentIndex(1); QApplication::processEvents();
     Check(editor->findChild<QWidget*>("singleVideoSettings")->isVisible(), "Single mode restores original video controls in the same tab");
     tabs->setCurrentIndex(2); capture("editor-audio-single");

@@ -680,10 +680,11 @@ public:
                     auto gp = new QGroupBox(obs_module_text("OtherSettings"), this);
                     gp->setObjectName("otherSettingsPage");
                     outputSettingsTabs_->addTab(gp, obs_module_text("OtherSettings"));
-                    auto otherLayout = new QGridLayout();
-                    otherLayout->addWidget(syncStart_ = new QCheckBox(obs_module_text("SyncStart"), gp), 0, 0);
-                    otherLayout->addWidget(syncStop_ = new QCheckBox(obs_module_text("SyncStop"), gp), 1, 0);
-                    gp->setLayout(otherLayout);
+                    auto otherLayout = new QVBoxLayout(gp);
+                    otherLayout->setSpacing(8);
+                    otherLayout->addWidget(syncStart_ = new QCheckBox(obs_module_text("SyncStart"), gp));
+                    otherLayout->addWidget(syncStop_ = new QCheckBox(obs_module_text("SyncStop"), gp));
+                    otherLayout->addStretch();
                 }
 
             }

@@ -5,6 +5,8 @@
 #include <regex>
 #include <filesystem>
 #include <unordered_map>
+#include <QScreen>
+#include <QScrollBar>
 
 #include "push-widget.h"
 #include "edit-targets-dialog.h"
@@ -52,13 +54,21 @@ public:
     QSize sizeHint() const override
     {
         QSize hint = QListWidget::sizeHint();
+        const int targetWidth = sizeHintForColumn(0) + frameWidth() * 2;
+        hint.setWidth((std::max)(hint.width(), targetWidth));
         hint.setHeight(ContentHeight());
         return hint;
     }
 
     QSize minimumSizeHint() const override
     {
-        return sizeHint();
+        QSize hint = QListWidget::minimumSizeHint();
+        hint.setHeight(ContentHeight());
+        for (int row = 0; row < count(); ++row) {
+            if (auto widget = itemWidget(item(row)))
+                hint.setWidth((std::max)(hint.width(), widget->minimumSizeHint().width() + frameWidth() * 2));
+        }
+        return hint;
     }
 
 protected:
@@ -185,34 +195,7 @@ public:
 
         // init widget
         auto editTargetsButton = new QPushButton(obs_module_text("Btn.EditTargets"), container_);
-        QObject::connect(editTargetsButton, &QPushButton::clicked, [this]() {
-            auto& global = GlobalMultiOutputConfig();
-            GlobalEditSnapshot snapshot;
-            for (auto widget : GetAllPushWidgets()) {
-                if (!widget->IsBusy())
-                    continue;
-
-                auto targetId = widget->GetTargetId();
-                snapshot.activeTargetIds.insert(targetId);
-                auto target = global.FindTarget(targetId);
-                if (!target)
-                    continue;
-                if (target->videoConfig && global.FindVideoConfig(*target->videoConfig))
-                    snapshot.activeVideoConfigIds.insert(*target->videoConfig);
-                if (target->audioConfig && global.FindAudioConfig(*target->audioConfig))
-                    snapshot.activeAudioConfigIds.insert(*target->audioConfig);
-            }
-
-            auto result = showEditTargetsDialog(SerializeMultiOutputConfig(global), snapshot, this);
-            if (!result.has_value())
-                return;
-
-            auto edited = DeserializeMultiOutputConfig(*result);
-            if (!edited.has_value())
-                return;
-
-            ApplyEditedConfig(std::move(*edited));
-        });
+        QObject::connect(editTargetsButton, &QPushButton::clicked, this, [this] { EditTargets(); });
         layout_->addWidget(editTargetsButton);
 
         // start all, stop all
@@ -244,7 +227,7 @@ public:
         outputsContainer_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
         outputsContainer_->setSizeAdjustPolicy(QAbstractScrollArea::AdjustToContents);
         outputsContainer_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        outputsContainer_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        outputsContainer_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         outputsContainer_->setStyleSheet(
             "QListWidget {"
             "   padding: 0px;"
@@ -372,6 +355,25 @@ public:
         fullLayout->addWidget(&scroll_, 0, 0);
     }
 
+    QSize sizeHint() const override
+    {
+        auto hint = QWidget::sizeHint();
+        if (container_) {
+            const auto width = container_->sizeHint().width() + scroll_.frameWidth() * 2 +
+                scroll_.verticalScrollBar()->sizeHint().width();
+            hint.setWidth((std::max)(hint.width(), width));
+        }
+        return hint;
+    }
+
+protected:
+    void showEvent(QShowEvent* event) override
+    {
+        QWidget::showEvent(event);
+        ScheduleDockFit();
+    }
+
+public:
     std::list<PushWidget*> GetAllPushWidgets()
     {
         std::list<PushWidget*> result;
@@ -483,6 +485,8 @@ public:
         {
             AddPushWidget(x->id);
         }
+        if (isVisible())
+            ScheduleDockFit();
     }
 
     void ApplyEditedConfig(MultiOutputConfig edited)
@@ -540,6 +544,7 @@ public:
         }
 
         SaveConfig();
+        ScheduleDockFit();
 
         std::unordered_set<std::string> shownNotices;
         QStringList messages;
@@ -575,11 +580,58 @@ private:
     QWidget* stagingContainer_ = nullptr;
     std::list<PushWidget*> stagedWidgets_;
 
+    void ScheduleDockFit()
+    {
+        QTimer::singleShot(0, this, [this] {
+            auto dock = qobject_cast<QDockWidget*>(parentWidget());
+            if (!dock || !dock->isVisible())
+                return;
+            auto mainWindow = qobject_cast<QMainWindow*>(dock->parentWidget());
+            auto screen = dock->screen();
+            const int screenWidth = screen ? screen->availableGeometry().width() : sizeHint().width();
+            const int maxWidth = !dock->isFloating() && mainWindow ? mainWindow->width() / 2 : screenWidth / 2;
+            const int frame = (std::max)(0, dock->width() - width());
+            const int preferred = (std::min)(sizeHint().width() + frame, maxWidth);
+            if (preferred <= dock->width())
+                return;
+            if (dock->isFloating())
+                dock->resize(preferred, dock->height());
+            else if (mainWindow)
+                mainWindow->resizeDocks({dock}, {preferred}, Qt::Horizontal);
+        });
+    }
+
+    void EditTargets(const std::string& initialTargetId = {})
+    {
+        auto& global = GlobalMultiOutputConfig();
+        GlobalEditSnapshot snapshot;
+        for (auto widget : GetAllPushWidgets()) {
+            if (!widget->IsBusy())
+                continue;
+
+            auto targetId = widget->GetTargetId();
+            snapshot.activeTargetIds.insert(targetId);
+            auto target = global.FindTarget(targetId);
+            if (!target)
+                continue;
+            if (target->videoConfig && global.FindVideoConfig(*target->videoConfig))
+                snapshot.activeVideoConfigIds.insert(*target->videoConfig);
+            if (target->audioConfig && global.FindAudioConfig(*target->audioConfig))
+                snapshot.activeAudioConfigIds.insert(*target->audioConfig);
+        }
+
+        auto result = showEditTargetsDialog(SerializeMultiOutputConfig(global), snapshot, this, initialTargetId);
+        if (!result)
+            return;
+        if (auto edited = DeserializeMultiOutputConfig(*result))
+            ApplyEditedConfig(std::move(*edited));
+    }
+
     // Targets are added/removed through the "Edit Targets" dialog, which
     // rebuilds the whole list via LoadConfig().
     PushWidget* AddPushWidget(const std::string& targetId)
     {
-        auto pushWidget = createPushWidget(targetId, stagingContainer_);
+        auto pushWidget = createPushWidget(targetId, stagingContainer_, [this, targetId] { EditTargets(targetId); });
         AttachPushWidget(pushWidget);
         return pushWidget;
     }
