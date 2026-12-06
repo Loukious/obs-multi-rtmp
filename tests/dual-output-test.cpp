@@ -19,6 +19,9 @@
 #include "primary-settings.h"
 #include "streamlabs-api.h"
 #include "tiktok-mobile-output.h"
+#include "tiktok-chat-dock.h"
+#include "tiktok-dock-size.h"
+#include "tiktok-stats-dock.h"
 #include "tiktok-safety.h"
 #include "tiktok-native/http_fixture.hpp"
 #include "tiktok-native/request_cancellation.hpp"
@@ -35,6 +38,8 @@
 #include <QDir>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDockWidget>
+#include <QMainWindow>
 #include <QVBoxLayout>
 #include <QSpinBox>
 #include <QScreen>
@@ -43,7 +48,9 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPushButton>
+#include <QPlainTextEdit>
 #include <QTabWidget>
+#include <QTableWidget>
 #include <QListWidget>
 #include <QComboBox>
 #include <QCheckBox>
@@ -53,6 +60,7 @@
 #include <QTimer>
 #include <QUrlQuery>
 #include <QUuid>
+#include <util/config-file.h>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -342,6 +350,165 @@ static void AssertReleased() {
     int ephemeral = 0;
     obs_enum_canvases([](void* p, obs_canvas_t* canvas) { if (obs_canvas_get_flags(canvas) & EPHEMERAL) ++*static_cast<int*>(p); return true; }, &ephemeral);
     Check(ephemeral == 0, "Private layout canvases released after stop");
+}
+
+static void CombinedChatFixture()
+{
+    static std::atomic_int firstStarts{0}, secondStarts{0};
+    static std::atomic_bool sendBackground{false}, backgroundSent{false}, firstStopped{false}, resumed{false};
+    const auto run = +[](TikTokStudioAccountCredentials account, const QString& room, QString cursor,
+        QString, const std::atomic_bool& stop, TikTokChatDeliver deliver, TikTokChatStatusChanged status) {
+        const bool first = room == "101";
+        const int starts = ++(first ? firstStarts : secondStarts);
+        if (!first && starts == 2) resumed = cursor == "next-202";
+        status(TikTokChatStatus::Connected, 0);
+        TikTokChatBatch batch;
+        batch.cursor = "next-" + room;
+        batch.messages = {{"same-id", room, account.username, "first message"},
+                          {"same-id", room, account.username, "duplicate"},
+                          {"different-room", "303", account.username, "wrong room"}};
+        deliver(std::move(batch));
+        bool sent = false;
+        while (!stop) {
+            if (!first && !sent && sendBackground) {
+                sent = true;
+                TikTokChatBatch extra;
+                extra.messages = {{"second-id", room, account.username, "background message"}};
+                deliver(std::move(extra));
+                backgroundSent = true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (first) firstStopped = true;
+    };
+
+    std::unique_ptr<QWidget> chat(MakeTikTokChatDockForTest(run));
+    auto selector = chat->findChild<QComboBox*>();
+    auto transcript = chat->findChild<QPlainTextEdit*>();
+    TikTokStudioAccountCredentials first, second;
+    first.username = "account_one";
+    second.username = "account_two";
+    AddTikTokChatRoom("101", "TikTok", first);
+    chat->show();
+    Until([&] { return transcript->toPlainText().contains("account_one: first message"); });
+    AddTikTokChatRoom("202", "TikTok", second);
+    Until([&] { return transcript->toPlainText().contains("account_two: first message"); });
+    const auto all = transcript->toPlainText();
+    Check(selector->currentIndex() == 0 && all.contains("[@account_one]") &&
+        all.contains("[@account_two]") && all.count("first message") == 2 &&
+        all.indexOf("account_one:") < all.indexOf("account_two:") &&
+        !all.contains("duplicate") && !all.contains("wrong room"),
+        "All rooms tags sources and deduplicates within each room in arrival order");
+    selector->setCurrentIndex(selector->findData("101"));
+    sendBackground = true;
+    Until([&] { return backgroundSent.load(); });
+    Check(!transcript->toPlainText().contains("account_two") && firstStarts == 1 && secondStarts == 1,
+        "Filtering chat keeps the other room connected and collecting messages");
+    selector->setCurrentIndex(0);
+    Until([&] { return transcript->toPlainText().contains("background message"); });
+    selector->setCurrentIndex(selector->findData("101"));
+    RemoveTikTokChatRoom("101");
+    Until([&] { return firstStopped.load(); });
+    Check(selector->currentIndex() == 0 && transcript->toPlainText().contains("account_one: first message") &&
+        secondStarts == 1, "Ending one room keeps combined history and the other connection");
+    chat->findChild<QPushButton*>()->click();
+    Until([&] { return resumed.load(); });
+    std::cout << "PASS: combined TikTok chat, isolated cursors and in-place room filtering\n";
+}
+
+static void LiveStatsDockFixture()
+{
+    const auto fetch = +[](TikTokStudioAccountCredentials, const QString& room) -> TikTokLiveStats {
+        if (room == "101") return {2, 15, 6, 20, 1, 0};
+        return {3, 30, 7, 21, std::nullopt, 1};
+    };
+    std::unique_ptr<QWidget> stats(MakeTikTokStatsDockForTest(fetch));
+    auto* table = stats->findChild<QTableWidget*>();
+    TikTokStudioAccountCredentials first, second;
+    first.username = "account_one";
+    second.username = "account_two";
+    AddTikTokStatsRoom("101", "TikTok", first);
+    AddTikTokStatsRoom("202", "TikTok", second);
+    stats->show();
+    Until([&] { return table->item(0, 7)->text() == "5"; });
+    Check(table->rowCount() == 3 && table->item(1, 0)->text() == "@account_one" &&
+        table->item(2, 0)->text() == "@account_two" && table->item(0, 1)->text() == "5" &&
+        table->item(0, 2)->text() == "45" && table->item(0, 3)->text() == "13" &&
+        table->item(0, 5)->text() == "—", "Stats dock aggregates only metrics available for every account");
+    RemoveTikTokStatsRoom("101");
+    Check(table->rowCount() == 1 && table->item(0, 0)->text() == "@account_two" &&
+        table->item(0, 1)->text() == "3", "Ended rooms leave the active stats summary");
+}
+
+static void DockSizingFixture()
+{
+    struct Content : QWidget {
+        QSize sizeHint() const override { return {150, 100}; }
+    };
+    QTemporaryDir temp;
+    const auto path = temp.filePath("dock-sizes.ini").toUtf8();
+    const auto openConfig = [&] {
+        config_t* config = nullptr;
+        Check(config_open(&config, path.constData(), CONFIG_OPEN_ALWAYS) == CONFIG_SUCCESS, "Open dock size settings");
+        return std::unique_ptr<config_t, decltype(&config_close)>(config, config_close);
+    };
+    QMainWindow window;
+    window.setCentralWidget(new QWidget);
+    window.resize(230, 280);
+    window.show();
+    const auto newDock = [&](const QString& id) {
+        auto dock = std::make_unique<QDockWidget>(id, &window);
+        dock->setObjectName(id);
+        dock->setWidget(new Content);
+        window.addDockWidget(Qt::RightDockWidgetArea, dock.get());
+        dock->hide();
+        dock->setFloating(true);
+        return dock;
+    };
+    QSize lastSize;
+    {
+        const auto config = openConfig();
+        auto dock = newDock("chat-size-test");
+        const auto preferred = dock->sizeHint();
+        dock->resize(preferred + QSize(55, 45));
+        TrackTikTokDockSizeForTest(dock.get(), config.get());
+        dock->show();
+        Until([&] { return dock->size() == preferred; });
+        dock->resize(preferred + QSize(25, 20));
+        lastSize = dock->size();
+        dock->hide();
+        dock->resize(preferred);
+        dock->show();
+        Until([&] { return dock->size() == lastSize; });
+    }
+    {
+        const auto config = openConfig();
+        auto sameDock = newDock("chat-size-test");
+        auto otherDock = newDock("stats-size-test");
+        TrackTikTokDockSizeForTest(sameDock.get(), config.get());
+        TrackTikTokDockSizeForTest(otherDock.get(), config.get());
+        sameDock->show();
+        otherDock->show();
+        Until([&] { return sameDock->size() == lastSize && otherDock->size() == otherDock->sizeHint(); });
+    }
+    {
+        const auto config = openConfig();
+        auto dock = newDock("docked-size-test");
+        dock->setFloating(false);
+        dock->show();
+        window.resizeDocks({dock.get()}, {75}, Qt::Horizontal);
+        QApplication::processEvents();
+        const int narrowWidth = dock->width();
+        Check(narrowWidth < dock->sizeHint().width(), "Start the docked fitting test with an undersized dock");
+        TrackTikTokDockSizeForTest(dock.get(), config.get());
+        Until([&] { return dock->width() > narrowWidth; });
+        window.resizeDocks({dock.get()}, {75}, Qt::Horizontal);
+        QApplication::processEvents();
+        dock->hide();
+        dock->show();
+        QApplication::processEvents();
+        Check(dock->width() == narrowWidth, "Reopening a docked widget keeps the user's size after its initial fit");
+    }
 }
 
 static void GlobalEditorFixture(const QString& cookiePath, obs_scene_t* portrait, obs_scene_t* landscape)
@@ -1632,6 +1799,9 @@ int main(int argc, char** argv) {
             // Localized screenshots are optional; assertions also support raw
             // translation keys when CTest runs without the locale argument.
             EditorFixture(cookie.fileName(), portrait, landscape, argc > 2 ? QString::fromLocal8Bit(argv[2]) : QString());
+            CombinedChatFixture();
+            LiveStatsDockFixture();
+            DockSizingFixture();
             GlobalEditorFixture(cookie.fileName(), portrait, landscape);
             if (argc > 2) {
                 const auto directory = QString::fromLocal8Bit(argv[2]); QDir().mkpath(directory);

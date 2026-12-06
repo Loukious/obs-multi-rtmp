@@ -1,5 +1,6 @@
 // Offline protocol fixtures; never contacts RapidAPI or TikTok.
 #include "live_client.hpp"
+#include "live_chat.hpp"
 #include "mobile_profile.hpp"
 #include "mobile_device.hpp"
 #include "frame_signing.hpp"
@@ -159,6 +160,7 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
     bool created = false;
     QByteArray signedBody, signedUrl;
     QJsonObject room{{"id_str", "9001"}, {"stream_id_str", "9002"}, {"owner_user_id_str", "9003"},
+        {"owner", QJsonObject{{"display_id", "fixture_host"}, {"nickname", "Fixture Host"}}},
         {"stream_url", QJsonObject{{"rtmp_push_url", incompleteRoom ? "bad-url" : "rtmp://ingest.example/live/key?fixture=1"}}}};
     tiktok_http_fixture = [&](const QByteArray &method, const QUrl &url, const TikTokHttpHeaders &headers,
                               const QByteArray &body) -> TikTokHttpFixtureResponse {
@@ -234,6 +236,7 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
     auto live = create_tiktok_live(account, "LIVE + music & café", topic, "202", true, &error, false, settings);
     Check(creates == 1, "uncertain create recovers instead of duplicating room");
     Check(live.room_id == "9001" && live.stream_id == "9002", "room IDs retained even for cleanup after bad response");
+    Check(live.account.username == "fixture_host", "Use the room owner's TikTok handle for the chat room label");
     if (incompleteRoom) Check(!error.isEmpty(), "bad RTMP URL fails startup");
     else Check(error.isEmpty() && live.key == "key?fixture=1" && prepares == 1, "create/prepare returns usable RTMP credentials");
     Check(end_tiktok_live(live).isEmpty() && finishes == 2 && live.room_id.isEmpty(), "end sends finish pings and clears owned room");
@@ -1136,9 +1139,141 @@ void LiveSettingsFixtures()
     }
 }
 
+void LiveStatsFixture()
+{
+    TikTokStudioAccountCredentials account;
+    account.live_webcast_host = "webcast.tiktokv.com";
+    account.rapidapi_key = "fixture";
+    account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n";
+    bool wrongRoom = false;
+    int reads = 0;
+    tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders& headers,
+        const QByteArray& body) -> TikTokHttpFixtureResponse {
+        if (url.path() == "/signatures")
+            return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a"})"};
+        ++reads;
+        Check(method == "GET" && body.isEmpty() && QUrlQuery(url).queryItemValue("room_id") == "123" &&
+            headers.contains({"X-Argus", "a"}), "LIVE stats are signed read-only requests scoped to the room");
+        if (url.path() == "/webcast/game/studio/realtime_stats/")
+            return {200, R"({"status_code":0,"data":{"room_stats":{"room_id":"123","live_watch_cnt":"500","live_comment_cnt":0,"live_like_cnt":42,"room_share_cnt":-1,"live_new_fans_ucnt":2}}})"};
+        Check(url.path() == "/webcast/game/studio/trends_stats/", "Use the LIVE Studio trend endpoint");
+        return {200, wrongRoom ? R"({"status_code":0,"data":{"room_trends_stats":{"room_id":"456","room_user_count":3}}})"
+                               : R"({"status_code":0,"data":{"room_trends_stats":{"room_user_count":3}}})"};
+    };
+    const auto stats = fetch_tiktok_live_stats(account, "123");
+    Check(stats.watching == 3 && stats.views == 500 && stats.comments == 0 && stats.likes == 42 &&
+        !stats.shares && stats.newFollowers == 2, "LIVE stats distinguish current viewers, cumulative views and zero");
+    wrongRoom = true;
+    const auto partial = fetch_tiktok_live_stats(account, "123");
+    Check(!partial.watching && partial.views == 500 && reads == 4, "Another room's trend cannot populate the current room");
+    tiktok_http_fixture = {};
+}
+
+void ChatFixtures()
+{
+    const auto bytes = [](int field, const QByteArray& value) {
+        return QByteArray(1, char((field << 3) | 2)) + QByteArray(1, char(value.size())) + value;
+    };
+    const auto common = QByteArray::fromHex("1002187b");
+    const auto user = QByteArray::fromHex("0805") + bytes(3, "Viewer One");
+    const auto comment = bytes(1, "WebcastChatMessage") +
+        bytes(2, bytes(1, common) + bytes(2, user) + bytes(3, "Hello"));
+    const auto gift = [&](bool finished) {
+        const auto fields = QByteArray::fromHex(finished ? "1009180448035801" : "100918045800");
+        return bytes(1, "WebcastGiftMessage") + bytes(2, fields + bytes(7, user) +
+            bytes(15, QByteArray::fromHex("5801") + QByteArray::fromHex("820104526f7365")));
+    };
+    const auto payload = bytes(1, comment) + bytes(1, QByteArray::fromHex("0aff")) +
+        bytes(1, gift(false)) + bytes(1, gift(true)) + bytes(2, "next") + bytes(5, "opaque");
+    Check(!DecodeTikTokChatBatch(QByteArray::fromHex("0aff")).valid, "Truncated chat response is rejected");
+    const auto decoded = DecodeTikTokChatBatch(payload);
+    Check(decoded.valid && decoded.messages.size() == 2 && decoded.cursor == "next" && decoded.internalExt == "opaque",
+        "Chat returns cursors and ignores malformed events and incomplete gifts");
+    Check(decoded.messages[0].name == "Viewer One" && decoded.messages[0].room == "123" &&
+        decoded.messages[0].id == "2" && decoded.messages[0].text == "Hello" &&
+        decoded.messages[1].gift && decoded.messages[1].text == "Rose", "Chat parses comments and completed gifts");
+    const auto gzip = QByteArray::fromHex("1f8b08000000000002ff1362c94bad28d1622e494cf7600400ea088aee0d000000");
+    const auto packet = QByteArray::fromHex("102a") + bytes(6, "gzip") + bytes(7, "msg") +
+        bytes(5, bytes(1, "im_cursor") + bytes(2, "newer")) + bytes(8, gzip);
+    const auto push = DecodeTikTokChatPush(packet);
+    Check(push.valid && push.cursor == "newer" && push.ack == QByteArray::fromHex("102a3a0361636b4203746167") &&
+        TikTokChatHeartbeat() == QByteArray::fromHex("3a026862"), "Chat push decodes gzip and emits the expected ACK and heartbeat");
+    Check(!DecodeTikTokChatPush(packet.chopped(3)).valid && DecodeTikTokChatPush(bytes(7, "close")).closed,
+        "Chat push rejects truncated packets and handles the close message");
+
+    TikTokStudioAccountCredentials account;
+    account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n";
+    account.rapidapi_key = "fixture";
+    account.device_id = "5";
+    account.live_webcast_host = "webcast.tiktokv.com";
+    int signs = 0, reads = 0;
+    tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders& headers,
+        const QByteArray& body) -> TikTokHttpFixtureResponse {
+        if (url.path() == "/signatures") {
+            ++signs;
+            return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a"})"};
+        }
+        ++reads;
+        const QUrlQuery query(url);
+        Check(method == "GET" && body.isEmpty() && url.host() == "webcast.tiktokv.com" &&
+            url.path() == "/webcast/im/fetch/" && query.queryItemValue("room_id") == "123" &&
+            query.queryItemValue("resp_content_type") == "protobuf" && query.queryItemValue("cursor") == "previous" &&
+            query.queryItemValue("internal_ext") == "ext" && headers.contains({"X-Argus", "a"}),
+            "Chat fetch sends a signed, read-only request for the selected room and cursor");
+        return {200, payload};
+    };
+    Check(FetchTikTokChat(account, "123", "previous", "ext").messages.size() == 2 && signs == 1 && reads == 1,
+        "Signed fetch returns the decoded binary response");
+    account.live_webcast_host = "example.com";
+    Check(!FetchTikTokChat(account, "123", "previous", "ext").valid && signs == 1 && reads == 1,
+        "Chat refuses an untrusted host before signing or sending");
+    auto bootstrap = DecodeTikTokChatBatch(bytes(7, bytes(1, "wrss") + bytes(2, "a+=/b")) +
+        bytes(10, "wss://webcast-ws.tiktokv.com/webcast/im/ws_proxy/ws_reuse_supplement/"));
+    const auto route = MakeTikTokChatRoute(account, "123", bootstrap, "next", "opaque");
+    Check(route.url.isValid() && route.url.toEncoded().contains("wrss=a%2B%3D%2Fb") &&
+        route.url.query().contains("cursor=next") && !route.url.query().contains("fetch_rule") &&
+        !route.cookies.isEmpty(), "Chat uses only the trusted WebSocket route and preserves encoded tokens and cookies");
+    bootstrap.pushServer = "wss://webcast.tiktokv.com.example.com/webcast/im/ws_proxy/ws_reuse_supplement/";
+    Check(MakeTikTokChatRoute(account, "123", bootstrap, {}, {}).url.isEmpty(), "Reject lookalike chat hosts");
+
+    account.live_webcast_host = "webcast.tiktokv.com";
+    reads = 0;
+    int delivered = 0;
+    std::atomic_bool stop{false};
+    tiktok_http_fixture = [&](const QByteArray&, const QUrl& url, const TikTokHttpHeaders&,
+        const QByteArray&) -> TikTokHttpFixtureResponse {
+        if (url.path() == "/signatures")
+            return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a"})"};
+        const QUrlQuery query(url);
+        const bool resumed = reads++ == 0;
+        Check(query.queryItemValue("cursor") == (resumed ? "previous" : "") &&
+            query.queryItemValue("internal_ext") == (resumed ? "ext" : ""),
+            "A resume response without a route triggers a fresh bootstrap");
+        return {200, payload};
+    };
+    RunTikTokChat(account, "123", "previous", "ext", stop,
+        [&](const auto& batch) { delivered += int(batch.messages.size()); },
+        [&](auto status, int) {
+            if (status == TikTokChatStatus::Reconnecting && reads >= 2) stop = true;
+        });
+    Check(reads == 2 && delivered == 4, "Chat delivers batches even when the response has no socket route");
+    tiktok_http_fixture = {};
+    std::cout << "PASS: room-scoped signed Studio chat fetch and protobuf comments and gifts\n";
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
+    if (app.arguments().size() == 3 && app.arguments()[1] == "--chat-socket-fixture") {
+        const std::atomic_bool stop{false};
+        int received = 0;
+        const bool opened = TestTikTokChatSocket(QUrl(app.arguments()[2]), stop, [&](TikTokChatBatch batch) {
+            if (batch.cursor == "fixture" && !batch.ack.isEmpty()) ++received;
+        });
+        if (!opened || received != 1) return 1;
+        std::cout << "PASS: native WebSocket upgrade and chat frame delivery\n";
+        return 0;
+    }
     if (app.arguments().size() == 3 && app.arguments()[1] == "--check-cookie-file") {
         QString error;
         const auto jar = read_tiktok_cookie_file(app.arguments()[2], &error);
@@ -1176,6 +1311,8 @@ int main(int argc, char **argv)
         LoginFixtures();
         QrRecoveryFixtures();
         LiveSettingsFixtures();
+        LiveStatsFixture();
+        ChatFixtures();
         std::cout << "PASS: cookies, device envelope, desktop/mobile wire formats, create recovery, cleanup, and Android frame signatures\n";
         return 0;
     } catch (const std::exception &e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }

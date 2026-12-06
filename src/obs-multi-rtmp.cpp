@@ -16,6 +16,8 @@
 #include "primary-output.h"
 #include "primary-settings.h"
 #include "streaming-video-encoder.h"
+#include "tiktok-chat-dock.h"
+#include "tiktok-stats-dock.h"
 #include "tiktok-native/rapidapi_quota.hpp"
 #include "tiktok-safety.h"
 
@@ -694,6 +696,8 @@ bool obs_module_load()
         delete dock;
         return false;
     }
+    RegisterTikTokChatDock();
+    RegisterTikTokStatsDock();
 
     obs_hotkey_register_frontend(
         "obs-multi-rtmp.start_all",
@@ -739,6 +743,8 @@ bool obs_module_load()
 
             if (event == obs_frontend_event::OBS_FRONTEND_EVENT_EXIT)
             {   
+                StopTikTokChatDock();
+                StopTikTokStatsDock();
                 dock->SaveConfig();
             }
             else if (event == obs_frontend_event::OBS_FRONTEND_EVENT_PROFILE_CHANGED)

@@ -127,14 +127,14 @@ struct MobileOutput {
     {
         AVFormatContext *format = nullptr;
         bool capturing = false, header = false;
+        const char *failure = "Could not initialize the mobile FLV muxer.";
         int status = avformat_alloc_output_context2(&format, nullptr, "flv", url.c_str());
         if (status >= 0 && format) {
             format->interrupt_callback = {Interrupt, this};
             format->flags |= AVFMT_FLAG_FLUSH_PACKETS;
-            if (!AddStream(format, obs_output_get_video_encoder(output), true) ||
-                !AddStream(format, obs_output_get_audio_encoder(output, 0), false)) status = AVERROR(EINVAL);
-            if (status >= 0) status = av_dict_set(&format->metadata, "signResult", startup.c_str(), 0);
+            status = av_dict_set(&format->metadata, "signResult", startup.c_str(), 0);
             if (status >= 0) {
+                failure = "Could not open the mobile RTMP connection.";
                 Deadline();
                 AVDictionary *options = nullptr;
                 status = av_dict_set(&options, "rw_timeout", "5000000", 0);
@@ -144,8 +144,8 @@ struct MobileOutput {
                     status = avio_open2(&format->pb, url.c_str(), AVIO_FLAG_WRITE, &format->interrupt_callback, &options);
                 av_dict_free(&options);
             }
-            if (status >= 0) { Deadline(); status = avformat_write_header(format, nullptr); header = status >= 0; }
             if (status >= 0 && !stop) {
+                failure = "Could not start mobile RTMP capture.";
                 ioDeadline = 0;
                 capturing = obs_output_begin_data_capture(output, 0);
                 if (!capturing) status = AVERROR(EINVAL);
@@ -158,6 +158,22 @@ struct MobileOutput {
                     if (stop || failed) break;
                     packet = std::move(queue.front()); queue.pop_front(); queuedBytes -= packet.data.size();
                 }
+                if (!header) {
+                    // Like OBS RTMP, read codec headers when the first packet
+                    // arrives. NVENC publishes them on its first encoded frame.
+                    failure = "Could not read the mobile RTMP encoder headers.";
+                    if (!AddStream(format, obs_output_get_video_encoder(output), true) ||
+                        !AddStream(format, obs_output_get_audio_encoder(output, 0), false)) {
+                        status = AVERROR(EINVAL);
+                        break;
+                    }
+                    failure = "Could not write mobile RTMP metadata and codec headers.";
+                    Deadline();
+                    status = avformat_write_header(format, nullptr);
+                    if (status < 0) break;
+                    header = true;
+                }
+                failure = "Could not write a mobile RTMP media packet.";
                 auto *avpacket = av_packet_alloc();
                 if (!avpacket) { status = AVERROR(ENOMEM); break; }
                 encoder_packet source{}, normalized{};
@@ -193,6 +209,7 @@ struct MobileOutput {
                 av_packet_free(&avpacket);
             }
         }
+        if (status >= 0 && failed) failure = "Mobile RTMP stopped receiving valid encoder packets.";
         if (status < 0 || !capturing) failed = true;
         if (format) {
             if (header && !stop && !failed && status >= 0) { Deadline(); av_write_trailer(format); }
@@ -200,8 +217,9 @@ struct MobileOutput {
             avformat_free_context(format);
         }
         if (stop) return;
-        obs_output_set_last_error(output, "Mobile RTMP transport failed. Check the connection and H.264/HEVC + AAC encoders.");
         // Do not log URLs, stream keys, or signed metadata.
+        blog(LOG_WARNING, "[obs-multi-rtmp] %s (status %d)", failure, status);
+        obs_output_set_last_error(output, failure);
         // Finish the worker before asking OBS to reconnect. Its reconnect thread
         // can call Start synchronously; signalling from the worker would let
         // that thread join this worker while this worker waits for OBS.

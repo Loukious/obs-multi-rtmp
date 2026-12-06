@@ -30,6 +30,10 @@ TikTokDualAccess lookup_tiktok_dual_access(TikTokStudioAccountCredentials accoun
 QVector<TikTokStudioGameTag> fetch_tiktok_game_tags(const QByteArray &cookie_jar, QString *error);
 QString ping_tiktok_live(TikTokStudioLive &live, int status);
 QString end_tiktok_live(TikTokStudioLive &live);
+struct TikTokLiveStats {
+    std::optional<quint64> watching, views, comments, likes, shares, newFollowers;
+};
+TikTokLiveStats fetch_tiktok_live_stats(TikTokStudioAccountCredentials account, const QString& room);
 struct TikTokTnsIntervals {
     int collectMs = 500;
     int reportMs = 30000;

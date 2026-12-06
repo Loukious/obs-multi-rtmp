@@ -2,6 +2,8 @@
 // Native OBS packet integration adapted from TikTok Live OBS (GPL-3.0-only).
 // See data/licenses/tiktok-live-obs.txt for attribution and source revision.
 #include "tiktok-live-session.h"
+#include "tiktok-chat-dock.h"
+#include "tiktok-stats-dock.h"
 #include "tiktok-safety.h"
 #include "tiktok-tns-reporter.h"
 #include "tiktok-native/live_client.hpp"
@@ -21,6 +23,7 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <QTimer>
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
@@ -82,6 +85,8 @@ void WaitForNetwork(const QString &label, const std::function<void()> &work, std
 
 struct TikTokLiveSession::State {
     TikTokStudioLive live;
+    TikTokStudioAccountCredentials chatAccount, statsAccount;
+    QString chatRoom, chatName;
     HostedSigningServiceConfig signer;
     FrameSignInput frameInput;
     QByteArray startupMetadata;
@@ -101,6 +106,7 @@ struct TikTokLiveSession::State {
     std::thread heartbeat, signatures;
     bool stopping = false;
     bool adopted = false;
+    bool awaitingMedia = false;
     QByteArray accountLease, roomLease;
 
     bool Reserve(const QByteArray& key, QByteArray& slot) {
@@ -172,6 +178,8 @@ TikTokLiveSession::TikTokLiveSession() : state_(std::make_unique<State>())
                 obs_output_set_last_error(feed->output, Error().toUtf8().constData());
                 obs_output_force_stop(feed->output);
             }
+        } else if (state_->awaitingMedia) {
+            ConfirmStarted();
         }
     });
 }
@@ -281,6 +289,20 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
         s.error = obs_module_text("Dual.Cancelled"); s.failed = true;
     }
     if (s.failed) { Stop(); return false; }
+    s.chatRoom = s.live.room_id;
+    s.chatName = config.name.empty() ? s.live.account.username : QString::fromStdString(config.name);
+    s.statsAccount = s.live.account;
+    // The chat request uses Studio identity even for a mobile-created LIVE.
+    s.chatAccount = s.live.account;
+    if (s.chatAccount.mobile) {
+        const auto pc = devices.value("pc", nlohmann::json::object());
+        s.chatAccount.mobile = false;
+        s.chatAccount.device_profile = QJsonDocument::fromJson(QByteArray::fromStdString(pc.dump())).object();
+        s.chatAccount.device_id = s.chatAccount.device_profile.value("device_id").toString();
+        s.chatAccount.install_id = s.chatAccount.device_profile.value("install_id").toString();
+        s.chatAccount.live_studio_version = s.chatAccount.device_profile.value("live_studio_version").toString("1.40.2");
+        s.chatAccount.live_webcast_host.clear();
+    }
     for (const auto &feed : s.feeds) {
         auto *settings = obs_output_get_settings(feed->output);
         obs_data_set_string(settings, TikTokStartupMetadataSetting, s.startupMetadata.constData());
@@ -337,6 +359,10 @@ void TikTokLiveSession::Stop()
     if (s.stopping) return;
     s.stopping = true;
     s.monitor.stop();
+    if (s.adopted) {
+        RemoveTikTokChatRoom(s.chatRoom);
+        RemoveTikTokStatsRoom(s.chatRoom);
+    }
     if (s.reporter) s.reporter->Stop();
     if (s.safety) {
         if (s.adopted) FinishTikTokSafety(std::move(s.safety));
@@ -377,8 +403,16 @@ QString TikTokLiveSession::Error() const
 }
 void TikTokLiveSession::ConfirmStarted() {
     auto& s = *state_;
-    if (s.adopted || s.stopping) return;
+    if (s.adopted || s.stopping || s.failed) return;
+    // Mobile capture starts before the FLV headers can be written. Adopt the
+    // LIVE only after every transport has successfully written media.
+    s.awaitingMedia = s.live.account.mobile &&
+        std::any_of(s.feeds.begin(), s.feeds.end(),
+            [](const auto& feed) { return obs_output_get_total_bytes(feed->output) == 0; });
+    if (s.awaitingMedia) return;
     s.adopted = true;
+    AddTikTokChatRoom(s.chatRoom, s.chatName, s.chatAccount);
+    AddTikTokStatsRoom(s.chatRoom, s.chatName, s.statsAccount);
     if (s.safety) s.safety->Start();
     if (s.reporter) s.reporter->Start();
 }

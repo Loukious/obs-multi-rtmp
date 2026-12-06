@@ -21,24 +21,29 @@ static void RegisterCodecs()
     obs_encoder_info video{};
     video.id = "mobile_test_h264"; video.type = OBS_ENCODER_VIDEO; video.codec = "h264";
     video.get_name = Name;
-    video.create = [](obs_data_t *, obs_encoder_t *encoder) -> void * { return encoder; };
-    video.destroy = [](void *) {};
+    video.create = [](obs_data_t *, obs_encoder_t *) -> void * { return new std::atomic_bool{false}; };
+    video.destroy = [](void *data) { delete static_cast<std::atomic_bool *>(data); };
     video.get_video_info = [](void *, video_scale_info *i) { i->format = VIDEO_FORMAT_I420; };
-    video.get_extra_data = [](void *, uint8_t **data, size_t *size) {
+    video.get_extra_data = [](void *state, uint8_t **data, size_t *size) {
+        // Match NVENC, which publishes codec headers with its first packet.
+        if (!static_cast<std::atomic_bool *>(state)->load()) return false;
         static auto extra = QByteArray::fromHex("0142c00dffe100186742c00ddc1419f9f0110000030001000003003c8f142b8001000468ce0fc8");
         *data = reinterpret_cast<uint8_t *>(extra.data()); *size = extra.size(); return true;
     };
-    video.encode = [](void *, encoder_frame *frame, encoder_packet *packet, bool *received) {
+    video.encode = [](void *state, encoder_frame *frame, encoder_packet *packet, bool *received) {
         // Synthetic black 320x180 IDR slices, generated offline with libx264.
         static auto data = QByteArray::fromHex("000000016588843a2628000902c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75e0000000016502888843a2628000902c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75e000000016501422210e898a000240b272727272727272727272727272727272727275d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d780");
         packet->data = reinterpret_cast<uint8_t *>(data.data()); packet->size = data.size();
         packet->pts = packet->dts = frame->pts; packet->type = OBS_ENCODER_VIDEO;
+        static_cast<std::atomic_bool *>(state)->store(true);
         packet->keyframe = true; *received = true; return true;
     };
     obs_register_encoder(&video);
     obs_encoder_info audio{};
     audio.id = "mobile_test_aac"; audio.type = OBS_ENCODER_AUDIO; audio.codec = "aac";
-    audio.get_name = Name; audio.create = video.create; audio.destroy = video.destroy;
+    audio.get_name = Name;
+    audio.create = [](obs_data_t *, obs_encoder_t *encoder) -> void * { return encoder; };
+    audio.destroy = [](void *) {};
     audio.get_frame_size = [](void *) -> size_t { return 1024; };
     audio.get_audio_info = [](void *, audio_convert_info *i) { i->format = AUDIO_FORMAT_FLOAT_PLANAR; };
     audio.get_extra_data = [](void *, uint8_t **data, size_t *size) {

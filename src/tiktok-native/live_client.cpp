@@ -2,6 +2,8 @@
 // Copyright (C) 2026 TikTok Live OBS Contributors
 // Adapted for obs-multi-rtmp: synchronous session API and Android support.
 #include "live_client.hpp"
+#include "live_chat.hpp"
+#include <QTimeZone>
 #include "tiktok_request_signer.hpp"
 #include "tiktok_studio_device.hpp"
 #include "tiktok_studio_session.hpp"
@@ -414,6 +416,7 @@ Params studio_params(const TikTokStudioAccountCredentials &account)
 
 struct SignedRequestResult {
 	QJsonObject object;
+	QByteArray binary;
 	QString error;
     bool retryable = false;
     bool transient = false;
@@ -422,7 +425,7 @@ struct SignedRequestResult {
 SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCredentials &account,
 	const QByteArray &method, const QString &url, const Params &params, const QByteArray &body = {},
 	const QByteArray &content_type = "application/x-www-form-urlencoded; charset=UTF-8",
-	const Headers &extra_headers = {}, long timeout_ms = 20000)
+	const Headers &extra_headers = {}, long timeout_ms = 20000, bool expect_binary = false)
 {
 	SignedRequestResult result;
 	if (tiktok_cancel_requested()) { result.error = "TikTok request cancelled."; return result; }
@@ -485,9 +488,16 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	const QString region = account.store_region.isEmpty() ? tiktok_country_code(QString::fromUtf8(cookie_value(account.cookie_jar, "store-country-code"))) : account.store_region;
 	if (!region.isEmpty())
 		headers.push_back({"X-TT-Store-Region", region.toUtf8()});
-	const HttpResult response = session.request(method, request_url(url, query), headers, body,
+	HttpResult response = session.request(method, request_url(url, query), headers, body,
 		account.mobile ? mobile_user_agent(account.device_profile) : studio_user_agent(account.live_studio_version), timeout_ms);
-	result.object = response_object(response, QStringLiteral("TikTok request"), &result.error);
+	if (expect_binary) {
+		if (response.error.isEmpty() && response.status == 200)
+			result.binary = std::move(response.body);
+		else
+			result.error = QStringLiteral("TikTok chat request failed.");
+	} else {
+		result.object = response_object(response, QStringLiteral("TikTok request"), &result.error);
+	}
     result.transient = !result.error.isEmpty() &&
         (tiktok_transient_transport_error(response.curl_code) || tiktok_transient_http_status(response.status));
     result.retryable = !result.error.isEmpty() && (!response.error.isEmpty() || response.status == 403 || response.status == 404 || response.status == 421 ||
@@ -806,6 +816,15 @@ LiveSyncResult prepare_live_room_sync(CurlSession &session, TikTokStudioAccountC
 {
 	LiveSyncResult result;
 	const QJsonObject room = tiktok_studio_room_object(room_payload);
+	const auto ownerHandle = [](const QJsonObject& roomData) {
+		const auto owner = roomData.value("owner").toObject();
+		for (const auto key : {"display_id", "unique_id", "username"}) {
+			const auto handle = owner.value(key).toString().trimmed();
+			if (!handle.isEmpty()) return handle;
+		}
+		return QString();
+	};
+	if (const auto handle = ownerHandle(room); !handle.isEmpty()) account.username = handle;
 	const QJsonObject stream_url = room.value(QStringLiteral("stream_url")).toObject();
 	const QJsonObject dual_stream_url = room.value(QStringLiteral("multi_stream_url")).toObject();
 	update_session_cookies(session, &account);
@@ -850,8 +869,9 @@ LiveSyncResult prepare_live_room_sync(CurlSession &session, TikTokStudioAccountC
 			if (!room_info.error.isEmpty() ||
 				!webcast_error(room_info.object, QStringLiteral("TikTok room info")).isEmpty())
 				continue;
-			result.live.owner_user_id = tiktok_studio_room_owner_id(
-				room_info.object.value(QStringLiteral("data")).toObject());
+			const auto info = tiktok_studio_room_object(room_info.object.value("data").toObject());
+			result.live.owner_user_id = tiktok_studio_room_owner_id(info);
+			if (const auto handle = ownerHandle(info); !handle.isEmpty()) account.username = handle;
 			if (!result.live.owner_user_id.isEmpty())
 				break;
 		}
@@ -1167,6 +1187,48 @@ QString ping_tiktok_live(TikTokStudioLive &live, int status)
     return heartbeat_sync(session, &live.account, live.room_id, live.stream_id, status);
 }
 
+TikTokLiveStats fetch_tiktok_live_stats(TikTokStudioAccountCredentials account, const QString& room)
+{
+    if (room.isEmpty() || account.cookie_jar.isEmpty() || tiktok_cancel_requested()) return {};
+    CurlSession session(account.cookie_jar);
+    auto params = studio_params(account);
+    params.push_back({"room_id", room});
+    const auto hosts = webcast_hosts(account);
+    const auto read = [&](const QString& endpoint, const char* key) -> QJsonObject {
+        for (const auto& host : hosts) {
+            if (tiktok_cancel_requested()) break;
+            if (!is_tiktok_session_host(host)) continue;
+            const auto response = signed_request(session, account, "GET",
+                "https://" + host + "/webcast/game/studio/" + endpoint, params, {},
+                "application/x-www-form-urlencoded; charset=UTF-8", {}, 5000);
+            update_session_cookies(session, &account);
+            if (response.error.isEmpty() && webcast_error(response.object, "TikTok LIVE stats").isEmpty()) {
+                const auto record = response.object.value("data").toObject().value(key).toObject();
+                const auto roomId = record.value("room_id");
+                if (roomId.isUndefined() || roomId.toVariant().toString() == room) return record;
+            }
+            if (!response.retryable) break;
+        }
+        return {};
+    };
+    const auto count = [](const QJsonObject& data, const char* key) -> std::optional<quint64> {
+        const auto value = data.value(key);
+        if (value.isString()) {
+            bool ok = false;
+            const auto number = value.toString().toULongLong(&ok);
+            if (ok) return number;
+        } else if (const auto number = value.toInteger(-1); number >= 0) {
+            return static_cast<quint64>(number);
+        }
+        return {};
+    };
+    const auto totals = read("realtime_stats/", "room_stats");
+    const auto trends = read("trends_stats/", "room_trends_stats");
+    return {count(trends, "room_user_count"), count(totals, "live_watch_cnt"),
+        count(totals, "live_comment_cnt"), count(totals, "live_like_cnt"),
+        count(totals, "room_share_cnt"), count(totals, "live_new_fans_ucnt")};
+}
+
 QJsonArray lookup_tiktok_tns_game_programs(const QString& topic_id, const QString& game_id, const QString& game_name)
 {
     bool validId = false;
@@ -1360,6 +1422,73 @@ QString lookup_tiktok_username(TikTokStudioAccountCredentials account, QString* 
     }
     if (error->isEmpty()) *error = "TikTok did not return a username.";
     return {};
+}
+
+namespace {
+Params studio_chat_params(const TikTokStudioAccountCredentials& account, const QString& room,
+    const QString& cursor, const QString& internalExt)
+{
+    const auto timezone = account.device_profile.value("fingerprint").toObject().value("timezone_name")
+        .toString(QString::fromUtf8(QTimeZone::systemTimeZoneId()));
+    return {
+        {"aid", "8311"}, {"app_language", "en"}, {"app_name", "tiktok_live_studio"},
+        {"browser_language", "en-US"}, {"browser_name", "Mozilla"}, {"browser_online", "true"},
+        {"browser_platform", "Win32"}, {"browser_version", studio_browser_version(account.live_studio_version)},
+        {"channel", "studio"}, {"cookie_enabled", "true"}, {"cursor", cursor}, {"debug", "false"},
+        {"device_id", account.device_id.isEmpty() ? QStringLiteral("0") : account.device_id},
+        {"device_platform", "web"}, {"did_rule", "0"}, {"fetch_rule", "1"}, {"force_https", "false"},
+        {"history_comment_cursor", ""}, {"host", "https://webcast.tiktokv.com"}, {"identity", "anchor"},
+        {"internal_ext", internalExt}, {"last_rtt", "0"}, {"live_id", "12"}, {"resp_content_type", "protobuf"},
+        {"room_id", room}, {"screen_height", "1080"}, {"screen_width", "1920"},
+        {"sup_ws_ds_opt", "1"}, {"tz_name", timezone}, {"version_code", "300400"},
+    };
+}
+}
+
+TikTokChatBatch FetchTikTokChat(TikTokStudioAccountCredentials& account, const QString& room,
+    const QString& cursor, const QString& internalExt)
+{
+    if (room.isEmpty() || account.cookie_jar.isEmpty() || tiktok_cancel_requested()) return {};
+    account.mobile = false;
+    const auto params = studio_chat_params(account, room, cursor, internalExt);
+    CurlSession session(account.cookie_jar);
+    for (const auto& host : webcast_hosts(account)) {
+        if (tiktok_cancel_requested()) break;
+        if (!is_tiktok_session_host(host)) continue;
+        const auto response = signed_request(session, account, "GET", "https://" + host + "/webcast/im/fetch/",
+            params, {}, "application/x-www-form-urlencoded; charset=UTF-8", {}, 12000, true);
+        const auto cookies = session.cookies();
+        if (!cookies.isEmpty()) account.cookie_jar = cookies;
+        if (response.error.isEmpty()) {
+            auto batch = DecodeTikTokChatBatch(response.binary);
+            if (batch.valid) account.live_webcast_host = host;
+            return batch;
+        }
+        if (!response.retryable) break;
+    }
+    return {};
+}
+
+TikTokChatRoute MakeTikTokChatRoute(const TikTokStudioAccountCredentials& account, const QString& room,
+    const TikTokChatBatch& bootstrap, const QString& cursor, const QString& internalExt)
+{
+    QUrl server(bootstrap.pushServer, QUrl::StrictMode);
+    const auto host = server.host().toLower();
+    const auto path = server.path();
+    if (!bootstrap.valid || bootstrap.routeToken.isEmpty() || !server.isValid() || server.scheme() != "wss" ||
+        !server.userInfo().isEmpty() || server.hasFragment() || server.port(443) != 443 || !host.startsWith("webcast") ||
+        !(host.endsWith(".tiktokv.com") || host.endsWith(".tiktokv.us") || host.endsWith(".tiktokv.eu")) ||
+        (path != "/webcast/im/ws_proxy/ws_reuse_supplement/" && path != "/webcast/im/ws_proxy/ws_reuse_supplement"))
+        return {};
+    auto params = studio_chat_params(account, room, cursor, internalExt);
+    params.removeIf([](const auto& item) {
+        return item.first == "resp_content_type" || item.first == "fetch_rule" ||
+            item.first == "history_comment_cursor" || item.first == "last_rtt";
+    });
+    params += Params{{"compress", "gzip"}, {"heartbeatDuration", "0"}, {"imprp", ""},
+        {"update_version_code", "1.3.0"}, {"webcast_sdk_version", "1.3.0"}, {"wrss", bootstrap.routeToken}};
+    server.setQuery(QString::fromLatin1(encode_params(params)), QUrl::StrictMode);
+    return {server, studio_user_agent(account.live_studio_version), tiktok_session_cookie_header(account.cookie_jar)};
 }
 
 QJsonObject tiktok_safety_request(TikTokStudioAccountCredentials& account, const QString& endpoint,
