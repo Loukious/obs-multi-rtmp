@@ -39,6 +39,23 @@ static void RegisterCodecs()
         packet->keyframe = true; *received = true; return true;
     };
     obs_register_encoder(&video);
+    video.id = "mobile_test_hevc"; video.codec = "hevc";
+    video.get_extra_data = [](void *state, uint8_t **data, size_t *size) {
+        if (!static_cast<std::atomic_bool *>(state)->load()) return false;
+        static auto headers = QByteArray::fromHex(
+            "0000000140010c01ffff01600000030090000003000003001e959809"
+            "0000000142010101600000030090000003000003001ea020810596566924caf0168080000003008000000f04"
+            "000000014401c172b42240");
+        *data = reinterpret_cast<uint8_t *>(headers.data()); *size = headers.size(); return true;
+    };
+    video.encode = [](void *state, encoder_frame *frame, encoder_packet *packet, bool *received) {
+        static auto frameData = QByteArray::fromHex("000000012801af0860f929e3ffecb5958ba0");
+        packet->data = reinterpret_cast<uint8_t *>(frameData.data()); packet->size = frameData.size();
+        packet->pts = packet->dts = frame->pts; packet->type = OBS_ENCODER_VIDEO;
+        static_cast<std::atomic_bool *>(state)->store(true);
+        packet->keyframe = true; *received = true; return true;
+    };
+    obs_register_encoder(&video);
     obs_encoder_info audio{};
     audio.id = "mobile_test_aac"; audio.type = OBS_ENCODER_AUDIO; audio.codec = "aac";
     audio.get_name = Name;
@@ -66,6 +83,61 @@ static void RegisterCodecs()
     obs_register_service(&service);
 }
 
+static void CheckDesktopHevc(QApplication &app)
+{
+    QTemporaryDir temp;
+    Check(temp.isValid(), "Temporary folder failed");
+    OBSDataAutoRelease settings = obs_data_create();
+    obs_data_set_string(settings, "server", temp.path().toUtf8().constData());
+    obs_data_set_string(settings, "key", "desktop.flv");
+    OBSServiceAutoRelease service = obs_service_create("mobile_test_service", "desktop test", settings, nullptr);
+    OBSEncoder video = obs_video_encoder_create("mobile_test_hevc", "desktop video", nullptr, nullptr);
+    OBSEncoder audio = obs_audio_encoder_create("mobile_test_aac", "desktop audio", nullptr, 0, nullptr);
+    obs_encoder_set_video(video, obs_get_video());
+    obs_encoder_set_audio(audio, obs_get_audio());
+    OBSOutputAutoRelease output = obs_output_create(TikTokDesktopHevcOutputId, "desktop HEVC test", nullptr, nullptr);
+    Check(bool(output), "Create the desktop HEVC output");
+    obs_output_set_video_encoder(output, video);
+    obs_output_set_audio_encoder(output, audio, 0);
+    obs_output_set_service(output, service);
+    obs_output_set_reconnect_settings(output, 0, 0);
+    Check(obs_output_start(output), "Desktop HEVC should start without mobile startup metadata");
+    QElapsedTimer timer;
+    timer.start();
+    while (obs_output_get_total_bytes(output) < 160 && timer.elapsed() < 5000) {
+        app.processEvents();
+        QThread::msleep(10);
+    }
+    Check(obs_output_get_total_bytes(output) >= 160, "Desktop HEVC output did not mux media");
+    obs_output_stop(output);
+    while (obs_output_active(output) && timer.elapsed() < 7000) {
+        app.processEvents();
+        QThread::msleep(10);
+    }
+    Check(!obs_output_active(output), "Desktop HEVC output did not stop");
+    QFile file(temp.filePath("desktop.flv"));
+    Check(file.open(QIODevice::ReadOnly), "Desktop HEVC FLV fixture not written");
+    const auto bytes = file.readAll();
+    Check(bytes.startsWith("FLV"), "Invalid desktop FLV output");
+    bool sawSequenceHeader = false, sawVideoFrame = false;
+    for (qsizetype pos = 13; pos + 15 <= bytes.size();) {
+        const auto at = [&](qsizetype offset) { return static_cast<uint8_t>(bytes[pos + offset]); };
+        const int size = (at(1) << 16) | (at(2) << 8) | at(3);
+        Check(pos + 15 + size <= bytes.size(), "Incomplete desktop FLV tag");
+        if (at(0) == 9) {
+            Check(size > 5 && (at(11) & 0x8f) == 12, "Expected a legacy HEVC video tag");
+            sawSequenceHeader |= at(12) == 0 && at(16) == 1; // HEVCDecoderConfigurationRecord version.
+            sawVideoFrame |= at(12) == 1;
+        }
+        const uint32_t previousTagSize = (uint32_t(at(11 + size)) << 24) |
+            (uint32_t(at(12 + size)) << 16) | (uint32_t(at(13 + size)) << 8) | at(14 + size);
+        Check(previousTagSize == static_cast<uint32_t>(11 + size), "Invalid desktop FLV previous tag size");
+        pos += 15 + size;
+    }
+    Check(sawSequenceHeader && sawVideoFrame, "Missing HEVC configuration or media");
+    Check(!bytes.contains("signResult"), "Desktop HEVC FLV should have no mobile startup metadata");
+}
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
@@ -83,7 +155,7 @@ int main(int argc, char **argv)
         video.gpu_conversion = true; video.scale_type = OBS_SCALE_BICUBIC;
         Check(obs_reset_video(&video) == OBS_VIDEO_SUCCESS, "Video initialization failed");
         obs_audio_info audio{48000, SPEAKERS_STEREO}; Check(obs_reset_audio(&audio), "Audio initialization failed");
-        RegisterCodecs(); RegisterTikTokMobileOutput();
+        RegisterCodecs(); RegisterTikTokRtmpOutputs();
         {
             QTemporaryDir temp; Check(temp.isValid(), "Temporary folder failed");
             OBSDataAutoRelease settings = obs_data_create();
@@ -166,6 +238,7 @@ int main(int argc, char **argv)
                 Check(videoFrames >= 2 && sawAudio, "Muxer must emit both video and silent AAC packets");
             }
         }
+        if (argc == 2) CheckDesktopHevc(app);
         obs_shutdown();
         std::cout << "Mobile output metadata, media packets, stop and restart passed\n";
         return 0;

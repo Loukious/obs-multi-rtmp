@@ -1768,7 +1768,7 @@ int main(int argc, char** argv) {
         Check(obs_reset_video(&video) == OBS_VIDEO_SUCCESS, "D3D11 video initialization");
         obs_audio_info audio{48000, SPEAKERS_STEREO}; Check(obs_reset_audio(&audio), "Audio initialization");
         RegisterSources(); RegisterCaptureCodecs(); RegisterTransport(); RegisterPrimaryTikTokOutput(); InstallHttpFixture();
-        RegisterTikTokMobileOutput();
+        RegisterTikTokRtmpOutputs();
         SingleSceneFixture();
         SingleSceneEditorFixture();
         {

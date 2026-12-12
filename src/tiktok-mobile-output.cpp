@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Encoded mobile RTMP transport: type-1 goes in AMF metadata, type-2 stays in SEI.
+// Encoded TikTok RTMP transport for mobile startup metadata and desktop HEVC.
 #include "tiktok-mobile-output.h"
 
 #include <obs-module.h>
@@ -15,10 +15,13 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/intfloat.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/mem.h>
 }
 
 #include <atomic>
+#include <algorithm>
 #include <vector>
 #include <climits>
 #include <cerrno>
@@ -26,7 +29,9 @@ extern "C" {
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 
@@ -41,8 +46,92 @@ struct Packet {
     bool video, keyframe;
 };
 
-struct MobileOutput {
+// The legacy HEVC framing uses an AVC-style FLV video header with codec ID 12.
+struct LegacyHevcFlv {
+    AVIOContext *network = nullptr;
+    std::vector<uint8_t> buffer;
+    bool sentHeader = false;
+
+    int Send(const uint8_t *data, int size)
+    {
+        avio_write(network, data, size);
+        avio_flush(network);
+        return network->error;
+    }
+
+    int Tag(uint8_t *header, int size)
+    {
+        constexpr int tagHeaderSize = 11;
+        auto *data = header + tagHeaderSize;
+        const auto type = header[0] & 31;
+        if (type == 18) {
+            constexpr uint8_t property[]{0, 12, 'v', 'i', 'd', 'e', 'o', 'c', 'o', 'd', 'e', 'c', 'i', 'd', 0};
+            auto *match = std::search(data, data + size, std::begin(property), std::end(property));
+            if (data + size - match >= static_cast<ptrdiff_t>(sizeof(property) + sizeof(uint64_t)))
+                AV_WB64(match + sizeof(property), av_double2int(12.0));
+        } else if (type == 9 && size >= 5 && (data[0] & 0x80) && memcmp(data + 1, "hvc1", 4) == 0) {
+            const uint8_t packetType = data[0] & 15;
+            const uint8_t frameAndCodec = (((data[0] >> 4) & 7) << 4) | 12;
+            switch (packetType) {
+            case 4: return 0; // Enhanced video metadata has no legacy equivalent.
+            case 0:
+            case 2:
+            case 3: {
+                data[0] = frameAndCodec;
+                data[1] = packetType == 3 ? 1 : packetType;
+                memset(data + 2, 0, 3);
+                break;
+            }
+            case 1: {
+                if (size < 8) return AVERROR_INVALIDDATA;
+                memmove(data + 2, data + 5, size - 5);
+                data[0] = frameAndCodec;
+                data[1] = 1;
+                size -= 3;
+                AV_WB24(header + 1, size);
+                AV_WB32(data + size, size + tagHeaderSize);
+                break;
+            }
+            default: return AVERROR_INVALIDDATA;
+            }
+        }
+        return Send(header, tagHeaderSize + size + 4);
+    }
+
+    static int Write(void *opaque, const uint8_t *data, int size)
+    {
+        auto &s = *static_cast<LegacyHevcFlv *>(opaque);
+        try {
+            s.buffer.insert(s.buffer.end(), data, data + size);
+        } catch (const std::bad_alloc &) {
+            return AVERROR(ENOMEM);
+        }
+        size_t sent = 0;
+        if (!s.sentHeader) {
+            // FFmpeg's FLV muxer emits the nine-byte file header and four-byte previous tag size.
+            if (s.buffer.size() < 13) return size;
+            if (memcmp(s.buffer.data(), "FLV", 3) != 0 || AV_RB32(s.buffer.data() + 5) != 9)
+                return AVERROR_INVALIDDATA;
+            if (const int status = s.Send(s.buffer.data(), 13); status < 0) return status;
+            s.sentHeader = true;
+            sent = 13;
+        }
+        while (s.buffer.size() - sent >= 15) {
+            auto *header = s.buffer.data() + sent;
+            const int payload = AV_RB24(header + 1);
+            const auto tagSize = static_cast<size_t>(15 + payload);
+            if (tagSize > s.buffer.size() - sent) break;
+            if (const int status = s.Tag(header, payload); status < 0) return status;
+            sent += tagSize;
+        }
+        if (sent) s.buffer.erase(s.buffer.begin(), s.buffer.begin() + sent);
+        return size;
+    }
+};
+
+struct TikTokRtmpOutput {
     obs_output_t *output;
+    const bool desktopHevc;
     std::thread worker;
     QObject notifications;
     std::mutex workerMutex;
@@ -57,8 +146,8 @@ struct MobileOutput {
     std::atomic<uint64_t> totalBytes{0};
     int64_t baseDtsUs = 0;
 
-    explicit MobileOutput(obs_output_t *value) : output(value) {}
-    ~MobileOutput() { CancelWorker(); }
+    TikTokRtmpOutput(obs_output_t *value, bool desktopHevc) : output(value), desktopHevc(desktopHevc) {}
+    ~TikTokRtmpOutput() { CancelWorker(); }
 
     void CancelWorker()
     {
@@ -72,7 +161,7 @@ struct MobileOutput {
 
     static int Interrupt(void *opaque)
     {
-        auto &s = *static_cast<MobileOutput *>(opaque);
+        auto &s = *static_cast<TikTokRtmpOutput *>(opaque);
         const auto deadline = s.ioDeadline.load();
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
         return s.stop || s.failed || (deadline && now >= deadline);
@@ -96,11 +185,21 @@ struct MobileOutput {
         stream->time_base = {1, 1000};
         stream->codecpar->codec_type = video ? AVMEDIA_TYPE_VIDEO : AVMEDIA_TYPE_AUDIO;
         stream->codecpar->codec_id = id;
+        if (desktopHevc) {
+            OBSDataAutoRelease settings = obs_encoder_get_settings(encoder);
+            const auto bitrate = obs_data_get_int(settings, "bitrate");
+            if (bitrate > 0) stream->codecpar->bit_rate = bitrate * 1000;
+        }
         if (video) {
             stream->codecpar->width = static_cast<int>(obs_encoder_get_width(encoder));
             stream->codecpar->height = static_cast<int>(obs_encoder_get_height(encoder));
             const video_output_info *info = video_output_get_info(obs_encoder_video(encoder));
-            if (info) stream->avg_frame_rate = {static_cast<int>(info->fps_num), static_cast<int>(info->fps_den)};
+            if (info) {
+                const AVRational canvasRate{static_cast<int>(info->fps_num), static_cast<int>(info->fps_den)};
+                stream->avg_frame_rate = desktopHevc
+                    ? av_div_q(canvasRate, {static_cast<int>(obs_encoder_get_frame_rate_divisor(encoder)), 1})
+                    : canvasRate;
+            }
         } else {
             stream->codecpar->sample_rate = static_cast<int>(obs_encoder_get_sample_rate(encoder));
             av_channel_layout_default(&stream->codecpar->ch_layout,
@@ -126,26 +225,38 @@ struct MobileOutput {
     void Run(std::string url, std::string startup, uint64_t runGeneration)
     {
         AVFormatContext *format = nullptr;
+        LegacyHevcFlv legacy;
         bool capturing = false, header = false;
-        const char *failure = "Could not initialize the mobile FLV muxer.";
+        const char *failure = "Could not initialize the TikTok FLV muxer.";
         int status = avformat_alloc_output_context2(&format, nullptr, "flv", url.c_str());
         if (status >= 0 && format) {
             format->interrupt_callback = {Interrupt, this};
             format->flags |= AVFMT_FLAG_FLUSH_PACKETS;
-            status = av_dict_set(&format->metadata, "signResult", startup.c_str(), 0);
+            if (!desktopHevc)
+                status = av_dict_set(&format->metadata, "signResult", startup.c_str(), 0);
             if (status >= 0) {
-                failure = "Could not open the mobile RTMP connection.";
+                failure = "Could not open the TikTok RTMP connection.";
                 Deadline();
                 AVDictionary *options = nullptr;
                 status = av_dict_set(&options, "rw_timeout", "5000000", 0);
                 if (status >= 0 && url.rfind("rtmps://", 0) == 0)
                     status = av_dict_set(&options, "tls_verify", "1", 0);
+                if (status >= 0 && desktopHevc)
+                    status = av_dict_set(&options, "tcp_nodelay", "1", 0);
                 if (status >= 0)
-                    status = avio_open2(&format->pb, url.c_str(), AVIO_FLAG_WRITE, &format->interrupt_callback, &options);
+                    status = avio_open2(desktopHevc ? &legacy.network : &format->pb, url.c_str(),
+                        AVIO_FLAG_WRITE, &format->interrupt_callback, &options);
                 av_dict_free(&options);
+                if (status >= 0 && desktopHevc) {
+                    constexpr int bufferSize = 32 * 1024;
+                    auto *buffer = static_cast<uint8_t *>(av_malloc(bufferSize));
+                    if (buffer) format->pb = avio_alloc_context(buffer, bufferSize, 1, &legacy, nullptr, LegacyHevcFlv::Write, nullptr);
+                    if (!format->pb) { av_free(buffer); status = AVERROR(ENOMEM); }
+                    format->flags |= AVFMT_FLAG_CUSTOM_IO;
+                }
             }
             if (status >= 0 && !stop) {
-                failure = "Could not start mobile RTMP capture.";
+                failure = "Could not start TikTok RTMP capture.";
                 ioDeadline = 0;
                 capturing = obs_output_begin_data_capture(output, 0);
                 if (!capturing) status = AVERROR(EINVAL);
@@ -161,19 +272,21 @@ struct MobileOutput {
                 if (!header) {
                     // Like OBS RTMP, read codec headers when the first packet
                     // arrives. NVENC publishes them on its first encoded frame.
-                    failure = "Could not read the mobile RTMP encoder headers.";
+                    failure = "Could not read the TikTok RTMP encoder headers.";
                     if (!AddStream(format, obs_output_get_video_encoder(output), true) ||
                         !AddStream(format, obs_output_get_audio_encoder(output, 0), false)) {
                         status = AVERROR(EINVAL);
                         break;
                     }
-                    failure = "Could not write mobile RTMP metadata and codec headers.";
+                    failure = "Could not write TikTok RTMP metadata and codec headers.";
                     Deadline();
                     status = avformat_write_header(format, nullptr);
                     if (status < 0) break;
                     header = true;
+                    if (desktopHevc)
+                        blog(LOG_INFO, "[obs-multi-rtmp] '%s' started TikTok RTMP (HEVC, legacy framing).", obs_output_get_name(output));
                 }
-                failure = "Could not write a mobile RTMP media packet.";
+                failure = "Could not write a TikTok RTMP media packet.";
                 auto *avpacket = av_packet_alloc();
                 if (!avpacket) { status = AVERROR(ENOMEM); break; }
                 encoder_packet source{}, normalized{};
@@ -209,11 +322,17 @@ struct MobileOutput {
                 av_packet_free(&avpacket);
             }
         }
-        if (status >= 0 && failed) failure = "Mobile RTMP stopped receiving valid encoder packets.";
+        if (status >= 0 && failed) failure = "TikTok RTMP stopped receiving valid encoder packets.";
         if (status < 0 || !capturing) failed = true;
         if (format) {
             if (header && !stop && !failed && status >= 0) { Deadline(); av_write_trailer(format); }
-            if (format->pb) { Deadline(); avio_closep(&format->pb); }
+            if (desktopHevc) {
+                if (format->pb) {
+                    av_freep(&format->pb->buffer);
+                    avio_context_free(&format->pb);
+                }
+                if (legacy.network) { Deadline(); avio_closep(&legacy.network); }
+            } else if (format->pb) { Deadline(); avio_closep(&format->pb); }
             avformat_free_context(format);
         }
         if (stop) return;
@@ -246,7 +365,7 @@ struct MobileOutput {
         auto *settings = obs_output_get_settings(output);
         std::string startup = obs_data_get_string(settings, TikTokStartupMetadataSetting);
         obs_data_release(settings);
-        if (!server || !*server || !key || !*key || startup.empty()) return false;
+        if (!server || !*server || !key || !*key || (!desktopHevc && startup.empty())) return false;
         std::string url = server;
         if (url.back() != '/') url += '/';
         url += key;
@@ -292,21 +411,27 @@ struct MobileOutput {
 };
 }
 
-void RegisterTikTokMobileOutput()
+void RegisterTikTokRtmpOutputs()
 {
     avformat_network_init();
     obs_output_info info{};
     info.id = TikTokMobileOutputId;
     info.flags = OBS_OUTPUT_AV | OBS_OUTPUT_ENCODED | OBS_OUTPUT_SERVICE;
     info.get_name = [](void *) { return "TikTok mobile RTMP"; };
-    info.create = [](obs_data_t *, obs_output_t *output) -> void * { return new MobileOutput(output); };
-    info.destroy = [](void *data) { delete static_cast<MobileOutput *>(data); };
-    info.start = [](void *data) { return static_cast<MobileOutput *>(data)->Start(); };
-    info.stop = [](void *data, uint64_t) { static_cast<MobileOutput *>(data)->Stop(); };
-    info.encoded_packet = [](void *data, encoder_packet *packet) { static_cast<MobileOutput *>(data)->Push(packet); };
-    info.get_total_bytes = [](void *data) { return static_cast<MobileOutput *>(data)->totalBytes.load(); };
+    info.create = [](obs_data_t *, obs_output_t *output) -> void * { return new TikTokRtmpOutput(output, false); };
+    info.destroy = [](void *data) { delete static_cast<TikTokRtmpOutput *>(data); };
+    info.start = [](void *data) { return static_cast<TikTokRtmpOutput *>(data)->Start(); };
+    info.stop = [](void *data, uint64_t) { static_cast<TikTokRtmpOutput *>(data)->Stop(); };
+    info.encoded_packet = [](void *data, encoder_packet *packet) { static_cast<TikTokRtmpOutput *>(data)->Push(packet); };
+    info.get_total_bytes = [](void *data) { return static_cast<TikTokRtmpOutput *>(data)->totalBytes.load(); };
     info.encoded_video_codecs = "h264;hevc";
     info.encoded_audio_codecs = "aac";
     info.protocols = "RTMP;RTMPS";
+    obs_register_output(&info);
+
+    info.id = TikTokDesktopHevcOutputId;
+    info.get_name = [](void *) { return "TikTok desktop RTMP (HEVC)"; };
+    info.create = [](obs_data_t *, obs_output_t *output) -> void * { return new TikTokRtmpOutput(output, true); };
+    info.encoded_video_codecs = "hevc";
     obs_register_output(&info);
 }

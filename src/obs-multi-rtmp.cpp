@@ -682,7 +682,7 @@ bool obs_module_load()
         SetRapidApiQuotaDirectory(QString::fromUtf8(quotaDirectory));
         bfree(quotaDirectory);
     }
-    RegisterTikTokMobileOutput();
+    RegisterTikTokRtmpOutputs();
     RegisterPrimaryTikTokOutput();
     InstallPrimaryTikTokFrontend();
     QMetaObject::invokeMethod(mainwin, []() {

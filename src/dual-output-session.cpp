@@ -143,7 +143,11 @@ bool DualOutputSession::Start(const OutputTargetConfig& config, std::function<vo
         f.audio = config.dualLayout.sameAudio ? shared : MakeAudio(LayoutAudio(config.dualLayout, portrait), name + "-audio");
         if (!f.video || !f.audio) { s.error = obs_module_text("Dual.Error.Encoder"); Finish(); return false; }
         OBSDataAutoRelease outputSettings = obs_data_create_from_json(config.outputParam.is_object() ? config.outputParam.dump().c_str() : "{}");
-        f.output = obs_output_create(config.connectionMethod == ConnectionMethod::TikTokLiveStudio && config.tiktokClient != "pc" ? TikTokMobileOutputId : "rtmp_output", name.c_str(), outputSettings, nullptr);
+        const auto *codec = obs_encoder_get_codec(f.video);
+        const char *outputId = "rtmp_output";
+        if (config.tiktokClient != "pc") outputId = TikTokMobileOutputId;
+        else if (codec && strcmp(codec, "hevc") == 0) outputId = TikTokDesktopHevcOutputId;
+        f.output = obs_output_create(outputId, name.c_str(), outputSettings, nullptr);
         OBSDataAutoRelease serviceSettings = obs_data_create();
         f.service = obs_service_create("rtmp_custom", (name + "-service").c_str(), serviceSettings, nullptr);
         if (!f.output || !f.service) { s.error = "Could not create both RTMP outputs."; Finish(); return false; }
