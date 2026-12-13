@@ -227,6 +227,8 @@ jobs:
         env:
           BUNDLE: ${{ steps.setup.outputs.pluginName }}-${{ steps.setup.outputs.pluginVersion }}-flatpak-x86_64.flatpak
         run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          flatpak --user remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
           flatpak --user install --noninteractive --no-related flathub com.obsproject.Studio//stable
           flatpak --user install --noninteractive --bundle "$BUNDLE"
           flatpak --user run --no-session-bus --no-a11y-bus --command=sh com.obsproject.Studio -ec '

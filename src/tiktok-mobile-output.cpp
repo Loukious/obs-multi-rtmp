@@ -98,7 +98,9 @@ struct LegacyHevcFlv {
         return Send(header, tagHeaderSize + size + 4);
     }
 
-    static int Write(void *opaque, const uint8_t *data, int size)
+    // avio_alloc_context passes uint8_t* on FFmpeg 6 and const uint8_t* on newer releases.
+    template<typename Byte>
+    static int Write(void *opaque, Byte *data, int size)
     {
         auto &s = *static_cast<LegacyHevcFlv *>(opaque);
         try {
