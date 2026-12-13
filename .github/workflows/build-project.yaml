@@ -124,20 +124,48 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-xcode-
 
+      - name: Set Up macOS Signing
+        id: signing
+        if: needs.check-event.outputs.codesign == 'true'
+        uses: ./.github/actions/setup-macos-codesigning
+        with:
+          codesignIdentity: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          installerIdentity: ${{ secrets.MACOS_SIGNING_IDENTITY_INSTALLER }}
+          codesignCertificate: ${{ secrets.MACOS_SIGNING_CERT }}
+          certificatePassword: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          notarizationUser: ${{ secrets.MACOS_NOTARIZATION_USERNAME }}
+          notarizationPassword: ${{ secrets.MACOS_NOTARIZATION_PASSWORD }}
+
+      - name: Report Missing macOS Release Credentials
+        if: needs.check-event.outputs.notarize == 'true' && steps.signing.outputs.haveNotarizationUser != 'true'
+        run: |
+          print '::warning::The macOS installer will be distributed without notarization. Check the macOS signing and notarization secrets.'
+
       - name: Build Plugin 🧱
         uses: ./.github/actions/build-plugin
         env:
           XCODE_CAS_PATH: ${{ steps.setup.outputs.xcodeCasPath }}
+          CODESIGN_IDENT: ${{ steps.signing.outputs.codesignIdent }}
+          CODESIGN_TEAM: ${{ steps.signing.outputs.codesignTeam }}
         with:
           target: macos-universal
           config: ${{ needs.check-event.outputs.config }}
+          codesign: ${{ steps.signing.outputs.haveCodesignIdent == 'true' }}
 
       - name: Package Plugin 📀
         uses: ./.github/actions/package-plugin
+        env:
+          CODESIGN_IDENT: ${{ steps.signing.outputs.codesignIdent }}
+          CODESIGN_IDENT_INSTALLER: ${{ steps.signing.outputs.installerIdent }}
+          CODESIGN_TEAM: ${{ steps.signing.outputs.codesignTeam }}
+          CODESIGN_IDENT_USER: ${{ secrets.MACOS_NOTARIZATION_USERNAME }}
+          CODESIGN_IDENT_PASS: ${{ secrets.MACOS_NOTARIZATION_PASSWORD }}
         with:
           target: macos-universal
           config: ${{ needs.check-event.outputs.config }}
           package: ${{ fromJSON(needs.check-event.outputs.package) }}
+          codesign: ${{ steps.signing.outputs.haveCodesignIdent == 'true' }}
+          notarize: ${{ needs.check-event.outputs.notarize == 'true' && steps.signing.outputs.haveNotarizationUser == 'true' }}
 
       - name: Upload Artifacts 📡
         uses: actions/upload-artifact@v4
@@ -166,7 +194,7 @@ jobs:
       run:
         shell: bash
     container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
       options: --privileged
     steps:
       - uses: actions/checkout@v4
@@ -194,6 +222,20 @@ jobs:
           cache: true
           restore-cache: true
           upload-artifact: false
+
+      - name: Verify Flatpak Runtime Dependencies
+        env:
+          BUNDLE: ${{ steps.setup.outputs.pluginName }}-${{ steps.setup.outputs.pluginVersion }}-flatpak-x86_64.flatpak
+        run: |
+          flatpak --user install --noninteractive --no-related flathub com.obsproject.Studio//stable
+          flatpak --user install --noninteractive --bundle "$BUNDLE"
+          flatpak --user run --no-session-bus --no-a11y-bus --command=sh com.obsproject.Studio -ec '
+            plugin=$(find /app/plugins/MultiRTMP -name obs-multi-rtmp.so -print -quit)
+            test -n "$plugin"
+            dependencies=$(ldd "$plugin")
+            printf "%s\n" "$dependencies"
+            ! printf "%s\n" "$dependencies" | grep -F "not found"
+          '
 
       - name: Upload Flatpak Artifact 📡
         uses: actions/upload-artifact@v4

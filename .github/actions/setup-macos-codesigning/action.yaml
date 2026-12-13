@@ -68,8 +68,6 @@ runs:
         MACOS_KEYCHAIN_PASSWORD: ${{ inputs.keychainPassword }}
       run: |
         : macOS Code Signing ✍️
-        if (( ${+RUNNER_DEBUG} )) setopt XTRACE
-
         if [[ ${MACOS_SIGNING_IDENTITY} && ${MACOS_SIGNING_IDENTITY_INSTALLER} && ${MACOS_SIGNING_CERT} ]] {
           print 'haveCodesignIdent=true' >> $GITHUB_OUTPUT
 
@@ -87,7 +85,7 @@ runs:
 
           security import "${certificate_path}" -P "${MACOS_SIGNING_CERT_PASSWORD}" -A \
             -t cert -f pkcs12 -k ${keychain_path} \
-            -T /usr/bin/codesign -T /usr/bin/security -T /usr/bin/xcrun
+            -T /usr/bin/codesign -T /usr/bin/productsign -T /usr/bin/security -T /usr/bin/xcrun
 
           security set-key-partition-list -S 'apple-tool:,apple:' -k "${MACOS_KEYCHAIN_PASSWORD}" \
             ${keychain_path} &> /dev/null
@@ -150,8 +148,6 @@ runs:
           MACOS_NOTARIZATION_PASSWORD: ${{ inputs.notarizationPassword }}
       run: |
         : Notarization 🧑‍💼
-        if (( ${+RUNNER_DEBUG} )) setopt XTRACE
-
         if [[ ${MACOS_NOTARIZATION_USERNAME} && ${MACOS_NOTARIZATION_PASSWORD} ]] {
           print 'haveNotarizationUser=true' >> $GITHUB_OUTPUT
         } else {

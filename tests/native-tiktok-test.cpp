@@ -165,9 +165,11 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
     tiktok_http_fixture = [&](const QByteArray &method, const QUrl &url, const TikTokHttpHeaders &headers,
                               const QByteArray &body) -> TikTokHttpFixtureResponse {
         const auto path = url.path();
-        if (path == "/service/settings/v3/") return {200, R"({"data":{"settings":{"live_studio_upgrade_windows":{"enable":true,"version":"1.40.2"}}}})"};
-        if (path == "/get_domains/v4/") return {200, "{}"};
-        if (path == "/webcast/game/basic/region_check/") return {200, R"({"status_code":0,"data":{"priority_region":"gb"}})"};
+        if (path == "/service/settings/v3/" || path == "/get_domains/v4/") {
+            Check(!QUrlQuery(url).hasQueryItem("webcast_sdk_version"), "Client discovery excludes the LIVE SDK version");
+            return {200, path == "/get_domains/v4/" ? "{}" :
+                R"({"data":{"settings":{"live_studio_upgrade_windows":{"enable":true,"version":"1.40.2"}}}})"};
+        }
         if (path == "/signatures") {
             const auto request = QJsonDocument::fromJson(body).object();
             Check(request.value("aid").toString() == (mobile ? "1233" : "8311"), "signer aid matches selected client");
@@ -182,6 +184,9 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
             return {200, R"({"headers":{"x-khronos":"1700000000","x-ladon":"ladon","x-argus":"argus","x-gorgon":"gorgon"}})"};
         }
         Check(url.host().endsWith("tiktokv.com"), "requests only target expected TikTok region");
+        Check(QUrlQuery(url).allQueryItemValues("webcast_sdk_version") == QStringList{mobile ? "4700" : "1402"},
+            "Region discovery and every signed LIVE lifecycle request use the selected client's SDK version");
+        if (path == "/webcast/game/basic/region_check/") return {200, R"({"status_code":0,"data":{"priority_region":"gb"}})"};
         if (path == "/webcast/room/create/") {
             ++creates;
             Check(method == "POST", "create uses POST");
@@ -253,11 +258,14 @@ void GameCatalogueFixtures()
     int calls = 0;
     bool fail = false;
     tiktok_http_fixture = [&](const QByteArray &method, const QUrl &url, const TikTokHttpHeaders &, const QByteArray &body) {
+        if (url.path() == "/get_domains/v4/")
+            return TikTokHttpFixtureResponse{200, R"({"data":{"ttnet_dispatch_actions":[{"param":{"strategy_info":{"webcast-normal.tiktokv.com":"webcast16-normal-c-alisg.tiktokv.com"}}}]}})"};
         ++calls;
-        Check(method == "GET" && url.path() == "/webcast/room/hashtag/list/" && body.isEmpty() && url.query().isEmpty(),
-            "Game catalogue uses unsigned GET without category search text or a RapidAPI request");
+        Check(method == "GET" && url.path() == "/webcast/room/hashtag/list/" && body.isEmpty() &&
+            url.query() == "webcast_sdk_version=1402",
+            "Game catalogue uses unsigned Studio GET with its LIVE SDK version");
         if (!fail) Check(url.host() == (calls == 1 ? "webcast16-normal-c-alisg.tiktokv.com" : "webcast16-normal-no1a.tiktokv.eu"),
-            "Game catalogue uses the account IDC before the regional fallback");
+            "Game catalogue uses the dispatched host before the regional fallback");
         if (fail || calls == 1) return TikTokHttpFixtureResponse{503, "{}"};
         return TikTokHttpFixtureResponse{200, Json(payload)};
     };
@@ -419,6 +427,21 @@ void IOSFixtures()
     account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n";
     QUrlQuery query; for (const auto &item : mobile_request_params(account, "tw")) query.addQueryItem(item.first, item.second);
     Check(query.queryItemValue("version_code") == "460500" && query.queryItemValue("channel") == "TestFlight_online" && query.queryItemValue("priority_region") == "tw", "iOS LIVE query uses native version, channel, and region");
+    Check(query.allQueryItemValues("webcast_sdk_version") == QStringList{"4560"}, "iPhone LIVE uses the SDK build from the iOS bundle");
+    const auto sdkVersion = [](const QJsonObject& profile) {
+        TikTokStudioAccountCredentials login;
+        login.device_profile = profile;
+        QUrlQuery query;
+        for (const auto& item : mobile_request_params(login, {})) query.addQueryItem(item.first, item.second);
+        return query.allQueryItemValues("webcast_sdk_version");
+    };
+    Check(sdkVersion(ipad) == QStringList{"4560"} && sdkVersion(android) == QStringList{"4700"} &&
+        sdkVersion({{"app_version", "48.0.4"}}) == QStringList{"4710"} &&
+        sdkVersion({{"app_version", "49.0.1"}}).isEmpty(), "Known builds match their SDK versions, including iPad");
+    const QJsonObject sdkOverride{{"webcast_sdk_version", 4991}};
+    Check(sdkVersion({{"app_version", "49.0.1"}, {"request_params", sdkOverride}}) == QStringList{"4991"} &&
+        sdkVersion({{"mobile_platform", "ipad"}, {"request_params", sdkOverride}}) == QStringList{"4991"},
+        "Preserve explicit Android and iOS Webcast SDK overrides");
     Check(!query.hasQueryItem("android_id") && !query.hasQueryItem("os_api") && !query.hasQueryItem("ttnet_version"), "iOS requests exclude Android transport and fingerprint fields");
     const auto camera = mobile_create_form("Own camera", "6", "0", ios, false, 1700000000000);
     QUrlQuery cameraForm; for (const auto &item : camera) cameraForm.addQueryItem(item.first, item.second);
@@ -445,7 +468,9 @@ void IOSFixtures()
     tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) {
         ++registrations;
         Check(method == "POST" && url.host() == "log-va.tiktokv.com" && url.path() == "/service/2/device_register/", "Automatic iOS registration calls TikTok directly without a signer request");
-        Check(QUrlQuery(url).queryItemValue("device_id") == "0" && body.startsWith(QByteArray::fromHex("746305100000")), "iOS bootstrap uses zero server identity and ttEncrypt transport");
+        Check(QUrlQuery(url).queryItemValue("device_id") == "0" &&
+            !QUrlQuery(url).hasQueryItem("webcast_sdk_version") && body.startsWith(QByteArray::fromHex("746305100000")),
+            "iOS bootstrap uses zero server identity and its own registration parameters");
         return TikTokHttpFixtureResponse{200, R"({"device_id_str":"301","install_id_str":"302","device_token":"fixture-token"})"};
     };
     auto registering = account;
@@ -633,9 +658,11 @@ void AccountFixtures()
                 "Username lookup never registers a device, starts or ends a room");
             const QUrlQuery query(url);
             Check(query.queryItemValue("aid") == (mobile ? "1233" : "8311"), "Selected client reaches account endpoint");
-            if (mobile) Check(query.queryItemValue("iid") == "12", "Mobile account lookup uses saved Android identity");
-            else Check(query.queryItemValue("device_id") == "0" && query.hasQueryItem("sign"),
-                "Desktop account lookup works without registering a device");
+            if (mobile) Check(query.queryItemValue("iid") == "12" && !query.hasQueryItem("webcast_sdk_version"),
+                "Mobile Passport uses the saved Android identity without the Webcast field");
+            else Check(query.queryItemValue("device_id") == "0" && query.hasQueryItem("sign") &&
+                query.allQueryItemValues("webcast_sdk_version") == QStringList{"1402"},
+                "Desktop account lookup signs the Studio SDK version without registering a device");
             return TikTokHttpFixtureResponse{200, reject ? QByteArray(R"({"data":{"error_code":7,"username":"wrong"}})")
                 : QByteArray(R"({"data":{"screen_name":"cookie_account"}})")};
         };
@@ -907,6 +934,95 @@ void RoutingAndErrorFixtures()
     Check(tiktok_api_message({{"message", "Error"}, {"data", QJsonObject{{"status_msg", "Provider-specific reason"}}}}) == "Provider-specific reason", "Alternative native status-message field supported");
 }
 
+void StudioWebcastDnsFixtures()
+{
+    enum class Scenario { Dispatched, DnsFailure, AmbiguousFailure, PinnedDnsFailure };
+    const QString europe = "webcast16-normal-no1a.tiktokv.eu";
+    const QString unresolvable = "webcast16-normal-us-eastred.tiktokv.eu";
+    const QJsonObject room{{"id_str", "9001"}, {"stream_id_str", "9002"}, {"owner_user_id_str", "9003"},
+        {"stream_url", QJsonObject{{"rtmp_push_url", "rtmp://ingest.example/live/key"}}}};
+    const QByteArray routingJar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tstore-idc\tus-eastred\n"
+        ".tiktok.com\tTRUE\t/\tTRUE\t0\ttt-target-idc\teu-ttp2\n"
+        ".tiktok.com\tTRUE\t/\tTRUE\t0\tstore-country-code\tfr\n";
+
+    TikTokStudioAccountCredentials usAccount;
+    usAccount.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tstore-idc\tuseast5\n";
+    Check(tiktok_dispatch_endpoints(usAccount).first() == "https://tnc16-normal-useast8.tiktokv.us/get_domains/v4/",
+        "Studio uses the US TNC endpoint for a US IDC");
+    usAccount.mobile = true;
+    Check(tiktok_dispatch_endpoints(usAccount).first() == "https://tnc0-normal-alisg.tiktokv.com/get_domains/v4/",
+        "Mobile keeps its own TNC endpoint order");
+
+    for (const auto scenario : {Scenario::Dispatched, Scenario::DnsFailure, Scenario::AmbiguousFailure,
+                                Scenario::PinnedDnsFailure}) {
+        TikTokStudioAccountCredentials account;
+        account.device_id = "7001";
+        account.install_id = "7002";
+        account.rapidapi_key = "fixture-key";
+        account.region_checked = true;
+        account.cookie_jar = routingJar + ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\troute-fixture-" +
+            QByteArray::number(static_cast<int>(scenario)) + '\n';
+        const bool pinned = scenario == Scenario::PinnedDnsFailure;
+        if (pinned) account.live_webcast_host = unresolvable;
+        const auto mappedHost = scenario == Scenario::Dispatched || pinned ? europe : unresolvable;
+        const QJsonObject routes{{"webcast-normal.tiktokv.com", mappedHost}};
+        const QJsonArray actions{QJsonObject{{"param", QJsonObject{{"strategy_info", routes}}}}};
+        const auto dispatch = Json({{"data", QJsonObject{{"ttnet_dispatch_actions", actions}}}});
+        QStringList createHosts, continueHosts;
+        int discoveries = 0;
+        tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders& headers,
+                                  const QByteArray&) -> TikTokHttpFixtureResponse {
+            const auto path = url.path();
+            if (path == "/get_domains/v4/") {
+                ++discoveries;
+                Check(url.host() == "tnc16-normal-no1a.tiktokv.eu" && QUrlQuery(url).queryItemValue("region") == "fr",
+                    "Studio starts European TNC discovery for an eastred account");
+                Check(headers.contains({"Cookie", "store-country-code=fr; store-idc=us-eastred; tt-target-idc=eu-ttp2"}),
+                    "TNC receives routing cookies without login credentials");
+                return {200, dispatch};
+            }
+            if (path == "/signatures") return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a"})"};
+            if (path == "/webcast/room/continue/") {
+                continueHosts << url.host();
+                if (pinned && url.host() == unresolvable) return {0, {}, {}, {}, {}, CURLE_COULDNT_RESOLVE_HOST};
+                if (pinned) return {200, Json({{"data", QJsonObject{{"room", room}}}})};
+                return {200, R"({"status_code":0,"data":{}})"};
+            }
+            if (path == "/webcast/room/create/") {
+                Check(method == "POST", "Studio room creation uses POST");
+                createHosts << url.host();
+                if (url.host() == unresolvable) {
+                    const auto error = scenario == Scenario::DnsFailure ? CURLE_COULDNT_RESOLVE_HOST : CURLE_OPERATION_TIMEDOUT;
+                    return {0, {}, {}, {}, {}, error};
+                }
+                return {200, Json({{"data", room}})};
+            }
+            Check(path == "/webcast/room/ping/anchor/" && url.host() == europe,
+                "The heartbeat uses the host that returned the room");
+            return {200, R"({"status_code":0})"};
+        };
+        QString error;
+        const auto live = create_tiktok_live(account, "Route fixture", "5", "0", false, &error);
+        Check(discoveries == 1, "Studio reuses one dispatch result for the account");
+        if (scenario == Scenario::AmbiguousFailure) {
+            Check(!error.isEmpty() && live.room_id.isEmpty() && createHosts == QStringList{unresolvable} &&
+                continueHosts.count(unresolvable) == 2,
+                "A timed-out room creation checks for a resulting room without sending a second POST");
+        } else {
+            Check(error.isEmpty() && live.room_id == "9001" && live.account.live_webcast_host == europe,
+                "Studio retains the Webcast host that returned the room");
+            if (pinned) {
+                Check(createHosts.isEmpty() && continueHosts == QStringList{unresolvable, europe} && !live.created_by_us,
+                    "Resume redispatches a stale pinned host and reuses the room");
+            } else {
+                const auto expected = scenario == Scenario::DnsFailure ? QStringList{unresolvable, europe} : QStringList{europe};
+                Check(createHosts == expected && live.created_by_us, "A create uses TTNet and reattempts only a DNS failure");
+            }
+        }
+    }
+    tiktok_http_fixture = {};
+}
+
 void StreamlabsErrorFixtures()
 {
     const auto response = QJsonDocument::fromJson(R"({"message":"An unexpected error occurred when trying to connect to the server","data":{"message":"user already has a live room in TikTok Platform"}})").object();
@@ -1122,6 +1238,7 @@ void LiveSettingsFixtures()
         int creates = 0, prepares = 0;
         tiktok_http_fixture = [&](const QByteArray&, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) -> TikTokHttpFixtureResponse {
             const auto path = url.path();
+            if (path == "/get_domains/v4/") return {200, "{}"};
             if (path == "/signatures") return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a","x-gorgon":"g"})"};
             if (path == "/webcast/game/basic/region_check/") return {200, R"({"status_code":0,"data":{"priority_region":"gb"}})"};
             if (path == "/webcast/room/continue/") return {200, Json({{"status_code", 0}, {"data", resume ? QJsonObject{{"room", room}} : QJsonObject{}}})};
@@ -1147,12 +1264,15 @@ void LiveStatsFixture()
     account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n";
     bool wrongRoom = false;
     int reads = 0;
+    QString expectedSdk = "1402";
     tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders& headers,
         const QByteArray& body) -> TikTokHttpFixtureResponse {
         if (url.path() == "/signatures")
-            return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a"})"};
+            return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a","x-gorgon":"g"})"};
         ++reads;
-        Check(method == "GET" && body.isEmpty() && QUrlQuery(url).queryItemValue("room_id") == "123" &&
+        const QUrlQuery query(url);
+        Check(method == "GET" && body.isEmpty() && query.queryItemValue("room_id") == "123" &&
+            query.allQueryItemValues("webcast_sdk_version") == QStringList{expectedSdk} &&
             headers.contains({"X-Argus", "a"}), "LIVE stats are signed read-only requests scoped to the room");
         if (url.path() == "/webcast/game/studio/realtime_stats/")
             return {200, R"({"status_code":0,"data":{"room_stats":{"room_id":"123","live_watch_cnt":"500","live_comment_cnt":0,"live_like_cnt":42,"room_share_cnt":-1,"live_new_fans_ucnt":2}}})"};
@@ -1166,6 +1286,13 @@ void LiveStatsFixture()
     wrongRoom = true;
     const auto partial = fetch_tiktok_live_stats(account, "123");
     Check(!partial.watching && partial.views == 500 && reads == 4, "Another room's trend cannot populate the current room");
+    account.mobile = true;
+    wrongRoom = false;
+    for (const auto* platform : {"android", "iphone", "ipad"}) {
+        expectedSdk = QString::fromLatin1(platform) == "android" ? "4700" : "4560";
+        account.device_profile = {{"mobile_platform", platform}};
+        Check(fetch_tiktok_live_stats(account, "123").watching == 3, "Mobile LIVE stats include the platform's SDK version");
+    }
     tiktok_http_fixture = {};
 }
 
@@ -1218,7 +1345,8 @@ void ChatFixtures()
         Check(method == "GET" && body.isEmpty() && url.host() == "webcast.tiktokv.com" &&
             url.path() == "/webcast/im/fetch/" && query.queryItemValue("room_id") == "123" &&
             query.queryItemValue("resp_content_type") == "protobuf" && query.queryItemValue("cursor") == "previous" &&
-            query.queryItemValue("internal_ext") == "ext" && headers.contains({"X-Argus", "a"}),
+            query.queryItemValue("internal_ext") == "ext" && !query.hasQueryItem("webcast_sdk_version") &&
+            headers.contains({"X-Argus", "a"}),
             "Chat fetch sends a signed, read-only request for the selected room and cursor");
         return {200, payload};
     };
@@ -1232,6 +1360,7 @@ void ChatFixtures()
     const auto route = MakeTikTokChatRoute(account, "123", bootstrap, "next", "opaque");
     Check(route.url.isValid() && route.url.toEncoded().contains("wrss=a%2B%3D%2Fb") &&
         route.url.query().contains("cursor=next") && !route.url.query().contains("fetch_rule") &&
+        QUrlQuery(route.url).allQueryItemValues("webcast_sdk_version") == QStringList{"1.3.0"} &&
         !route.cookies.isEmpty(), "Chat uses only the trusted WebSocket route and preserves encoded tokens and cookies");
     bootstrap.pushServer = "wss://webcast.tiktokv.com.example.com/webcast/im/ws_proxy/ws_reuse_supplement/";
     Check(MakeTikTokChatRoute(account, "123", bootstrap, {}, {}).url.isEmpty(), "Reject lookalike chat hosts");
@@ -1308,6 +1437,7 @@ int main(int argc, char **argv)
         CategoryFixtures();
         StreamlabsErrorFixtures();
         RoutingAndErrorFixtures();
+        StudioWebcastDnsFixtures();
         LoginFixtures();
         QrRecoveryFixtures();
         LiveSettingsFixtures();

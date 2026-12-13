@@ -304,12 +304,14 @@ TikTokDispatchMaps discover_domains(const TikTokStudioAccountCredentials& accoun
     }
     const auto query = encode_params(tiktok_dispatch_params(account));
     const auto agent = account.mobile ? mobile_user_agent(account.device_profile) : studio_user_agent(account.live_studio_version);
+    Headers headers{{"Accept", "application/json"}};
+    const auto routing_cookies = tiktok_dispatch_cookie_header(account);
+    if (!routing_cookies.isEmpty()) headers.push_back({"Cookie", routing_cookies});
     CurlSession discovery;
     TikTokDispatchMaps maps;
-    for (const char* endpoint : {"https://tnc0-normal-alisg.tiktokv.com/get_domains/v4/",
-        "https://tnc16-platform-useast1a.tiktokv.com/get_domains/v4/", "https://tnc16-platform-alisg.tiktokv.com/get_domains/v4/"}) {
+    for (const auto& endpoint : tiktok_dispatch_endpoints(account)) {
         if (tiktok_cancel_requested()) return {};
-        const auto response = discovery.request("GET", request_url(endpoint, query), {{"Accept", "application/json"}}, {}, agent, 12000);
+        const auto response = discovery.request("GET", request_url(endpoint, query), headers, {}, agent, 12000);
         if (!response.error.isEmpty() || response.status < 200 || response.status >= 300) continue;
         maps = tiktok_dispatch_maps(QJsonDocument::fromJson(response.body).object());
         if (!maps.isEmpty()) break;
@@ -328,12 +330,12 @@ QStringList api_hosts(const TikTokStudioAccountCredentials& account)
     const auto maps = tiktok_authenticated_host(account, true).isEmpty() ? discover_domains(account) : TikTokDispatchMaps{};
     return tiktok_host_candidates(account, true, maps);
 }
-QStringList webcast_hosts(const TikTokStudioAccountCredentials& account)
+QStringList webcast_hosts(const TikTokStudioAccountCredentials& account, bool include_dns_fallbacks = false)
 {
-    if (!account.live_webcast_host.isEmpty()) return {account.live_webcast_host};
-    // Saved login IDC takes precedence over discovery and priority_region.
-    const auto maps = tiktok_authenticated_host(account, false).isEmpty() ? discover_domains(account) : TikTokDispatchMaps{};
-    return tiktok_host_candidates(account, false, maps);
+    if (!include_dns_fallbacks && !account.live_webcast_host.isEmpty()) return {account.live_webcast_host};
+    const bool discover = !account.mobile || include_dns_fallbacks || tiktok_authenticated_host(account, false).isEmpty();
+    const auto maps = discover ? discover_domains(account) : TikTokDispatchMaps{};
+    return tiktok_host_candidates(account, false, maps, include_dns_fallbacks);
 }
 constexpr auto passport_app_key = "884c28a44b61b78f9d837fc8b0967178";
 
@@ -382,6 +384,11 @@ Params passport_signed(Params params, const Params &body = {})
 	return params;
 }
 
+QString StudioWebcastSdkVersion(const QString& version)
+{
+    return normalized_version(version).remove(QLatin1Char('.'));
+}
+
 Params studio_params(const TikTokStudioAccountCredentials &account)
 {
 	const auto priority = !account.priority_region.isEmpty() ? account.priority_region : account.mobile
@@ -389,8 +396,6 @@ Params studio_params(const TikTokStudioAccountCredentials &account)
 	if (account.mobile)
 		return mobile_request_params(account, priority);
 	const auto version = normalized_version(account.live_studio_version);
-	QString sdk = version;
-	sdk.remove(QLatin1Char('.'));
 	const QString locale = QLocale::system().name().replace(QLatin1Char('_'), QLatin1Char('-'));
 	const QString language = QLocale::system().name().section(QLatin1Char('_'), 0, 0).toLower();
 	const QString timezone = QString::fromUtf8(QTimeZone::systemTimeZoneId());
@@ -411,7 +416,7 @@ Params studio_params(const TikTokStudioAccountCredentials &account)
 		{QStringLiteral("app_language"), language},
 		{QStringLiteral("webcast_language"), language},
 		{QStringLiteral("priority_region"), priority},
-		{QStringLiteral("webcast_sdk_version"), sdk}, {QStringLiteral("live_mode"), QStringLiteral("6")}};
+		{QStringLiteral("webcast_sdk_version"), StudioWebcastSdkVersion(version)}, {QStringLiteral("live_mode"), QStringLiteral("6")}};
 }
 
 struct SignedRequestResult {
@@ -420,6 +425,7 @@ struct SignedRequestResult {
 	QString error;
     bool retryable = false;
     bool transient = false;
+    bool dns_failure = false;
 };
 
 SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCredentials &account,
@@ -490,6 +496,7 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 		headers.push_back({"X-TT-Store-Region", region.toUtf8()});
 	HttpResult response = session.request(method, request_url(url, query), headers, body,
 		account.mobile ? mobile_user_agent(account.device_profile) : studio_user_agent(account.live_studio_version), timeout_ms);
+    result.dns_failure = response.curl_code == CURLE_COULDNT_RESOLVE_HOST;
 	if (expect_binary) {
 		if (response.error.isEmpty() && response.status == 200)
 			result.binary = std::move(response.body);
@@ -632,7 +639,7 @@ QString register_device(CurlSession &session, TikTokStudioAccountCredentials *ac
 		{QStringLiteral("browser_name"), QStringLiteral("Mozilla")}, {QStringLiteral("browser_version"), browser},
 		{QStringLiteral("language"), language}, {QStringLiteral("app_language"), language},
 		{QStringLiteral("webcast_language"), language},
-		{QStringLiteral("webcast_sdk_version"), QString(account->live_studio_version).remove(QLatin1Char('.'))},
+		{QStringLiteral("webcast_sdk_version"), StudioWebcastSdkVersion(account->live_studio_version)},
 		{QStringLiteral("live_mode"), QStringLiteral("6")}};
 	const Headers headers{{"Accept", "application/json, text/plain, */*"}, {"Content-Type", "application/json"},
 		{"User-Agent", "TTNetwork PC"}, {"X-SS-DP", ""}, {"sdk_aid", "8311"},
@@ -763,14 +770,22 @@ ContinuableRoomResult continuable_room_sync(CurlSession &session,
 	ContinuableRoomResult result;
 	const Params params = studio_params(*account);
 	bool confirmed_no_active_room = false;
-	for (const QString &host : webcast_hosts(*account)) {
+	bool tried_dns_fallbacks = false;
+	auto hosts = webcast_hosts(*account);
+	for (qsizetype index = 0; index < hosts.size(); ++index) {
+		const auto host = hosts.at(index);
 		const SignedRequestResult response = signed_request(session, *account, "GET",
 			QStringLiteral("https://%1/webcast/room/continue/").arg(host), params);
 		update_session_cookies(session, account);
 		if (!response.error.isEmpty()) {
 			if (!confirmed_no_active_room && result.error.isEmpty())
 				result.error = response.error;
-            if (!response.retryable) return result;
+			if (!response.retryable) return result;
+			if (response.dns_failure && !tried_dns_fallbacks) {
+				hosts += webcast_hosts(*account, true);
+				hosts.removeDuplicates();
+				tried_dns_fallbacks = true;
+			}
 			continue;
 		}
 		const QString response_error = webcast_error(response.object,
@@ -947,8 +962,11 @@ LiveSyncResult start_live_sync(TikTokStudioAccountCredentials account, const QSt
     };
 	const QByteArray body = encode_params(data);
 	QString last_error;
-	for (const QString &host : webcast_hosts(account)) {
+	bool tried_dns_fallbacks = false;
+	auto hosts = webcast_hosts(account);
+	for (qsizetype index = 0; index < hosts.size(); ++index) {
 		if (tiktok_cancel_requested()) break;
+		const auto host = hosts.at(index);
 		const SignedRequestResult response = signed_request(session, account, "POST",
 			QStringLiteral("https://%1/webcast/room/create/").arg(host), params, body);
 		update_session_cookies(session, &account);
@@ -961,12 +979,18 @@ LiveSyncResult start_live_sync(TikTokStudioAccountCredentials account, const QSt
             return prepare_created(room, host);
 		}
 
-		if (last_error.isEmpty()) last_error = response_error;
-        // An explicit TikTok/signing rejection is authoritative. A later
-        // fallback host must not hide it behind a generic connection error.
-        if (!response.retryable) { last_error = response_error; break; }
-		// A POST can reach TikTok even when its response is truncated or the
-		// connection closes. Recover the resulting room before another create.
+		if (response.dns_failure) {
+			if (last_error.isEmpty()) last_error = response_error;
+			if (!tried_dns_fallbacks) {
+				hosts += webcast_hosts(account, true);
+				hosts.removeDuplicates();
+				tried_dns_fallbacks = true;
+			}
+			continue;
+		}
+
+		last_error = response_error;
+		if (!response.retryable) break;
         // A cancelled POST may already have created the room. Complete the
         // read-only recovery so the caller can still clean up that room.
         TikTokRequestCancellation recoverEvenIfCancelled(nullptr);
@@ -974,9 +998,7 @@ LiveSyncResult start_live_sync(TikTokStudioAccountCredentials account, const QSt
 		if (!recovered.room.isEmpty()) {
             return prepare_created(recovered.room, recovered.host);
         }
-		if (tiktok_studio_session_requires_login(response_error) ||
-			tiktok_studio_session_requires_login(recovered.error))
-			break;
+		break;
 	}
 	result.live.account = account;
 	result.error = last_error.isEmpty() ? QStringLiteral("TikTok LIVE could not be created.") : last_error;
@@ -1163,11 +1185,12 @@ QVector<TikTokStudioGameTag> fetch_tiktok_game_tags(const QByteArray &cookie_jar
     if (initialized != CURLE_OK) { *error = "Could not initialize TikTok networking."; return {}; }
     CurlSession session(cookie_jar);
     TikTokStudioAccountCredentials account; account.cookie_jar = cookie_jar;
+    const auto query = encode_params({{"webcast_sdk_version", StudioWebcastSdkVersion(account.live_studio_version)}});
     const auto hosts = webcast_hosts(account);
     for (const auto &host : hosts) {
         if (tiktok_cancel_requested()) { *error = "TikTok request cancelled."; return {}; }
         const auto response = session.request("GET",
-            QStringLiteral("https://%1/webcast/room/hashtag/list/").arg(host).toUtf8(),
+            request_url(QStringLiteral("https://%1/webcast/room/hashtag/list/").arg(host), query),
             common_headers(minimum_studio_version), {}, studio_user_agent(minimum_studio_version), 15000);
         error->clear();
         const auto payload = response_object(response, "Load TikTok games", error);
@@ -1381,9 +1404,12 @@ QJsonObject lookup_tiktok_account_identity(TikTokStudioAccountCredentials& accou
     error->clear();
     CurlSession session(account.cookie_jar);
     if (account.device_id.isEmpty() && !account.mobile) account.device_id = "0";
-    const Params params = account.mobile ? studio_params(account) : passport_signed({
+    Params params = account.mobile ? studio_params(account) : passport_signed({
         {"device_id", account.device_id}, {"aid", "8311"}, {"account_sdk_source", "web"},
-        {"sdk_version", "2.1.9"}, {"verifyFp", "verify_" + account.device_id}});
+        {"sdk_version", "2.1.9"}, {"verifyFp", "verify_" + account.device_id},
+        {"webcast_sdk_version", StudioWebcastSdkVersion(account.live_studio_version)}});
+    if (account.mobile)
+        params.removeIf([](const auto& param) { return param.first == "webcast_sdk_version"; });
     const Headers headers{{"Referer", "https://www.tiktok.com/ucenter_web/live_studio/login"}};
     for (const auto &host : api_hosts(account)) {
         if (tiktok_cancel_requested()) return {};
@@ -1502,7 +1528,7 @@ QJsonObject tiktok_safety_request(TikTokStudioAccountCredentials& account, const
     ensure_region_context(session, account);
     auto params = studio_params(account);
     if (endpoint == "eco/violation_list/" && !account.mobile) {
-        params = {{"aid", "8311"}};
+        params = {{"aid", "8311"}, {"webcast_sdk_version", StudioWebcastSdkVersion(account.live_studio_version)}};
         if (!account.device_id.isEmpty()) params.push_back({"device_id", account.device_id});
         if (!account.install_id.isEmpty()) params.push_back({"iid", account.install_id});
     }

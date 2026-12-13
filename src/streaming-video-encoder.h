@@ -25,6 +25,17 @@ inline bool ReusesStreamingVideo(const DualLayoutConfig& config)
     return IsStreamingVideoEncoder(config.portrait.encoderId) || IsStreamingVideoEncoder(config.landscape.encoderId);
 }
 
+inline bool SupportsStreamingVideoCodec(std::string_view codecs, std::string_view codec)
+{
+    while (!codecs.empty()) {
+        const auto separator = codecs.find(';');
+        if (codecs.substr(0, separator) == codec) return true;
+        if (separator == std::string_view::npos) break;
+        codecs.remove_prefix(separator + 1);
+    }
+    return false;
+}
+
 struct StreamingVideoEncoder {
     OBSEncoder encoder;
     size_t track;
@@ -66,7 +77,8 @@ inline void CaptureStreamingVideoEncoderCanvases(obs_output_t* output)
     }
 }
 
-inline std::vector<StreamingVideoEncoder> ReadStreamingVideoEncoders(obs_output_t* output, obs_canvas_t* canvas)
+inline std::vector<StreamingVideoEncoder> ReadStreamingVideoEncoders(obs_output_t* output, obs_canvas_t* canvas,
+    const char* singleOutputCodecs = nullptr)
 {
     std::vector<StreamingVideoEncoder> result;
     obs_video_info info{};
@@ -85,10 +97,12 @@ inline std::vector<StreamingVideoEncoder> ReadStreamingVideoEncoders(obs_output_
                 OBSGetStrongRef(binding.canvas).Get() != canvas) continue;
         }
         const auto* codec = obs_encoder_get_codec(encoder);
-        if (!codec || (strcmp(codec, "h264") && strcmp(codec, "hevc"))) continue;
+        if (!codec || (singleOutputCodecs ? !SupportsStreamingVideoCodec(singleOutputCodecs, codec)
+                                       : (strcmp(codec, "h264") && strcmp(codec, "hevc")))) continue;
         const auto width = obs_encoder_get_width(encoder), height = obs_encoder_get_height(encoder);
-        if (width < 64 || width > 4096 || width % 2 || height < 64 || height > 4096 || height % 2 ||
-            width == height || (width > height) != (info.output_width > info.output_height)) continue;
+        if (!width || !height) continue;
+        if (!singleOutputCodecs && (width < 64 || width > 4096 || width % 2 || height < 64 || height > 4096 || height % 2 ||
+            width == height || (width > height) != (info.output_width > info.output_height))) continue;
         const auto divisor = obs_encoder_get_frame_rate_divisor(encoder);
         if (!divisor) continue;
         // OBS recreates and can reorder renditions at stream start. Check the
@@ -99,4 +113,14 @@ inline std::vector<StreamingVideoEncoder> ReadStreamingVideoEncoders(obs_output_
         result.push_back({encoder, track, codec, width, height, divisor, id});
     }
     return result;
+}
+
+inline OBSEncoder ResolveStreamingVideoEncoder(obs_output_t* output, obs_canvas_t* canvas, std::string_view id,
+    const char* singleOutputCodecs = nullptr)
+{
+    if (!canvas) return {};
+    const bool automatic = id == AutomaticStreamingVideoEncoderId(obs_canvas_get_uuid(canvas));
+    for (const auto& track : ReadStreamingVideoEncoders(output, canvas, singleOutputCodecs))
+        if (automatic || track.id == id) return track.encoder;
+    return {};
 }

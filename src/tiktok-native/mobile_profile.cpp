@@ -2,6 +2,21 @@
 #include <QMap>
 #include <stdexcept>
 
+namespace {
+QString MobileWebcastSdkVersion(const QJsonObject& profile, bool ios)
+{
+    const auto override = profile.value("request_params").toObject().value("webcast_sdk_version")
+        .toVariant().toString().trimmed();
+    if (!override.isEmpty()) return override;
+    const auto version = profile.value("app_version").toString();
+    // The LIVE SDK has its own version series, independent of the app build.
+    if (ios) return version == "46.5.0" ? QStringLiteral("4560") : QString{};
+    if (version == "47.9.3") return "4700";
+    if (version == "48.0.4") return "4710";
+    return {};
+}
+}
+
 bool mobile_is_ios(const QJsonObject &profile)
 {
     const auto platform = profile.value("mobile_platform").toString("android");
@@ -63,6 +78,7 @@ TikTokParams mobile_request_params(const TikTokStudioAccountCredentials &account
     QMap<QString, QString> values;
     const auto profile = mobile_profile_defaults(account.device_profile);
     const bool ios = mobile_is_ios(profile);
+    const auto webcastSdk = MobileWebcastSdkVersion(profile, ios);
     if (ios) {
         const auto version = profile.value("app_version").toString();
         int code = 0;
@@ -76,6 +92,7 @@ TikTokParams mobile_request_params(const TikTokStudioAccountCredentials &account
         const auto token = profile.value("registration").toObject().value("device_token").toString();
         if (!token.isEmpty()) values["device_token"] = token;
         if (!country.isEmpty()) values["priority_region"] = country;
+        if (!webcastSdk.isEmpty()) values["webcast_sdk_version"] = webcastSdk;
         TikTokParams result;
         for (auto it = values.begin(); it != values.end(); ++it) result.append({it.key(), it.value()});
         return result;
@@ -112,6 +129,8 @@ TikTokParams mobile_request_params(const TikTokStudioAccountCredentials &account
     values["update_version_code"] = profile.value("update_version_code").toString(values["manifest_version_code"]);
     values["ttnet_version"] = profile.value("ttnet_version").toString("4.2.243.66-tiktok");
     values["cronet_version"] = profile.value("cronet_version").toString("093e42e6_2026-09-28");
+    values.remove("webcast_sdk_version");
+    if (!webcastSdk.isEmpty()) values["webcast_sdk_version"] = webcastSdk;
     values["language"] = values["app_language"] = values["webcast_language"] = "en";
     if (!country.isEmpty()) values["priority_region"] = country;
     else values.remove("priority_region");

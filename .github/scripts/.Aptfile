@@ -1,5 +1,6 @@
 package 'cmake'
 package 'ccache'
+package 'file', bin: 'file'
 package 'git'
 package 'jq'
 package 'libavcodec-dev'

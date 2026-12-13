@@ -15,17 +15,28 @@ constexpr auto section = "TikTokDockSizes";
 class DockSizeTracker : public QObject {
     QDockWidget* dock_;
     config_t* config_;
-    QByteArray widthKey_, heightKey_, dockedKey_;
+    QByteArray widthKey_, heightKey_, dockedKey_, compactKey_;
     QSize saved_;
     QTimer saveTimer_;
     bool tracking_ = false;
     bool dockedFitDone_ = false;
+    bool compactWidthPending_ = false;
 
     void Flush()
     {
         if (!saveTimer_.isActive()) return;
         saveTimer_.stop();
         if (config_) config_save_safe(config_, "tmp", nullptr);
+    }
+
+    void FinishCompactFit()
+    {
+        if (!compactWidthPending_) return;
+        compactWidthPending_ = false;
+        if (config_) {
+            config_set_bool(config_, section, compactKey_.constData(), true);
+            saveTimer_.start();
+        }
     }
 
     void RestoreOnShow()
@@ -36,16 +47,19 @@ class DockSizeTracker : public QObject {
                 return;
             dock_->ensurePolished();
             if (!dock_->isFloating()) {
-                // Adjust an undersized dock once. OBS saves the docked
-                // geometry and the layout of the neighboring docks together.
+                // OBS saves the docked geometry together with its neighboring docks.
                 auto* window = qobject_cast<QMainWindow*>(dock_->parentWidget());
-                if (dockedFitDone_ || dock_->visibleRegion().isEmpty() || !window ||
+                if ((dockedFitDone_ && !compactWidthPending_) || dock_->visibleRegion().isEmpty() || !window ||
                     window->dockWidgetArea(dock_) == Qt::NoDockWidgetArea)
                     return;
                 const QSize available(window->width() * 3 / 5, window->height() * 3 / 5);
                 const auto preferred = dock_->sizeHint().boundedTo(available);
-                if (dock_->width() < preferred.width()) window->resizeDocks({dock_}, {preferred.width()}, Qt::Horizontal);
-                if (dock_->height() < preferred.height()) window->resizeDocks({dock_}, {preferred.height()}, Qt::Vertical);
+                if ((compactWidthPending_ && dock_->width() > preferred.width()) ||
+                    (!dockedFitDone_ && dock_->width() < preferred.width()))
+                    window->resizeDocks({dock_}, {preferred.width()}, Qt::Horizontal);
+                if (!dockedFitDone_ && dock_->height() < preferred.height())
+                    window->resizeDocks({dock_}, {preferred.height()}, Qt::Vertical);
+                FinishCompactFit();
                 dockedFitDone_ = true;
                 if (config_) {
                     config_set_bool(config_, section, dockedKey_.constData(), true);
@@ -54,6 +68,14 @@ class DockSizeTracker : public QObject {
                 return;
             }
             auto preferred = saved_.isEmpty() ? dock_->sizeHint() : saved_;
+            if (compactWidthPending_ && preferred.width() > dock_->sizeHint().width()) {
+                preferred.setWidth(dock_->sizeHint().width());
+                if (!saved_.isEmpty()) {
+                    saved_.setWidth(preferred.width());
+                    if (config_) config_set_int(config_, section, widthKey_.constData(), saved_.width());
+                }
+            }
+            FinishCompactFit();
             if (auto* screen = dock_->screen()) {
                 const auto decoration = dock_->frameGeometry().size() - dock_->size();
                 const QSize available = screen->availableGeometry().size() - decoration.expandedTo(QSize(0, 0));
@@ -93,10 +115,11 @@ class DockSizeTracker : public QObject {
     }
 
 public:
-    DockSizeTracker(QDockWidget* dock, config_t* config)
+    DockSizeTracker(QDockWidget* dock, config_t* config, bool fitCompactWidth)
         : QObject(dock), dock_(dock), config_(config),
           widthKey_(dock->objectName().toUtf8() + ".Width"), heightKey_(dock->objectName().toUtf8() + ".Height"),
-          dockedKey_(dock->objectName().toUtf8() + ".DockedFit")
+          dockedKey_(dock->objectName().toUtf8() + ".DockedFit"),
+          compactKey_(dock->objectName().toUtf8() + ".CompactWidthFit"), compactWidthPending_(fitCompactWidth)
     {
         if (config_) {
             const auto width = config_get_int(config_, section, widthKey_.constData());
@@ -105,6 +128,7 @@ public:
                 height <= std::numeric_limits<int>::max())
                 saved_ = QSize(int(width), int(height));
             dockedFitDone_ = config_get_bool(config_, section, dockedKey_.constData());
+            compactWidthPending_ = fitCompactWidth && !config_get_bool(config_, section, compactKey_.constData());
         }
         saveTimer_.setSingleShot(true);
         saveTimer_.setInterval(350);
@@ -113,7 +137,7 @@ public:
         });
         connect(dock, &QDockWidget::topLevelChanged, this, [this](bool) { RestoreOnShow(); });
         connect(dock, &QDockWidget::visibilityChanged, this, [this](bool visible) {
-            if (visible && !dock_->isFloating() && !dockedFitDone_) RestoreOnShow();
+            if (visible && !dock_->isFloating() && (!dockedFitDone_ || compactWidthPending_)) RestoreOnShow();
         });
         dock->installEventFilter(this);
         if (dock->isVisible()) RestoreOnShow();
@@ -121,15 +145,15 @@ public:
 };
 }
 
-void TrackTikTokDockSize(QWidget* content)
+void TrackTikTokDockSize(QWidget* content, bool fitCompactWidth)
 {
     if (auto* dock = qobject_cast<QDockWidget*>(content->parentWidget()))
-        new DockSizeTracker(dock, obs_frontend_get_user_config());
+        new DockSizeTracker(dock, obs_frontend_get_user_config(), fitCompactWidth);
 }
 
 #ifdef TIKTOK_NATIVE_TESTING
-void TrackTikTokDockSizeForTest(QDockWidget* dock, config_t* config)
+void TrackTikTokDockSizeForTest(QDockWidget* dock, config_t* config, bool fitCompactWidth)
 {
-    new DockSizeTracker(dock, config);
+    new DockSizeTracker(dock, config, fitCompactWidth);
 }
 #endif

@@ -83,15 +83,6 @@ OBSEncoder MakeVideo(const LayoutVideoConfig& config, const std::string& name, v
     return encoder.Get();
 }
 
-OBSEncoder ResolveStreamingVideo(obs_output_t* output, const LayoutVideoConfig& config)
-{
-    OBSCanvasAutoRelease canvas = obs_get_canvas_by_uuid(config.canvasUuid.c_str());
-    const bool automatic = config.encoderId == AutomaticStreamingVideoEncoderId(config.canvasUuid);
-    for (const auto& track : ReadStreamingVideoEncoders(output, canvas)) {
-        if (automatic || track.id == config.encoderId) return track.encoder;
-    }
-    return {};
-}
 }
 
 struct DualOutputSession::State {
@@ -130,7 +121,8 @@ bool DualOutputSession::Start(const OutputTargetConfig& config, std::function<vo
         s.feeds[i] = std::move(feed);
         if (!f.scene.Create(cfg, &s.error)) { Finish(); return false; }
         if (IsStreamingVideoEncoder(cfg.encoderId)) {
-            f.video = ResolveStreamingVideo(streamingOutput, cfg);
+            OBSCanvasAutoRelease canvas = obs_get_canvas_by_uuid(cfg.canvasUuid.c_str());
+            f.video = ResolveStreamingVideoEncoder(streamingOutput, canvas, cfg.encoderId);
             if (!f.video) {
                 s.error = QString::fromUtf8(obs_module_text(portrait ? "Dual.Portrait" : "Dual.Landscape")) +
                     ": " + obs_module_text("Dual.Error.StreamingEncoderUnavailable");

@@ -115,13 +115,14 @@ package() {
 
     typeset -gx CODESIGN_IDENT="${CODESIGN_IDENT:--}"
     typeset -gx CODESIGN_IDENT_INSTALLER="${CODESIGN_IDENT_INSTALLER:--}"
-    typeset -gx CODESIGN_TEAM="$(print "${CODESIGN_IDENT}" | /usr/bin/sed -En 's/.+\((.+)\)/\1/p')"
+    typeset -gx CODESIGN_TEAM="${CODESIGN_TEAM:-$(print "${CODESIGN_IDENT}" | /usr/bin/sed -En 's/.+\((.+)\)/\1/p')}"
 
     if (( codesign )) {
       productsign \
         --sign "${CODESIGN_IDENT_INSTALLER}" \
         ${project_root}/release/${config}/${product_name}.pkg \
         ${project_root}/release/${output_name}.pkg
+      pkgutil --check-signature "${project_root}/release/${output_name}.pkg"
 
       rm ${project_root}/release/${config}/${product_name}.pkg
     } else {
@@ -130,7 +131,7 @@ package() {
     }
 
     if (( codesign && notarize )) {
-      if ! [[ ${CODESIGN_IDENT} != '-' && ${CODESIGN_TEAM} && {CODESIGN_IDENT_USER} && ${CODESIGN_IDENT_PASS} ]] {
+      if ! [[ ${CODESIGN_IDENT} != '-' && -n ${CODESIGN_TEAM} && -n ${CODESIGN_IDENT_USER:-} && -n ${CODESIGN_IDENT_PASS:-} ]] {
         log_error "Notarization requires Apple ID and application password."
         return 2
       }
@@ -143,14 +144,8 @@ package() {
       xcrun notarytool store-credentials "${product_name}-Codesign-Password" --apple-id "${CODESIGN_IDENT_USER}" --team-id "${CODESIGN_TEAM}" --password "${CODESIGN_IDENT_PASS}"
       xcrun notarytool submit ${project_root}/release/${output_name}.pkg --keychain-profile "${product_name}-Codesign-Password" --wait
 
-      local -i _status=0
-
-      xcrun stapler staple ${project_root}/release/${output_name}.pkg || _status=1
-
-      if (( _status )) {
-        log_error "Notarization failed. Use 'xcrun notarytool log <submission ID>' to check for errors."
-        return 2
-      }
+      xcrun stapler staple "${project_root}/release/${output_name}.pkg"
+      xcrun stapler validate "${project_root}/release/${output_name}.pkg"
     }
     popd
   } else {

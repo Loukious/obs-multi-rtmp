@@ -22,7 +22,6 @@ set(CPACK_PACKAGE_FILE_NAME "${CPACK_PACKAGE_NAME}-${CPACK_PACKAGE_VERSION}-${_p
 
 set(CPACK_GENERATOR "DEB")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
-set(CPACK_DEBIAN_PACKAGE_DEPENDS "obs-studio")
 set(CPACK_DEBIAN_PACKAGE_MAINTAINER "${PLUGIN_EMAIL}")
 set(CPACK_SET_DESTDIR ON)
 
@@ -48,8 +47,6 @@ set(
 set(CPACK_VERBATIM_VARIABLES YES)
 set(CPACK_SOURCE_PACKAGE_FILE_NAME "${CPACK_PACKAGE_NAME}-${CPACK_PACKAGE_VERSION}-source")
 set(CPACK_ARCHIVE_THREADS 0)
-
-include(CPack)
 
 find_package(libobs QUIET)
 
@@ -91,3 +88,11 @@ if(NOT TARGET OBS::libobs)
     endif()
   endmacro()
 endif()
+
+# OBS rejects plugins compiled for a newer major or minor libobs API.
+set(_minimum_obs_version "32.2")
+if(libobs_VERSION MATCHES "^([0-9]+\\.[0-9]+)")
+  set(_minimum_obs_version "${CMAKE_MATCH_1}")
+endif()
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "obs-studio (>= ${_minimum_obs_version})")
+include(CPack)

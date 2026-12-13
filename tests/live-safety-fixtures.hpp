@@ -32,6 +32,7 @@ inline void LiveSafetyFixtures()
     tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders& headers, const QByteArray& body) -> TikTokHttpFixtureResponse {
         const auto path = url.path();
         const auto query = QUrlQuery(url);
+        if (path == "/get_domains/v4/") return {200, R"({"data":{"ttnet_dispatch_actions":[{"param":{"strategy_info":{"webcast-normal.tiktokv.com":"webcast16-normal-useast8.tiktokv.us"}}}]}})"};
         if (path == "/signatures") { signature = QJsonDocument::fromJson(body).object(); return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a","x-gorgon":"g"})"}; }
         if (path == "/webcast/game/basic/region_check/") return {200, R"({"status_code":0,"data":{"priority_region":"us"}})"};
         if (path == "/passport/account/info/v2/") return {200, Json({{"status_code", 0}, {"data", QJsonObject{
@@ -42,6 +43,9 @@ inline void LiveSafetyFixtures()
             if (failFirstList) { failFirstList = false; return {503, R"({"message":"fixture host unavailable"})"}; }
             Check(method == "GET" && (query.queryItemValue("violation_list_type") == "0" || query.queryItemValue("violation_list_type") == "1"), "Violation list type sent in signed GET query");
             Check(query.queryItemValue("aid") == (signature.value("implementation") == "mobile" ? "1233" : "8311"), "Violation list uses the selected desktop/mobile request identity");
+            Check(query.allQueryItemValues("webcast_sdk_version") ==
+                QStringList{signature.value("implementation") == "mobile" ? "4700" : "1402"},
+                "Violation list uses the SDK version for its selected LIVE client");
             if (signature.value("implementation") == "mobile") {
                 Check(signature.value("body_base64").isNull(), "Android signs violation GETs as bodyless requests");
                 Check(signature.value("params").isString() && signature.value("params").toString().isEmpty() &&

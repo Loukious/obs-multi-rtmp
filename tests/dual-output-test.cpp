@@ -84,8 +84,11 @@ QString translated_or(const char*, const QString& fallback) { return fallback; }
 static void Check(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
 static void Until(const std::function<bool()>& condition, int timeout = 5000) {
     QElapsedTimer timer; timer.start();
-    while (!condition() && timer.elapsed() < timeout) { QApplication::processEvents(); QThread::msleep(5); }
-    Check(condition(), "OBS runtime condition timed out");
+    while (!condition()) {
+        Check(timer.elapsed() < timeout, "OBS runtime condition timed out");
+        QApplication::processEvents();
+        QThread::msleep(5);
+    }
 }
 GlobalService& GetGlobalService() {
     class FixtureUiService final : public GlobalService {
@@ -424,19 +427,24 @@ static void LiveStatsDockFixture()
     };
     std::unique_ptr<QWidget> stats(MakeTikTokStatsDockForTest(fetch));
     auto* table = stats->findChild<QTableWidget*>();
+    auto* accounts = stats->findChild<QComboBox*>();
     TikTokStudioAccountCredentials first, second;
     first.username = "account_one";
     second.username = "account_two";
     AddTikTokStatsRoom("101", "TikTok", first);
     AddTikTokStatsRoom("202", "TikTok", second);
     stats->show();
-    Until([&] { return table->item(0, 7)->text() == "5"; });
-    Check(table->rowCount() == 3 && table->item(1, 0)->text() == "@account_one" &&
-        table->item(2, 0)->text() == "@account_two" && table->item(0, 1)->text() == "5" &&
-        table->item(0, 2)->text() == "45" && table->item(0, 3)->text() == "13" &&
-        table->item(0, 5)->text() == "—", "Stats dock aggregates only metrics available for every account");
+    Until([&] { return table->item(1, 1)->text() == "5"; });
+    Check(table->columnCount() == 2 && table->rowCount() == 7 && accounts->count() == 3 &&
+        accounts->itemText(1) == "@account_one" && accounts->itemText(2) == "@account_two" &&
+        table->item(0, 1)->text() == "5" && table->item(2, 1)->text() == "45" &&
+        table->item(4, 1)->text() == "13" && table->item(5, 1)->text() == "—",
+        "Compact Stats dock aggregates only metrics available for every account");
+    accounts->setCurrentIndex(1);
+    Check(table->item(0, 1)->text() == "2" && table->item(2, 1)->text() == "15",
+        "Account selection switches the visible metrics");
     RemoveTikTokStatsRoom("101");
-    Check(table->rowCount() == 1 && table->item(0, 0)->text() == "@account_two" &&
+    Check(accounts->count() == 1 && accounts->currentText() == "@account_two" &&
         table->item(0, 1)->text() == "3", "Ended rooms leave the active stats summary");
 }
 
@@ -508,6 +516,27 @@ static void DockSizingFixture()
         dock->show();
         QApplication::processEvents();
         Check(dock->width() == narrowWidth, "Reopening a docked widget keeps the user's size after its initial fit");
+    }
+    {
+        const auto config = openConfig();
+        auto dock = newDock("compact-size-test");
+        config_set_bool(config.get(), "TikTokDockSizes", "compact-size-test.DockedFit", true);
+        window.resize(600, 300);
+        dock->setFloating(false);
+        dock->show();
+        window.resizeDocks({dock.get()}, {330}, Qt::Horizontal);
+        QApplication::processEvents();
+        const int originalWidth = dock->width();
+        TrackTikTokDockSizeForTest(dock.get(), config.get(), true);
+        Until([&] { return dock->width() < originalWidth &&
+            config_get_bool(config.get(), "TikTokDockSizes", "compact-size-test.CompactWidthFit"); });
+        window.resizeDocks({dock.get()}, {originalWidth}, Qt::Horizontal);
+        QApplication::processEvents();
+        const int restored = dock->width();
+        dock->hide();
+        dock->show();
+        QApplication::processEvents();
+        Check(dock->width() == restored, "The compact width fit runs once and preserves later resizes");
     }
 }
 
@@ -1400,6 +1429,62 @@ static void SingleSceneFixture() {
     std::cout << "PASS: single-output native portrait pixels and shared view lifetime\n";
 }
 
+static void SingleCanvasOutputFixture()
+{
+    obs_video_info info{};
+    Check(obs_get_video_info(&info), "Main video for the single canvas fixture");
+    info.base_width = info.output_width = 180;
+    info.base_height = info.output_height = 320;
+    OBSCanvasAutoRelease canvas = obs_canvas_create("Single live portrait canvas", &info, ACTIVATE | SCENE_REF);
+    Check(bool(canvas), "Create a native portrait canvas");
+    OBSSceneAutoRelease dark = obs_canvas_scene_create(canvas, "Single dark scene");
+    OBSSceneAutoRelease bright = obs_canvas_scene_create(canvas, "Single bright scene");
+    Check(dark && bright, "Create both portrait scenes");
+    OBSDataAutoRelease settings = obs_data_create();
+    obs_data_set_int(settings, "color", 0xffffffff);
+    OBSSourceAutoRelease white = obs_source_create_private("test_color", "Portrait white", settings);
+    auto item = obs_scene_add(bright, white);
+    vec2 size{180.f / 320, 320.f / 180}; obs_sceneitem_set_scale(item, &size);
+    obs_canvas_set_channel(canvas, 0, obs_scene_get_source(dark));
+
+    auto& global = GlobalMultiOutputConfig();
+    auto target = std::make_shared<OutputTargetConfig>();
+    auto video = std::make_shared<VideoEncoderConfig>();
+    auto audio = std::make_shared<AudioEncoderConfig>();
+    target->id = "single-follow"; target->name = "Portrait canvas target";
+    target->serviceParam = {{"server", "rtmp://fixture/live"}, {"key", "fixture"}};
+    video->id = "single-follow-video"; video->encoderId = "test_h264";
+    video->outputCanvasUuid = obs_canvas_get_uuid(canvas);
+    audio->id = "single-follow-audio"; audio->encoderId = "test_aac";
+    target->videoConfig = video->id; target->audioConfig = audio->id;
+    global.targets.push_back(target); global.videoConfig.push_back(video); global.audioConfig.push_back(audio);
+    {
+        auto widget = std::unique_ptr<PushWidget>(createPushWidget(target->id));
+        stats[0].Reset(); stats[1].Reset();
+        widget->StartStreaming();
+        Until([&] { return widget->IsRunning() && stats[1].videos >= 5; });
+        OBSOutputAutoRelease output = obs_get_output_by_name("multi-output");
+        auto* encoder = obs_output_get_video_encoder(output);
+        Check(encoder && obs_encoder_parent_video(encoder) == obs_canvas_get_video(canvas) &&
+            obs_encoder_get_width(encoder) == 180 && obs_encoder_get_height(encoder) == 320,
+            "The dock output encodes the live portrait canvas at its native size");
+        Check(stats[0].center < 40, "The live canvas initially encodes its dark program scene");
+        obs_canvas_set_channel(canvas, 0, obs_scene_get_source(bright));
+        Until([] { return stats[0].center > 220; });
+        Check(widget->IsRunning(), "Switching the canvas program scene does not restart the target");
+        obs_canvas_remove(canvas);
+        Until([&] { return !widget->IsBusy(); });
+        Check(!widget->IsRunning() && widget->findChild<QLabel*>("targetStatusMessage")->text()
+            .contains("Error.OutputCanvasUnavailable"), "Removing the canvas stops the single target");
+        widget->StartStreaming();
+        Check(!widget->IsBusy() && !widget->IsRunning(), "An unavailable saved canvas blocks startup");
+    }
+    global.targets.clear(); global.videoConfig.clear(); global.audioConfig.clear();
+    obs_canvas_set_channel(canvas, 0, nullptr);
+    obs_canvas_scene_remove(dark); obs_canvas_scene_remove(bright);
+    std::cout << "PASS: single dock output follows live portrait program and stops when its canvas disappears\n";
+}
+
 static void SingleSceneEditorFixture() {
     // Aitum's vertical scenes belong to a different canvas, and can have the
     // same name as a main-canvas scene. Persist the selected source identity.
@@ -1529,6 +1614,31 @@ static void SingleSceneEditorFixture() {
             choices->setCurrentIndex(0); save(*editor);
             Check(!video->outputScene && !video->outputSceneUuid,
                 "Explicitly choosing the default scene clears the saved scene name and UUID");
+        }
+        const auto canvasUuid = QString::fromUtf8(obs_canvas_get_uuid(canvas));
+        const auto automatic = QString::fromStdString(AutomaticStreamingVideoEncoderId(canvasUuid.toStdString()));
+        {
+            auto editor = open();
+            auto sources = editor->findChild<QComboBox*>("singleOutputScene");
+            auto encoders = editor->findChild<QComboBox*>("singleVideoEncoder");
+            const int index = sources->findData(canvasUuid, Qt::UserRole + 3);
+            Check(index > 0, "The single output lists the live vertical canvas");
+            sources->setCurrentIndex(index);
+            Check(encoders->findData(automatic) >= 0, "Automatic reuse can be saved before the OBS stream starts");
+            encoders->setCurrentIndex(encoders->findData(automatic));
+            save(*editor);
+            Check(video->outputCanvasUuid == canvasUuid.toStdString() && video->encoderId == automatic.toStdString()
+                && !video->outputSceneUuid, "The saved encoder follows the selected canvas UUID");
+        }
+        auto savedCanvas = DeserializeMultiOutputConfig(SerializeMultiOutputConfig(global));
+        Check(savedCanvas && savedCanvas->FindVideoConfig(video->id)->outputCanvasUuid == canvasUuid.toStdString(),
+            "The selected canvas survives export and import");
+        {
+            auto editor = open();
+            auto sources = editor->findChild<QComboBox*>("singleOutputScene");
+            auto encoders = editor->findChild<QComboBox*>("singleVideoEncoder");
+            Check(sources->currentData(Qt::UserRole + 3) == canvasUuid && encoders->currentData() == automatic,
+                "The single target editor restores canvas and rendition mode");
         }
         global.targets.clear(); global.videoConfig.clear(); global.audioConfig.clear();
         obs_canvas_scene_remove(main); obs_canvas_scene_remove(sameName);
@@ -1702,6 +1812,11 @@ static void SharedStreamingEncoderFixture(const QString& cookiePath)
     Until([] { return multitrackPackets > 3; });
     const auto mainTracks = ReadStreamingVideoEncoders(stream, main);
     const auto verticalTracks = ReadStreamingVideoEncoders(stream, vertical);
+    Check(ResolveStreamingVideoEncoder(stream, vertical, AutomaticStreamingVideoEncoderId(obs_canvas_get_uuid(vertical)), "h264") == portrait &&
+        ResolveStreamingVideoEncoder(stream, main, mainTracks.at(1).id, "h264;av1") == landscapeScaled &&
+        !ResolveStreamingVideoEncoder(stream, main, verticalTracks.at(0).id, "h264") &&
+        !ResolveStreamingVideoEncoder(stream, main, mainTracks.at(0).id, "av1"),
+        "Single targets reuse only the selected canvas and a codec supported by their output");
     Check(obs_encoder_parent_video(landscapeScaled) != obs_canvas_get_video(main),
         "OBS GPU scaling puts the encoder on a separate video mix");
     Check(mainTracks.size() == 2 && mainTracks[0].encoder == landscape && mainTracks[1].encoder == landscapeScaled &&
@@ -1770,6 +1885,7 @@ int main(int argc, char** argv) {
         RegisterSources(); RegisterCaptureCodecs(); RegisterTransport(); RegisterPrimaryTikTokOutput(); InstallHttpFixture();
         RegisterTikTokRtmpOutputs();
         SingleSceneFixture();
+        SingleCanvasOutputFixture();
         SingleSceneEditorFixture();
         {
             OBSSceneAutoRelease portrait = obs_scene_create("Portrait selection");

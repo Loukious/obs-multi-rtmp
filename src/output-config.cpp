@@ -104,6 +104,10 @@ static nlohmann::json SaveVideoConfig(VideoEncoderConfig& config) {
         json["scene"] = *config.outputScene;
     if (config.outputSceneUuid.has_value())
         json["scene-uuid"] = *config.outputSceneUuid;
+    if (config.outputCanvas.has_value())
+        json["canvas"] = *config.outputCanvas;
+    if (config.outputCanvasUuid.has_value())
+        json["canvas-uuid"] = *config.outputCanvasUuid;
     if (config.resolution.has_value())
         json["resolution"] = *config.resolution;
     json["fps-denumerator"] = config.fpsDenumerator;
@@ -252,6 +256,8 @@ static VideoEncoderConfigPtr LoadVideoConfig(nlohmann::json& json) {
     config->encoderId = GetJsonField<std::string>(json, "encoder").value_or("");
     config->outputScene = GetJsonField<std::string>(json, "scene");
     config->outputSceneUuid = GetJsonField<std::string>(json, "scene-uuid");
+    config->outputCanvas = GetJsonField<std::string>(json, "canvas");
+    config->outputCanvasUuid = GetJsonField<std::string>(json, "canvas-uuid");
     config->resolution = GetJsonField<std::string>(json, "resolution");
     config->fpsDenumerator = GetJsonField<int>(json, "fps-denumerator").value_or(1);
     config->encoderParams = GetJsonField<nlohmann::json>(json, "param").value_or(nlohmann::json{});

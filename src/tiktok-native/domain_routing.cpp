@@ -23,10 +23,24 @@ QString tiktok_country_code(const QString& value)
     return country;
 }
 namespace {
+const QStringList webcast_seeds{"webcast-normal.tiktokv.com", "webcast.tiktokv.com", "webcast16-normal.tiktokv.com"};
+const QString webcast_bootstrap = QStringLiteral("webcast-boot.tiktokv.com");
+
 QString cookie(const TikTokStudioAccountCredentials& account, const char* name) { return QString::fromUtf8(tiktok_cookie_value(account.cookie_jar, name)).trimmed().toLower(); }
 bool european(const TikTokStudioAccountCredentials& account) {
     static const QStringList countries = QStringLiteral("at be bg ch cy cz de dk ee es fi fr gb gr hr hu ie is it li lt lu lv mt nl no pl pt ro se si sk").split(' ');
     return cookie(account, "tt-target-idc").startsWith("eu") || countries.contains(cookie(account, "store-country-code"));
+}
+QString studio_dispatch_region(const TikTokStudioAccountCredentials& account)
+{
+    const auto idc = cookie(account, "store-idc");
+    if (idc == "alisg" || idc == "c-alisg") return {};
+    if (idc == "us-eastred" || idc == "useastred" || idc.startsWith("no")) return "eu";
+    if (idc.startsWith("useast")) return "us";
+    if (european(account)) return "eu";
+    if (idc.isEmpty() && (cookie(account, "tt-target-idc").startsWith("useast") ||
+                          cookie(account, "store-country-code") == "us")) return "us";
+    return {};
 }
 QString canonical_host(QString host) {
     host = host.trimmed().toLower();
@@ -37,8 +51,9 @@ QString canonical_host(QString host) {
     return host;
 }
 QString region_host(const TikTokStudioAccountCredentials& account) {
-    if (european(account)) return "webcast16-normal-no1a.tiktokv.eu";
-    if (cookie(account, "store-country-code") == "us" || cookie(account, "tt-target-idc").startsWith("useast")) return "webcast16-normal-useast5.tiktokv.us";
+    const auto region = account.mobile ? QString{} : studio_dispatch_region(account);
+    if (region == "eu" || (region.isEmpty() && european(account))) return "webcast16-normal-no1a.tiktokv.eu";
+    if (region == "us" || cookie(account, "store-country-code") == "us" || cookie(account, "tt-target-idc").startsWith("useast")) return "webcast16-normal-useast5.tiktokv.us";
     return {};
 }
 QString resolve(QString host, const TikTokDispatchMaps& maps) {
@@ -84,19 +99,67 @@ TikTokDispatchMaps tiktok_dispatch_maps(const QJsonObject& response)
     }
     return result;
 }
-QStringList tiktok_host_candidates(const TikTokStudioAccountCredentials& account, bool api, const TikTokDispatchMaps& maps)
+QStringList tiktok_host_candidates(const TikTokStudioAccountCredentials& account, bool api, const TikTokDispatchMaps& maps,
+                                   bool include_dns_fallbacks)
 {
     QStringList result;
     const auto authenticated = tiktok_authenticated_host(account, api);
-    if (!authenticated.isEmpty()) result << authenticated;
     if (api) {
+        result << authenticated;
         if (authenticated.isEmpty()) result << resolve("api.tiktokv.com", maps);
         for (const char* host : {"api16-normal-c-alisg.tiktokv.com", "api16-normal-no1a.tiktokv.eu", "api16-normal-useast8.tiktokv.us", "api16-normal-useast5.tiktokv.us"}) result << resolve(host, maps);
-    } else {
-        if (authenticated.isEmpty()) for (const char* host : {"webcast-normal.tiktokv.com", "webcast.tiktokv.com", "webcast16-normal.tiktokv.com"}) result << resolve(host, maps);
+    } else if (account.mobile) {
+        result << authenticated;
+        if (authenticated.isEmpty() || include_dns_fallbacks)
+            for (const auto& seed : webcast_seeds) result << resolve(seed, maps);
         result << region_host(account);
+    } else {
+        for (const auto& seed : webcast_seeds) {
+            const auto host = resolve(seed, maps);
+            if (host == seed || !host.startsWith("webcast")) continue;
+            result << host;
+            if (!include_dns_fallbacks) break;
+        }
+        if (result.isEmpty()) {
+            const auto idc = cookie(account, "store-idc");
+            static const QStringList known_idcs{"alisg", "c-alisg", "no1a", "useast5", "useast8"};
+            if (known_idcs.contains(idc)) result << authenticated;
+        }
+        result << region_host(account);
+        result.removeAll(QString{});
+        if (result.isEmpty()) result << webcast_bootstrap;
     }
+    if (!api && include_dns_fallbacks) result << webcast_bootstrap << webcast_seeds;
     result.removeAll(QString()); result.removeDuplicates(); return result;
+}
+QStringList tiktok_dispatch_endpoints(const TikTokStudioAccountCredentials& account)
+{
+    QStringList endpoints;
+    const auto region = account.mobile ? QString{} : studio_dispatch_region(account);
+    if (region == "eu") {
+        endpoints << "https://tnc16-normal-no1a.tiktokv.eu/get_domains/v4/"
+                  << "https://tnc16-normal-useastred.tiktokv.eu/get_domains/v4/";
+    } else if (region == "us") {
+        endpoints << "https://tnc16-normal-useast8.tiktokv.us/get_domains/v4/"
+                  << "https://tnc16-normal-useast5.tiktokv.us/get_domains/v4/";
+    }
+    endpoints << "https://tnc0-normal-alisg.tiktokv.com/get_domains/v4/"
+              << "https://tnc16-platform-useast1a.tiktokv.com/get_domains/v4/"
+              << "https://tnc16-platform-alisg.tiktokv.com/get_domains/v4/";
+    return endpoints;
+}
+QByteArray tiktok_dispatch_cookie_header(const TikTokStudioAccountCredentials& account)
+{
+    if (account.mobile) return {};
+    QByteArray routing_jar;
+    for (const auto& line : account.cookie_jar.split('\n')) {
+        const auto fields = line.split('\t');
+        if (fields.size() < 7) continue;
+        const auto& name = fields[5];
+        if (name == "store-idc" || name == "tt-target-idc" || name == "store-country-code")
+            routing_jar += line + '\n';
+    }
+    return tiktok_session_cookie_header(routing_jar);
 }
 TikTokParams tiktok_dispatch_params(const TikTokStudioAccountCredentials& account)
 {

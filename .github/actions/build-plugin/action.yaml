@@ -8,6 +8,10 @@ inputs:
     description: Build configuration
     required: false
     default: RelWithDebInfo
+  codesign:
+    description: Sign the macOS plugin with the configured Developer ID Application identity
+    required: false
+    default: 'false'
   workingDirectory:
     description: Working directory for packaging
     required: false
@@ -26,6 +30,7 @@ runs:
 
         local -a build_args=(--config ${{ inputs.config }})
         if (( ${+RUNNER_DEBUG} )) build_args+=(--debug)
+        if [[ '${{ inputs.codesign }}' == 'true' ]] build_args+=(--codesign)
 
         .github/scripts/build-macos ${build_args}
 

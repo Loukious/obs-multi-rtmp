@@ -18,6 +18,7 @@
 #include "helpers.h"
 #include "protocols.h"
 #include "dual-layout-widget.h"
+#include "streaming-video-encoder.h"
 #include <QDialogButtonBox>
 #include <QMessageBox>
 
@@ -293,6 +294,8 @@ class EditTargetPanelImpl: public EditTargetPanel
     ConnectionSettingsWidget* connectionSettings_ = nullptr;
     QComboBox* venc_ = 0;
     QComboBox* v_scene_ = 0;
+    static constexpr int CanvasUuidRole = Qt::UserRole + 3;
+    int regularVideoEncoderCount_ = 0;
     QLineEdit* v_resolution_ = 0;
     QComboBox* v_fpsdenumerator_ = 0;
     QLabel* v_share_notify_ = 0;
@@ -463,8 +466,12 @@ class EditTargetPanelImpl: public EditTargetPanel
         }
 
         QObject::connect(tab, &QTabWidget::currentChanged, [this, tab](int index) {
-            if (tab->widget(index) == videoPage_ && connectionSettings_->ShowsDualLayout())
-                connectionSettings_->LayoutSettings()->RefreshCatalog();
+            if (tab->widget(index) == videoPage_) {
+                if (connectionSettings_->ShowsDualLayout())
+                    connectionSettings_->LayoutSettings()->RefreshCatalog();
+                else if (v_scene_ && venc_)
+                    RefreshSingleStreamingEncoders();
+            }
             NotifyContentSizeChanged();
         });
 
@@ -584,15 +591,16 @@ public:
                     ++currow;
                     {
                         int curcol = 0;
-                        encLayout->addWidget(new QLabel(obs_module_text("Encoder"), gp), currow, curcol++);
-                        encLayout->addWidget(venc_ = new QComboBox(gp), currow, curcol++);
+                        encLayout->addWidget(new QLabel(obs_module_text("VideoSource"), gp), currow, curcol++);
+                        encLayout->addWidget(v_scene_ = new QComboBox(gp), currow, curcol++);
+                        v_scene_->setObjectName("singleOutputScene");
                     }
                     ++currow;
                     {
                         int curcol = 0;
-                        encLayout->addWidget(new QLabel(obs_module_text("Scene"), gp), currow, curcol++);
-                        encLayout->addWidget(v_scene_ = new QComboBox(gp), currow, curcol++);
-                        v_scene_->setObjectName("singleOutputScene");
+                        encLayout->addWidget(new QLabel(obs_module_text("Encoder"), gp), currow, curcol++);
+                        encLayout->addWidget(venc_ = new QComboBox(gp), currow, curcol++);
+                        venc_->setObjectName("singleVideoEncoder");
                     }
                     ++currow;
                     {
@@ -736,7 +744,21 @@ public:
             UpdateUI();
         });
         QObject::connect(v_scene_, (void (QComboBox::*)(int)) &QComboBox::currentIndexChanged, [this]() {
-            UpdateSceneModeLock();
+            const auto oldEncoder = venc_->currentData().toString();
+            const auto canvasId = SingleCanvasId();
+            auto encoder = oldEncoder;
+            if (IsStreamingVideoEncoder(oldEncoder.toStdString())) {
+                const auto automatic = QString::fromStdString(AutomaticStreamingVideoEncoderId(canvasId.toStdString()));
+                if (canvasId.isEmpty()) encoder = QString::fromUtf8(OBS_STREAMING_ENC_PLACEHOLDER);
+                else if (!oldEncoder.startsWith(automatic.chopped(4))) encoder = automatic;
+            } else if (v_scene_->currentIndex() > 0 && IsSpecialEncoder(oldEncoder.toStdString())) {
+                encoder = "";
+            }
+            RefreshSingleStreamingEncoders(encoder);
+            const auto newEncoder = venc_->currentData().toString().toStdString();
+            if (newEncoder != oldEncoder.toStdString())
+                LoadVideoEncoderProperties(newEncoder, nlohmann::json::object());
+            UpdateUI();
         });
 
         QObject::connect(protocolSelector_, (void (QComboBox::*)(int)) &QComboBox::currentIndexChanged, [this](){
@@ -787,6 +809,7 @@ public:
             auto idx = venc_->findData(old_venc);
             if (idx >= 0)
                 venc_->setCurrentIndex(idx);
+            regularVideoEncoderCount_ = venc_->count();
         }
 
         {
@@ -819,8 +842,13 @@ public:
             (const char*)u8"⅓x", 
             (const char*)u8"¼x", 
         };
-        obs_video_info ovi;
-        obs_get_video_info(&ovi);
+        QSignalBlocker blocker(v_fpsdenumerator_);
+        const int divisor = v_fpsdenumerator_->currentData().toInt();
+        v_fpsdenumerator_->clear();
+        obs_video_info ovi{};
+        OBSCanvasAutoRelease canvas = obs_get_canvas_by_uuid(SingleCanvasId().toUtf8().constData());
+        if (!ReadFollowCanvasVideo(canvas, ovi)) obs_get_video_info(&ovi);
+        if (!ovi.fps_den) ovi.fps_den = 1;
         for(int i = 1; i <= 4; ++i) {
             auto fps = 1.0 * ovi.fps_num / ovi.fps_den / i;
             auto fps_decimal_part = (int)(fps * 100) - (int)((int)fps * 100);
@@ -832,6 +860,7 @@ public:
             auto text = std::string(scales[i]) + " (" + strfps + " FPS)";
             v_fpsdenumerator_->addItem(text.c_str(), i);
         }
+        v_fpsdenumerator_->setCurrentIndex(std::max(0, v_fpsdenumerator_->findData(divisor)));
     }
 
     void LoadScenes()
@@ -840,13 +869,60 @@ public:
         v_scene_->addItem(obs_module_text("SameAsOBSScene"), "");
         // Enumerate native canvases, including Aitum Vertical. Display the
         // canvas in the label, but identify the selected scene by UUID.
-        for (const auto& choice : ReadDualUiCatalog().scenes) {
+        const auto catalog = ReadDualUiCatalog();
+        for (const auto& canvas : catalog.liveCanvases) {
+            v_scene_->addItem(QString::fromUtf8(obs_module_text("Dual.CanvasSource")).arg(canvas.name), canvas.name);
+            v_scene_->setItemData(v_scene_->count() - 1, canvas.id, CanvasUuidRole);
+        }
+        for (const auto& choice : catalog.scenes) {
             OBSSourceAutoRelease source = obs_get_source_by_uuid(choice.id.toUtf8().constData());
             if (!IsSelectableOutputScene(source))
                 continue;
             v_scene_->addItem(choice.name, QString::fromUtf8(obs_source_get_name(source)));
             v_scene_->setItemData(v_scene_->count() - 1, choice.id, Qt::UserRole + 1);
         }
+    }
+
+    QString SingleCanvasId() const
+    {
+        return v_scene_->currentData(CanvasUuidRole).toString();
+    }
+
+    void RefreshSingleStreamingEncoders(QString preferred = {})
+    {
+        QSignalBlocker blocker(venc_);
+        if (preferred.isNull()) preferred = venc_->currentData().toString();
+        while (venc_->count() > regularVideoEncoderCount_)
+            venc_->removeItem(venc_->count() - 1);
+
+        const auto canvasId = SingleCanvasId();
+        const bool hasSource = v_scene_->currentIndex() > 0;
+        if (auto model = qobject_cast<QStandardItemModel*>(venc_->model())) {
+            for (int i = 0; i <= max_video_encoder_placeholder_index; ++i)
+                if (auto* item = model->item(i)) item->setEnabled(!hasSource);
+        }
+        if (!canvasId.isEmpty()) {
+            venc_->addItem(obs_module_text("Dual.StreamingEncoderAutomatic"),
+                QString::fromStdString(AutomaticStreamingVideoEncoderId(canvasId.toStdString())));
+            OBSCanvasAutoRelease canvas = obs_get_canvas_by_uuid(canvasId.toUtf8().constData());
+            OBSOutputAutoRelease stream = obs_frontend_get_streaming_output();
+            for (const auto& track : ReadStreamingVideoEncoders(stream, canvas, supported_video_encoders_.c_str())) {
+                OBSDataAutoRelease settings = obs_encoder_get_settings(track.encoder);
+                const auto bitrate = obs_data_get_int(settings, "bitrate");
+                const auto fps = video_output_get_frame_rate(obs_encoder_parent_video(track.encoder)) / track.fpsDivisor;
+                auto label = QString::fromUtf8(obs_module_text("Dual.StreamingEncoderTrack"))
+                    .arg(track.track + 1).arg(track.width).arg(track.height).arg(fps, 0, 'g', 4)
+                    .arg(QString::fromUtf8(track.codec).toUpper());
+                if (bitrate > 0) label += QString::fromUtf8(obs_module_text("Dual.StreamingEncoderBitrate")).arg(bitrate);
+                venc_->addItem(label, QString::fromStdString(track.id));
+            }
+            if (IsStreamingVideoEncoder(preferred.toStdString()) && venc_->findData(preferred) < 0)
+                venc_->addItem(obs_module_text("Dual.StreamingEncoderSelected"), preferred);
+        }
+        auto index = venc_->findData(preferred);
+        if (hasSource && index <= max_video_encoder_placeholder_index)
+            index = max_video_encoder_placeholder_index + 1;
+        venc_->setCurrentIndex(index >= 0 && index < venc_->count() ? index : 0);
     }
 
     void UpdateUI()
@@ -861,19 +937,16 @@ public:
 
         auto ve = venc_->currentData();
 
-        // Check for special cases where the encoder is grabbed from some other source (like streaming / recording)
-        if (ve.isValid() && IsSpecialEncoder(ve.toString().toStdString()))
-        {
-            v_scene_->setEnabled(false);
-            v_resolution_->setEnabled(false);
-            v_fpsdenumerator_->setEnabled(false);
-        }
-        else
-        {
-            v_scene_->setEnabled(true);
-            v_resolution_->setEnabled(true);
-            v_fpsdenumerator_->setEnabled(true);
-        }
+        const auto encoder = ve.toString().toStdString();
+        const bool shared = IsSpecialEncoder(encoder) || IsStreamingVideoEncoder(encoder);
+        v_resolution_->setEnabled(!shared);
+        v_fpsdenumerator_->setEnabled(!shared);
+        LoadFPSDenumerator();
+        obs_video_info sourceInfo{};
+        OBSCanvasAutoRelease sourceCanvas = obs_get_canvas_by_uuid(SingleCanvasId().toUtf8().constData());
+        v_resolution_->setPlaceholderText(ReadFollowCanvasVideo(sourceCanvas, sourceInfo)
+            ? QStringLiteral("%1x%2").arg(sourceInfo.output_width).arg(sourceInfo.output_height)
+            : QString::fromUtf8(obs_module_text("SameAsOBSNow")));
         UpdateSceneModeLock();
 
         auto makeShareNotify = [&](auto& targets) {
@@ -924,13 +997,15 @@ public:
             }
         }
 
-        const bool usesObsScene = v_scene_->currentIndex() == 0;
+        const int selected = v_scene_->currentIndex();
+        const bool fixedScene = selected > 0 && SingleCanvasId().isEmpty();
         for (int row = 0; row < model->rowCount(); ++row) {
             auto item = model->item(row);
             if (!item)
                 continue;
             auto flags = item->flags();
-            if (locked && ((row == 0) != usesObsScene))
+            const bool canSwitch = fixedScene && row > 0 && v_scene_->itemData(row, CanvasUuidRole).toString().isEmpty();
+            if (locked && row != selected && !canSwitch)
                 flags &= ~Qt::ItemIsEnabled;
             else
                 flags |= Qt::ItemIsEnabled;
@@ -1011,7 +1086,14 @@ public:
         it->id = *config_->videoConfig;
         it->encoderId = tostdu8(venc_->currentData().toString());
 
-        if (v_scene_->currentIndex() > 0) {
+        const auto canvasId = SingleCanvasId();
+        it->outputCanvas.reset();
+        it->outputCanvasUuid.reset();
+        if (!canvasId.isEmpty()) {
+            it->outputCanvas = tostdu8(v_scene_->currentData().toString());
+            it->outputCanvasUuid = canvasId.toStdString();
+        }
+        if (v_scene_->currentIndex() > 0 && canvasId.isEmpty()) {
             it->outputScene = tostdu8(v_scene_->currentData().toString());
             const auto uuid = tostdu8(v_scene_->currentData(Qt::UserRole + 1).toString());
             it->outputSceneUuid = uuid.empty() ? std::nullopt : std::optional<std::string>(uuid);
@@ -1121,37 +1203,26 @@ public:
 
     using IdOrVideoConfig = std::variant<std::string_view, VideoEncoderConfig*>;
     void LoadVideoConfig(IdOrVideoConfig idOrConfig) {
-        VideoEncoderConfig* pconfig = nullptr;
-        {
-            QString encoderId;
-            if (auto placeholder = std::get_if<std::string_view>(&idOrConfig)) {
-                encoderId = QString::fromStdString(std::string(*placeholder));
-            } else if (auto rconfig = std::get_if<VideoEncoderConfig*>(&idOrConfig)) {
-                encoderId = QString::fromStdString((*rconfig)->encoderId);
-                pconfig = *rconfig;
-            } else {
-                return;
-            }
-
-            auto idx = venc_->findData(encoderId);
-            if (idx > max_video_encoder_placeholder_index)
-                venc_->setCurrentIndex(idx);
-            else {
-                if (idx < 0)
-                    idx = 0;
-                venc_->setCurrentIndex(idx);
-                videoEncoderSettings_->ClearProperties();
-                return;
-            }
-        }
-
-        assert(pconfig != nullptr);
-        if (pconfig == nullptr)
+        QSignalBlocker sourceBlocker(v_scene_);
+        if (auto placeholder = std::get_if<std::string_view>(&idOrConfig)) {
+            v_scene_->setCurrentIndex(0);
+            RefreshSingleStreamingEncoders(QString::fromStdString(std::string(*placeholder)));
+            videoEncoderSettings_->ClearProperties();
             return;
+        }
+        const auto& config = *std::get<VideoEncoderConfig*>(idOrConfig);
 
-        auto& config = *pconfig;
-
-        if (config.outputScene.has_value() || config.outputSceneUuid.has_value()) {
+        if (config.outputCanvasUuid) {
+            const auto uuid = QString::fromStdString(*config.outputCanvasUuid);
+            auto idx = v_scene_->findData(uuid, CanvasUuidRole);
+            if (idx < 0) {
+                const auto name = QString::fromStdString(config.outputCanvas.value_or(*config.outputCanvasUuid));
+                v_scene_->addItem(QString::fromUtf8(obs_module_text("Scene.Unavailable")).arg(name), name);
+                idx = v_scene_->count() - 1;
+                v_scene_->setItemData(idx, uuid, CanvasUuidRole);
+            }
+            v_scene_->setCurrentIndex(idx);
+        } else if (config.outputScene.has_value() || config.outputSceneUuid.has_value()) {
             OBSSourceAutoRelease source = ResolveConfiguredScene(config);
             const auto uuid = source ? QString::fromUtf8(obs_source_get_uuid(source))
                 : QString::fromStdString(config.outputSceneUuid.value_or(""));
@@ -1180,6 +1251,8 @@ public:
         } else {
             v_scene_->setCurrentIndex(0);
         }
+        RefreshSingleStreamingEncoders(QString::fromStdString(config.encoderId));
+        LoadFPSDenumerator();
 
         v_resolution_->setText(QString::fromUtf8(
             config.resolution.value_or("")
@@ -1192,18 +1265,26 @@ public:
             v_fpsdenumerator_->setCurrentIndex(idx);
         }
 
-        {
-            auto encoder = obs_video_encoder_create(config.encoderId.c_str(), ("tmp_video_encoder_" + config_->id + "_" + config.id).c_str(), from_json(config.encoderParams), nullptr);
-            OBSPropertiesPtr properties(AddBF(obs_encoder_properties(encoder)), [encoder](obs_properties_t* properties) {
-                if (properties)
-                    obs_properties_destroy(properties);
-                obs_encoder_release(encoder);
-            });
-            videoEncoderSettings_->UpdateProperties(
-                std::move(properties),
-                obs_encoder_get_settings(encoder)
-            );
+        const auto encoder = venc_->currentData().toString().toStdString();
+        LoadVideoEncoderProperties(encoder, encoder == config.encoderId ? config.encoderParams : nlohmann::json::object());
+    }
+
+    void LoadVideoEncoderProperties(const std::string& id, const nlohmann::json& params)
+    {
+        if (id.empty() || IsSpecialEncoder(id) || IsStreamingVideoEncoder(id)) {
+            videoEncoderSettings_->ClearProperties();
+            return;
         }
+        auto encoder = obs_video_encoder_create(id.c_str(), ("tmp_video_encoder_" + config_->id).c_str(), from_json(params), nullptr);
+        if (!encoder) {
+            videoEncoderSettings_->ClearProperties();
+            return;
+        }
+        OBSPropertiesPtr properties(AddBF(obs_encoder_properties(encoder)), [encoder](obs_properties_t* properties) {
+            if (properties) obs_properties_destroy(properties);
+            obs_encoder_release(encoder);
+        });
+        videoEncoderSettings_->UpdateProperties(std::move(properties), obs_encoder_get_settings(encoder));
     }
 
     using IdOrAudioConfig = std::variant<std::string_view, AudioEncoderConfig*>;

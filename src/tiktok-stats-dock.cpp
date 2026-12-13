@@ -4,13 +4,13 @@
 
 #include <obs-frontend-api.h>
 #include <obs-module.h>
+#include <QComboBox>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLocale>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPointer>
-#include <QScrollBar>
 #include <QSignalBlocker>
 #include <QTableWidget>
 #include <QTimer>
@@ -29,17 +29,17 @@ using Clock = std::chrono::steady_clock;
 using Count = std::optional<quint64>;
 constexpr auto refreshInterval = std::chrono::seconds(15);
 constexpr qsizetype sampleLimit = 60;
-struct Column {
+struct Metric {
     const char* label;
     Count TikTokLiveStats::*field;
 };
-constexpr std::array columns{
-    Column{"Stats.Watching", &TikTokLiveStats::watching},
-    Column{"Stats.Views", &TikTokLiveStats::views},
-    Column{"Stats.Comments", &TikTokLiveStats::comments},
-    Column{"Stats.Likes", &TikTokLiveStats::likes},
-    Column{"Stats.Shares", &TikTokLiveStats::shares},
-    Column{"Stats.Followers", &TikTokLiveStats::newFollowers},
+constexpr std::array metrics{
+    Metric{"Stats.Watching", &TikTokLiveStats::watching},
+    Metric{"Stats.Views", &TikTokLiveStats::views},
+    Metric{"Stats.Likes", &TikTokLiveStats::likes},
+    Metric{"Stats.Comments", &TikTokLiveStats::comments},
+    Metric{"Stats.Shares", &TikTokLiveStats::shares},
+    Metric{"Stats.Followers", &TikTokLiveStats::newFollowers},
 };
 
 struct ViewerTrend {
@@ -109,6 +109,7 @@ class TikTokStatsDock : public QWidget {
     Clock::time_point nextRefresh_{};
     QTimer timer_;
     QLabel* status_ = new QLabel(this);
+    QComboBox* accounts_ = new QComboBox(this);
     QTableWidget* table_ = new QTableWidget(this);
     QLabel* trendLabel_ = new QLabel(obs_module_text("Stats.ViewerTrend"), this);
     ViewerChart* chart_ = new ViewerChart;
@@ -118,66 +119,57 @@ class TikTokStatsDock : public QWidget {
     TikTokLiveStats Totals() const
     {
         TikTokLiveStats stats;
-        for (const auto& column : columns) {
+        for (const auto& metric : metrics) {
             Count total = 0;
             for (const auto& [id, room] : rooms_) {
-                const auto count = room.stats.*column.field;
+                const auto count = room.stats.*metric.field;
                 if (!count || *count > std::numeric_limits<quint64>::max() - *total) {
                     total.reset();
                     break;
                 }
                 *total += *count;
             }
-            stats.*column.field = total;
+            stats.*metric.field = total;
         }
         return stats;
     }
 
-    void SetRow(int row, const QString& id, const QString& label, const TikTokLiveStats& stats, Count peak)
+    void UpdateAccounts()
     {
-        auto* name = new QTableWidgetItem(label);
-        name->setData(Qt::UserRole, id);
-        table_->setItem(row, 0, name);
-        const QLocale locale;
-        const auto setNumber = [&](int col, Count count) {
-            auto* item = new QTableWidgetItem(count ? locale.toString(*count) : QStringLiteral("—"));
-            item->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-            table_->setItem(row, col, item);
-        };
-        for (size_t i = 0; i < columns.size(); ++i)
-            setNumber(int(i) + 1, stats.*columns[i].field);
-        setNumber(int(columns.size()) + 1, peak);
+        const auto selected = accounts_->count() > 1 ? accounts_->currentData().toString() : QString{};
+        const QSignalBlocker blockSelection(accounts_);
+        accounts_->clear();
+        if (rooms_.size() > 1) accounts_->addItem(obs_module_text("Stats.AllAccounts"), QString{});
+        for (const auto& [id, room] : rooms_) accounts_->addItem(room.label, id);
+        if (accounts_->count()) accounts_->setCurrentIndex(std::max(0, accounts_->findData(selected)));
     }
 
-    void UpdateChart()
+    void Render()
     {
-        const auto* selection = table_->item(table_->currentRow(), 0);
-        const auto room = selection ? rooms_.find(selection->data(Qt::UserRole).toString()) : rooms_.end();
+        const bool active = !rooms_.empty();
+        status_->setVisible(!active);
+        accounts_->setVisible(active);
+        table_->setVisible(active);
+        accounts_->setToolTip(accounts_->currentText());
+        const auto room = rooms_.find(accounts_->currentData().toString());
+        const auto stats = room != rooms_.end() ? room->second.stats : Totals();
         const auto& trend = room != rooms_.end() ? room->second.trend : allViewers_;
-        const bool show = std::count_if(trend.samples.begin(), trend.samples.end(), [](Count count) {
+        const QLocale locale;
+        const auto setNumber = [&](int row, Count count) {
+            const auto text = count ? locale.toString(*count) : QStringLiteral("—");
+            auto* item = table_->item(row, 1);
+            item->setText(text);
+            item->setToolTip(text);
+        };
+        setNumber(0, stats.watching);
+        setNumber(1, trend.peak);
+        for (size_t i = 1; i < metrics.size(); ++i) setNumber(int(i) + 1, stats.*metrics[i].field);
+        const bool show = active && std::count_if(trend.samples.begin(), trend.samples.end(), [](Count count) {
             return count.has_value();
         }) > 1;
         trendLabel_->setVisible(show);
         chart_->setVisible(show);
         if (show) chart_->SetSamples(trend.samples);
-    }
-
-    void Render()
-    {
-        const auto* selection = table_->item(table_->currentRow(), 0);
-        const auto selected = selection ? selection->data(Qt::UserRole).toString() : QString();
-        const QSignalBlocker blockSelection(table_);
-        const bool summary = rooms_.size() > 1;
-        table_->setRowCount(int(rooms_.size()) + int(summary));
-        int row = 0, select = 0;
-        if (summary) SetRow(row++, {}, obs_module_text("Stats.AllAccounts"), Totals(), allViewers_.peak);
-        for (const auto& [id, room] : rooms_) {
-            if (id == selected) select = row;
-            SetRow(row++, id, room.label, room.stats, room.trend.peak);
-        }
-        if (row) table_->selectRow(select);
-        status_->setVisible(rooms_.empty());
-        UpdateChart();
     }
 
     static bool Ready(const Job& job)
@@ -230,15 +222,11 @@ public:
     QSize sizeHint() const override
     {
         const auto margin = layout()->contentsMargins();
-        auto* header = table_->horizontalHeader();
-        int width = table_->frameWidth() * 2 + table_->verticalScrollBar()->sizeHint().width();
-        for (int column = 0; column < table_->columnCount(); ++column)
-            width += std::max(header->sectionSizeHint(column), header->sectionSize(column));
-        const int rows = std::clamp(table_->rowCount(), 3, 8);
-        const int height = header->sizeHint().height() + table_->verticalHeader()->defaultSectionSize() * rows +
-            status_->sizeHint().height() + trendLabel_->sizeHint().height() + chart_->height() + layout()->spacing() * 3;
-        return QSize(std::max(width, status_->sizeHint().width()) + margin.left() + margin.right(),
-            height + margin.top() + margin.bottom());
+        const int width = std::max(210, table_->fontMetrics().horizontalAdvance(QStringLiteral("0")) * 27);
+        const int height = accounts_->sizeHint().height() +
+            table_->verticalHeader()->defaultSectionSize() * table_->rowCount() +
+            trendLabel_->heightForWidth(width) + chart_->height() + layout()->spacing() * 3;
+        return QSize(width + margin.left() + margin.right(), height + margin.top() + margin.bottom());
     }
 
     explicit TikTokStatsDock(decltype(&fetch_tiktok_live_stats) fetch = fetch_tiktok_live_stats) : fetch_(fetch)
@@ -246,27 +234,47 @@ public:
         auto* layout = new QVBoxLayout(this);
         status_->setText(obs_module_text("Stats.Idle"));
         status_->setWordWrap(true);
+        status_->setAlignment(Qt::AlignLeft | Qt::AlignTop);
         layout->addWidget(status_);
-        QStringList headers{obs_module_text("Stats.Account")};
-        for (const auto& col : columns) headers.append(obs_module_text(col.label));
-        headers.append(obs_module_text("Stats.Peak"));
-        table_->setColumnCount(headers.size());
-        table_->setHorizontalHeaderLabels(headers);
-        table_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-        table_->resizeColumnsToContents();
+        accounts_->setAccessibleName(obs_module_text("Stats.Account"));
+        accounts_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        layout->addWidget(accounts_);
+        table_->setColumnCount(2);
+        table_->setRowCount(int(metrics.size()) + 1);
+        table_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+        table_->horizontalHeader()->hide();
         table_->verticalHeader()->hide();
-        table_->setSelectionBehavior(QAbstractItemView::SelectRows);
-        table_->setSelectionMode(QAbstractItemView::SingleSelection);
+        table_->verticalHeader()->setDefaultSectionSize(table_->fontMetrics().height() + 10);
+        table_->setAlternatingRowColors(true);
+        table_->setShowGrid(false);
+        table_->setFrameShape(QFrame::NoFrame);
+        table_->setSelectionMode(QAbstractItemView::NoSelection);
         table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        const auto addMetric = [&](int row, const char* key) {
+            const QString label = QString::fromUtf8(obs_module_text(key));
+            auto* title = new QTableWidgetItem(label);
+            title->setToolTip(label);
+            table_->setItem(row, 0, title);
+            auto* value = new QTableWidgetItem;
+            value->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            auto font = table_->font();
+            font.setBold(true);
+            value->setFont(font);
+            table_->setItem(row, 1, value);
+        };
+        addMetric(0, metrics[0].label);
+        addMetric(1, "Stats.Peak");
+        for (size_t i = 1; i < metrics.size(); ++i) addMetric(int(i) + 1, metrics[i].label);
         layout->addWidget(table_, 1);
         chart_->setFixedHeight(54);
         chart_->setAccessibleName(obs_module_text("Stats.ViewerTrend"));
+        trendLabel_->setWordWrap(true);
         layout->addWidget(trendLabel_);
         layout->addWidget(chart_);
-        trendLabel_->hide();
-        chart_->hide();
         connect(&timer_, &QTimer::timeout, this, [this] { Poll(); });
-        connect(table_, &QTableWidget::currentItemChanged, this, [this] { UpdateChart(); });
+        connect(accounts_, &QComboBox::currentIndexChanged, this, [this] { Render(); });
+        Render();
     }
 
     ~TikTokStatsDock() override { Stop(); }
@@ -280,6 +288,7 @@ public:
         rooms_.emplace(room, Room{label, account});
         allViewers_ = {};
         nextRefresh_ = {};
+        UpdateAccounts();
         Render();
         if (!timer_.isActive()) timer_.start(500);
     }
@@ -294,6 +303,7 @@ public:
         }
         rooms_.erase(found);
         allViewers_ = {};
+        UpdateAccounts();
         Render();
     }
 
@@ -315,7 +325,7 @@ void RegisterTikTokStatsDock()
 {
     auto widget = std::make_unique<TikTokStatsDock>();
     if (obs_frontend_add_dock_by_id("obs-multi-rtmp-tiktok-stats", obs_module_text("Stats.Title"), widget.get())) {
-        TrackTikTokDockSize(widget.get());
+        TrackTikTokDockSize(widget.get(), true);
         dock = widget.release();
     }
 }

@@ -255,6 +255,10 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
     bool using_main_video_encoder_ = false;
     bool using_main_audio_encoder_ = false;
     std::shared_ptr<SharedSceneView> scene_view_;
+    OBSCanvasAutoRelease followedCanvas_;
+    video_t* followedVideo_ = nullptr;
+    bool canvasLost_ = false;
+    const char* videoStartError_ = nullptr;
     bool isUseDelay_ = false;
     std::atomic_bool isStarting_ = false;
     bool pendingSyncStart_ = false;
@@ -334,14 +338,24 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
             return false;
         }
 
-        if (!using_main_video_encoder_) {
+        const auto videoConfig = GlobalMultiOutputConfig().FindVideoConfig(config_->videoConfig.value_or(""));
+        if (videoConfig && videoConfig->outputCanvasUuid) {
+            followedCanvas_ = obs_get_canvas_by_uuid(videoConfig->outputCanvasUuid->c_str());
+            obs_video_info info{};
+            if (!ReadFollowCanvasVideo(followedCanvas_, info)) {
+                videoStartError_ = "Error.OutputCanvasUnavailable";
+                return false;
+            }
+            followedVideo_ = obs_canvas_get_video(followedCanvas_);
+            auto* encoder = obs_output_get_video_encoder(output_);
+            if (!using_main_video_encoder_ && !obs_encoder_active(encoder))
+                obs_encoder_set_video(encoder, followedVideo_);
+        } else if (!using_main_video_encoder_) {
             auto venc = obs_output_get_video_encoder(output_);
             if (!venc) {
                 blog(LOG_ERROR, TAG "Prepare output scene before encoder is created.");
                 return false;
             }
-            auto videoConfig = GlobalMultiOutputConfig().FindVideoConfig(config_->videoConfig.value_or(""));
-
             if (!videoConfig || (!videoConfig->outputScene.has_value() && !videoConfig->outputSceneUuid.has_value())) {
                 obs_encoder_set_video(venc, obs_get_video());
             } else {
@@ -380,9 +394,10 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
     }
 
 
-    bool ReleaseOutputSceneView() {
+    void ReleaseOutputVideoSource() {
         scene_view_.reset();
-        return true;
+        followedVideo_ = nullptr;
+        followedCanvas_ = nullptr;
     }
 
 
@@ -416,6 +431,7 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
             && left.encoderParams == right.encoderParams
             && left.outputScene == right.outputScene
             && left.outputSceneUuid == right.outputSceneUuid
+            && left.outputCanvasUuid == right.outputCanvasUuid
             && left.resolution == right.resolution;
     }
 
@@ -470,10 +486,25 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
             using_main_video_encoder_ = true;
             return enc.Get();
         } else {
+            auto& global = GlobalMultiOutputConfig();
+            const auto videoConfig = global.FindVideoConfig(config_id);
+            if (videoConfig && IsStreamingVideoEncoder(videoConfig->encoderId)) {
+                OBSCanvasAutoRelease canvas = videoConfig->outputCanvasUuid
+                    ? obs_get_canvas_by_uuid(videoConfig->outputCanvasUuid->c_str()) : nullptr;
+                obs_video_info info{};
+                if (!ReadFollowCanvasVideo(canvas, info)) {
+                    videoStartError_ = "Error.OutputCanvasUnavailable";
+                    return {};
+                }
+                OBSOutputAutoRelease streamingOutput = obs_frontend_get_streaming_output();
+                const auto* codecs = obs_output_get_supported_video_codecs(output_);
+                auto encoder = ResolveStreamingVideoEncoder(streamingOutput, canvas, videoConfig->encoderId, codecs ? codecs : "");
+                if (!encoder) videoStartError_ = "Error.OutputStreamingEncoderUnavailable";
+                using_main_video_encoder_ = true;
+                return encoder;
+            }
             OBSEncoderAutoRelease enc = obs_get_encoder_by_name(VideoEncoderName().c_str());
             if (!enc) {
-                auto& global = GlobalMultiOutputConfig();
-                auto videoConfig = global.FindVideoConfig(config_id);
                 if (videoConfig) {
                     OBSDataAutoRelease settings = obs_data_create_from_json(videoConfig->encoderParams.dump().c_str());
                     enc = obs_video_encoder_create(videoConfig->encoderId.c_str(), VideoEncoderName().c_str(), settings, nullptr);
@@ -556,6 +587,7 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
         obs_output_release(recordingOutput);
 
         OBSEncoder venc = GetVideoEncoder();
+        if (videoStartError_) return false;
         OBSEncoder aenc = GetAudioEncoder();
 
         std::vector<std::tuple<int, OBSEncoder>> additionalTracks;
@@ -622,7 +654,7 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
         ReleaseOutputService();
 
         // The output is gone; other targets may still hold the shared view.
-        ReleaseOutputSceneView();
+        ReleaseOutputVideoSource();
 
         return true;
     }
@@ -647,6 +679,15 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
 
         if (!output_)
             return;
+        if (followedCanvas_) {
+            obs_video_info info{};
+            if (!ReadFollowCanvasVideo(followedCanvas_, info) || obs_canvas_get_video(followedCanvas_) != followedVideo_) {
+                canvasLost_ = true;
+                timer_->stop();
+                obs_output_force_stop(output_);
+                return;
+            }
+        }
 
         static const char* units[] = {
             "bps", "Kbps", "Mbps", "Gbps", "Tbps", "Pbps", "Ebps", "Zbps", "Ybps"
@@ -884,6 +925,8 @@ public:
 
         // recreate output
         ReleaseOutput();
+        videoStartError_ = nullptr;
+        canvasLost_ = false;
 
         if (config_->UsesDualLayout()) {
             OBSOutputAutoRelease streamingOutput;
@@ -926,13 +969,15 @@ public:
 
         if (!PrepareOutputEncoders())
         {
-            SetMsg(obs_module_text("Error.CreateEncoder"));
+            ReleaseOutput();
+            SetMsg(obs_module_text(videoStartError_ ? videoStartError_ : "Error.CreateEncoder"));
             return;
         }
 
         if (!PrepareEncoderSource())
         {
-            SetMsg(obs_module_text("Error.SceneNotExist"));
+            ReleaseOutput();
+            SetMsg(obs_module_text(videoStartError_ ? videoStartError_ : "Error.SceneNotExist"));
             return;
         }
 
@@ -1050,8 +1095,9 @@ public:
             Stop();
         } else if (ev == OBS_FRONTEND_EVENT_STREAMING_STARTING || ev == OBS_FRONTEND_EVENT_STREAMING_STARTED) {
             if (IsBusy() || !config_->syncStart) return;
+            const auto video = GlobalMultiOutputConfig().FindVideoConfig(config_->videoConfig.value_or(""));
             const bool waitForEncoder = config_->UsesDualLayout() ? ReusesStreamingVideo(config_->dualLayout)
-                : UsesPrimaryTikTokDualEncoders(*config_);
+                : (video && IsStreamingVideoEncoder(video->encoderId)) || UsesPrimaryTikTokDualEncoders(*config_);
             if (ev == OBS_FRONTEND_EVENT_STREAMING_STARTING && !waitForEncoder) {
                 StartStreaming();
             } else if (ev == OBS_FRONTEND_EVENT_STREAMING_STARTED && waitForEncoder) {
@@ -1302,7 +1348,7 @@ public:
             EndStreamlabsSession();
             if (liveStudioSession_)
                 liveStudioSession_->Stop();
-            ReleaseOutputSceneView();
+            ReleaseOutputVideoSource();
 
             // Cleared on the UI thread, together with the rest of the
             // cleanup, so the widget isn't considered idle (and deleted)
@@ -1311,13 +1357,20 @@ public:
             isStarting_ = false;
             isConnecting_ = false;
             isReconnecting_ = false;
-            lastErrorCode_ = code;
+            const bool canvasLost = std::exchange(canvasLost_, false);
+            lastErrorCode_ = canvasLost ? OBS_OUTPUT_ERROR : code;
             ResetInfo();
             timer_->stop();
 
             btn_->setText(obs_module_text("Btn.Start"));
             btn_->setEnabled(true);
             SetMsg(u8"");
+
+            if (canvasLost) {
+                SetMsg(obs_module_text("Error.OutputCanvasUnavailable"));
+                UpdateStatusDot(true);
+                return;
+            }
 
             switch(code)
             {

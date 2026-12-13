@@ -19,6 +19,8 @@ struct VideoEncoderConfig {
     std::optional<std::string> outputScene; // Display name; never used to resolve a source.
     std::optional<std::string> outputSceneUuid;
     std::optional<std::string> resolution;
+    std::optional<std::string> outputCanvas; // Display name for an unavailable canvas.
+    std::optional<std::string> outputCanvasUuid;
 };
 using VideoEncoderConfigPtr = std::shared_ptr<VideoEncoderConfig>;
 

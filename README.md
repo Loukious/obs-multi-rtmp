@@ -13,6 +13,14 @@ For **OBS 32.2.1**, use the **OBS32.zip** compatibility archive and extract it i
 
 When upgrading to OBS 33+, use the standard installer or ZIP. OBS prioritizes the new layout over legacy copies. If you previously installed manually inside the OBS application folder, remove only `obs-multi-rtmp.dll`/`.pdb` from `obs-plugins\64bit` and this plugin's `data\obs-plugins\obs-multi-rtmp` folder after closing OBS. Your profile settings and cookie files are stored separately. See [OBS's plugin layout guide](https://obsproject.com/kb/legacy-plugin-developer-info).
 
+## Ubuntu installation
+
+Select the artifact for your Ubuntu release.
+
+- **OBS Project PPA:** Install the plugin `.deb` with `sudo apt install ./<plugin-package>.deb`. On Ubuntu 24.04, use OBS from the PPA because Ubuntu's stock OBS 30 lacks APIs the plugin requires.
+- **OBS GitHub `.deb`:** Close OBS and extract the plugin's `-user.tar.xz` into `${XDG_CONFIG_HOME:-$HOME/.config}/obs-studio/plugins`. The resulting path ends in `plugins/obs-multi-rtmp/bin/64bit/obs-multi-rtmp.so`.
+- **Flatpak:** Follow the [Flatpak instructions](FLATPAK.md).
+
 ## TikTok features
 
 - **Primary or additional streams:** use TikTok through OBS's normal streaming controls or add independent destinations in the Multiple output dock.
@@ -46,7 +54,11 @@ To add TikTok as a secondary destination instead:
    - **TikTok — LIVE Studio / Mobile**: choose desktop or Mobile, then Android, iPhone, or iPad, enter a required RapidAPI key, and browse to a TikTok cookie file. Use the [TikTok LIVE Studio API signer](https://tiktok-live-studio-api-signer1.p.rapidapi.com/) subscription associated with your key.
 5. Click **OK**, then **Start** in the Multiple output dock. TikTok methods obtain the server/key automatically.
 
-For an Aitum Vertical scene in a single target, configure the target's own video encoder in **Video Settings**, then choose its scene in **Scene**. Scenes on other native OBS canvases include their canvas name, such as **Vertical Scene — Aitum Vertical**. Set the output resolution to match the portrait scene, for example **1080x1920**. Use an Aitum version that creates a native OBS canvas. Scene selections are saved by scene ID; older name-only selections appear as unavailable and must be selected again before streaming.
+For a single output in the **Multiple output** dock, open **Video Settings → Video source** and select **Canvas: OBS main** or a live canvas such as **Aitum Vertical**. The target follows scene changes on that canvas. With a dedicated encoder, leave the resolution blank to use the canvas's output size, or enter a custom size. For separate portrait and landscape streams, create one target per canvas with its own stream key.
+
+To use a rendition from OBS Enhanced Broadcasting, select the canvas first and choose **Reuse OBS streaming encoder (automatic)** or an active track from the **Encoder** list. Automatic reuse picks the first rendition that the destination supports. Specific tracks appear while the primary stream is running. **Sync start with OBS** waits for that stream before resolving the saved track. The reused rendition supplies its own resolution and frame rate.
+
+You can also select a fixed scene. Scenes on other native canvases show their canvas name, such as **Vertical Scene — Aitum Vertical**. Use an Aitum version that creates a native OBS canvas. Canvas and scene selections are saved by ID. Older name-only scene selections appear as unavailable until you select the scene again.
 
 Both TikTok methods show the account username below their credentials. Account checks run in the background after inputs change; **Refresh** retries the check or rereads an updated cookie file. Streamlabs uses `GET /api/v5/slobs/tiktok/info` (`user.username`). LIVE Studio and Mobile use the signed `GET /passport/account/info/v2/` endpoint with the selected cookie session. Android automatically registers missing IDs before its account check. Account checks never start a LIVE. A lookup failure does not prevent saving the connection. Custom URL/key connections retain their service's authentication username field.
 

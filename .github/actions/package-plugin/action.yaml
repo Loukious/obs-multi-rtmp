@@ -12,6 +12,14 @@ inputs:
     description: Create Windows or macOS installation package
     required: false
     default: 'false'
+  codesign:
+    description: Sign the macOS installer with the configured Developer ID Installer identity
+    required: false
+    default: 'false'
+  notarize:
+    description: Submit the signed macOS installer to Apple and staple the notarization ticket
+    required: false
+    default: 'false'
   workingDirectory:
     description: Working directory for packaging
     required: false
@@ -30,6 +38,8 @@ runs:
         if (( ${+RUNNER_DEBUG} )) package_args+=(--debug)
 
         if [[ '${{ inputs.package }}' == 'true' ]] package_args+=(--package)
+        if [[ '${{ inputs.codesign }}' == 'true' ]] package_args+=(--codesign)
+        if [[ '${{ inputs.notarize }}' == 'true' ]] package_args+=(--notarize)
 
         .github/scripts/package-macos ${package_args}
 
