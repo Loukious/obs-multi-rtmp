@@ -175,6 +175,50 @@ static void CheckDesktopOutput(QApplication &app, bool hevc, const QString &outD
         "sdk_version", "model", "Encoder"}, "Desktop onMetaData matches MediaSDK 1.41.2 field order");
 }
 
+// A slow uplink drops video until it recovers instead of disconnecting, like OBS's RTMP output.
+static void CheckSlowUplink(QApplication &app)
+{
+    QTemporaryDir temp;
+    Check(temp.isValid(), "Temporary folder failed");
+    OBSDataAutoRelease settings = obs_data_create();
+    obs_data_set_string(settings, "server", temp.path().toUtf8().constData());
+    obs_data_set_string(settings, "key", "slow-uplink.flv");
+    OBSServiceAutoRelease service = obs_service_create("mobile_test_service", "slow uplink", settings, nullptr);
+    OBSEncoder video = obs_video_encoder_create("mobile_test_h264", "slow video", nullptr, nullptr);
+    OBSEncoder audio = obs_audio_encoder_create("mobile_test_aac", "slow audio", nullptr, 0, nullptr);
+    obs_encoder_set_video(video, obs_get_video());
+    obs_encoder_set_audio(audio, obs_get_audio());
+    OBSOutputAutoRelease output = obs_output_create(TikTokDesktopHevcOutputId, "slow uplink test", nullptr, nullptr);
+    obs_output_set_video_encoder(output, video);
+    obs_output_set_audio_encoder(output, audio, 0);
+    obs_output_set_service(output, service);
+    obs_output_set_reconnect_settings(output, 0, 0);
+    const auto pump = [&](int ms, const auto &done) {
+        QElapsedTimer timer; timer.start();
+        while (!done() && timer.elapsed() < ms) { app.processEvents(); QThread::msleep(10); }
+        return done();
+    };
+    Check(obs_output_start(output), "Slow-uplink output should start");
+    Check(pump(5000, [&] { return obs_output_get_total_bytes(output) >= 160; }), "Slow-uplink output did not start muxing");
+    // About 20 sends per second cannot keep up with 30 fps video plus 47 audio packets per second.
+    TikTokRtmpTestSendDelayMs = 50;
+    Check(pump(15000, [&] { return obs_output_get_frames_dropped(output) > 0; }),
+        "A congested uplink should drop video frames");
+    Check(obs_output_active(output), "A congested uplink must not disconnect while data still flows");
+    TikTokRtmpTestSendDelayMs = 0;
+    const auto recovered = [&] {
+        const int before = obs_output_get_frames_dropped(output);
+        pump(1500, [] { return false; });
+        return obs_output_get_frames_dropped(output) == before;
+    };
+    Check(pump(15000, recovered), "Video should resume once the uplink recovers");
+    const auto bytes = obs_output_get_total_bytes(output);
+    Check(pump(3000, [&] { return obs_output_get_total_bytes(output) > bytes; }) && obs_output_active(output),
+        "The same connection keeps streaming after recovery");
+    obs_output_stop(output);
+    Check(pump(7000, [&] { return !obs_output_active(output); }), "Slow-uplink output did not stop");
+}
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
@@ -294,6 +338,7 @@ int main(int argc, char **argv)
         const QString outDir = argc > 2 ? QString::fromLocal8Bit(argv[2]) : QString();
         CheckDesktopOutput(app, false, outDir);
         CheckDesktopOutput(app, true, outDir);
+        CheckSlowUplink(app);
         obs_shutdown();
         std::cout << "Mobile output metadata, media packets, stop and restart passed\n";
         return 0;

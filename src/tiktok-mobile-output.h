@@ -9,3 +9,9 @@ inline constexpr const char *TikTokMetadataModelSetting = "tiktok_meta_model";
 inline constexpr const char *TikTokMetadataOsVersionSetting = "tiktok_meta_os_version";
 
 void RegisterTikTokRtmpOutputs();
+
+#ifdef TIKTOK_RTMP_TESTING
+#include <atomic>
+// Test builds only: delay every network send chunk to simulate a slow uplink.
+extern std::atomic<int> TikTokRtmpTestSendDelayMs;
+#endif

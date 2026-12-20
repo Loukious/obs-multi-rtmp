@@ -33,12 +33,24 @@ extern "C" {
 #include <deque>
 #include <iterator>
 #include <mutex>
+#include <functional>
 #include <new>
 #include <string>
 #include <thread>
 
+#ifdef TIKTOK_RTMP_TESTING
+std::atomic<int> TikTokRtmpTestSendDelayMs{0};
+#endif
+
 namespace {
 constexpr size_t MaxQueuedBytes = 32 * 1024 * 1024;
+// Like OBS's RTMP output, a slow uplink costs frames rather than the connection:
+// once this much video is waiting, video is dropped until the next keyframe.
+constexpr int64_t DropThresholdUs = 2000000;
+// The connection is only abandoned when no data at all is accepted for this long.
+constexpr int64_t StallTimeoutMs = 20000;
+constexpr int64_t ConnectTimeoutMs = 10000;
+constexpr int SendChunkSize = 16 * 1024;
 using Clock = std::chrono::steady_clock;
 
 struct Packet {
@@ -46,6 +58,7 @@ struct Packet {
     int64_t pts, dts;
     AVRational timebase;
     bool video, keyframe;
+    int64_t dtsUs;
 };
 
 struct AmfProp {
@@ -77,6 +90,8 @@ static bool IsHardwareVideoEncoder(obs_encoder_t *encoder)
 // HEVC packets to legacy codec ID 12 when needed.
 struct TikTokFlvFilter {
     AVIOContext *network = nullptr;
+    // Called whenever a chunk has been accepted by the network.
+    std::function<void()> progress;
     bool rewriteHevc = false;
     std::vector<AmfProp> metadataProps;
     std::vector<uint8_t> buffer;
@@ -84,8 +99,16 @@ struct TikTokFlvFilter {
 
     int Send(const uint8_t *data, int size)
     {
-        avio_write(network, data, size);
-        avio_flush(network);
+        // Chunked so a slow but moving uplink keeps extending the stall timer.
+        for (int offset = 0; offset < size && network->error >= 0; offset += SendChunkSize) {
+#ifdef TIKTOK_RTMP_TESTING
+            if (const int delay = TikTokRtmpTestSendDelayMs.load())
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+#endif
+            avio_write(network, data + offset, std::min(SendChunkSize, size - offset));
+            avio_flush(network);
+            if (network->error >= 0 && progress) progress();
+        }
         return network->error;
     }
 
@@ -217,8 +240,12 @@ struct TikTokRtmpOutput {
     std::deque<Packet> queue;
     size_t queuedBytes = 0;
     bool gotVideo = false;
-    std::atomic_bool stop{false}, failed{false};
+    std::atomic_bool stop{false}, failed{false}, stalled{false}, overflowed{false};
     std::atomic<int64_t> ioDeadline{0};
+    // Congestion handling (guarded by packetMutex) and OBS's dropped-frame counter.
+    bool dropping = false;
+    int episodeDrops = 0;
+    std::atomic<int> droppedFrames{0};
     std::atomic<uint64_t> totalBytes{0};
     int64_t baseDtsUs = 0;
 
@@ -240,12 +267,15 @@ struct TikTokRtmpOutput {
         auto &s = *static_cast<TikTokRtmpOutput *>(opaque);
         const auto deadline = s.ioDeadline.load();
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
-        return s.stop || s.failed || (deadline && now >= deadline);
+        if (deadline && now >= deadline) s.stalled = true;
+        return s.stop || s.failed || s.stalled;
     }
 
-    void Deadline()
+    // Abort network I/O that makes no progress for this long; data accepted by the
+    // network pushes the deadline out again (see TikTokFlvFilter::progress).
+    void Deadline(int64_t ms = StallTimeoutMs)
     {
-        ioDeadline = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count() + 10000;
+        ioDeadline = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count() + ms;
     }
 
     bool AddStream(AVFormatContext *format, obs_encoder_t *encoder, bool video)
@@ -414,7 +444,7 @@ struct TikTokRtmpOutput {
             format->flags |= AVFMT_FLAG_FLUSH_PACKETS | AVFMT_FLAG_BITEXACT;
             if (status >= 0) {
                 failure = "Could not open the TikTok RTMP connection.";
-                Deadline();
+                Deadline(ConnectTimeoutMs);
                 AVDictionary *options = nullptr;
                 status = av_dict_set(&options, "rw_timeout", "5000000", 0);
                 if (status >= 0 && url.rfind("rtmps://", 0) == 0)
@@ -426,6 +456,7 @@ struct TikTokRtmpOutput {
                         AVIO_FLAG_WRITE, &format->interrupt_callback, &options);
                 av_dict_free(&options);
                 if (status >= 0) {
+                    flvFilter.progress = [this] { if (ioDeadline.load()) Deadline(); };
                     constexpr int bufferSize = 32 * 1024;
                     auto *buffer = static_cast<uint8_t *>(av_malloc(bufferSize));
                     if (buffer) format->pb = avio_alloc_context(buffer, bufferSize, 1, &flvFilter, nullptr, TikTokFlvFilter::Write, nullptr);
@@ -501,19 +532,30 @@ struct TikTokRtmpOutput {
             }
         }
         if (status >= 0 && failed) failure = "TikTok RTMP stopped receiving valid encoder packets.";
+        if (stalled) failure = "The TikTok RTMP connection stalled: no data was accepted for 20 seconds.";
+        else if (overflowed) failure = "The TikTok RTMP send backlog exceeded 32 MB.";
+        size_t backlogBytes = 0;
+        double backlogSeconds = 0;
+        {
+            std::lock_guard lock(packetMutex);
+            backlogBytes = queuedBytes;
+            if (queue.size() > 1) backlogSeconds = (queue.back().dtsUs - queue.front().dtsUs) / 1e6;
+        }
         if (status < 0 || !capturing) failed = true;
         if (format) {
-            if (header && !stop && !failed && status >= 0) { Deadline(); av_write_trailer(format); }
+            if (header && !stop && !failed && status >= 0) { Deadline(ConnectTimeoutMs); av_write_trailer(format); }
             if (format->pb) {
                 av_freep(&format->pb->buffer);
                 avio_context_free(&format->pb);
             }
-            if (flvFilter.network) { Deadline(); avio_closep(&flvFilter.network); }
+            flvFilter.progress = nullptr;
+            if (flvFilter.network) { stalled = false; Deadline(ConnectTimeoutMs); avio_closep(&flvFilter.network); }
             avformat_free_context(format);
         }
         if (stop) return;
         // Do not log URLs, stream keys, or signed metadata.
-        blog(LOG_WARNING, "[obs-multi-rtmp] %s (status %d)", failure, status);
+        blog(LOG_WARNING, "[obs-multi-rtmp] %s (status %d, backlog %.1f s / %zu KB, %d frames dropped)",
+            failure, status, backlogSeconds, backlogBytes / 1024, droppedFrames.load());
         obs_output_set_last_error(output, failure);
         // Finish the worker before asking OBS to reconnect. Its reconnect thread
         // can call Start synchronously; signalling from the worker would let
@@ -551,7 +593,8 @@ struct TikTokRtmpOutput {
         if (url.back() != '/') url += '/';
         url += key;
         { std::lock_guard lock(packetMutex); queue.clear(); queuedBytes = 0; gotVideo = false; }
-        stop = false; failed = false; totalBytes = 0; ioDeadline = 0;
+        stop = false; failed = false; stalled = false; overflowed = false; totalBytes = 0; ioDeadline = 0;
+        { std::lock_guard lock(packetMutex); dropping = false; episodeDrops = 0; }
         worker = std::thread([this, url = std::move(url), startup = std::move(startup), deviceMeta = std::move(deviceMeta), runGeneration = ++generation] {
             Run(url, startup, deviceMeta, runGeneration);
         });
@@ -579,13 +622,35 @@ struct TikTokRtmpOutput {
             if (!video || !packet->keyframe) return;
             gotVideo = true; baseDtsUs = packet->dts_usec;
         }
-        if (packet->timebase_den <= 0 || packet->size > INT_MAX ||
-            packet->size > MaxQueuedBytes - queuedBytes) { failed = true; wake.notify_all(); return; }
+        if (packet->timebase_den <= 0 || packet->size > INT_MAX) { failed = true; wake.notify_all(); return; }
+        if (packet->size > MaxQueuedBytes - queuedBytes) { overflowed = true; failed = true; wake.notify_all(); return; }
         if (packet->dts_usec < baseDtsUs) return;
+        if (video) {
+            // A slow uplink drops video until the next keyframe, as OBS's RTMP output does;
+            // audio keeps flowing. Dropping resumes only on a keyframe so the decoder never
+            // receives a frame whose references were dropped.
+            const int64_t backlogUs = queue.empty() ? 0 : packet->dts_usec - queue.front().dtsUs;
+            if (!dropping && backlogUs > DropThresholdUs) {
+                dropping = true;
+                episodeDrops = 0;
+                blog(LOG_WARNING, "[obs-multi-rtmp] '%s' TikTok uplink congested (%.1f s queued): dropping video until it recovers.",
+                    obs_output_get_name(output), backlogUs / 1e6);
+            }
+            if (dropping) {
+                if (!packet->keyframe || backlogUs > DropThresholdUs) {
+                    ++episodeDrops;
+                    ++droppedFrames;
+                    return;
+                }
+                dropping = false;
+                blog(LOG_INFO, "[obs-multi-rtmp] '%s' TikTok uplink recovered after %d dropped video frames.",
+                    obs_output_get_name(output), episodeDrops);
+            }
+        }
         // OBS timestamps already count numerator ticks, and audio packets can
         // have a zero timebase numerator. Match OBS's own FLV muxer.
         queue.push_back({{packet->data, packet->data + packet->size}, packet->pts, packet->dts,
-            {1, packet->timebase_den}, video, packet->keyframe});
+            {1, packet->timebase_den}, video, packet->keyframe, packet->dts_usec});
         queuedBytes += packet->size;
         wake.notify_one();
     }
@@ -605,6 +670,7 @@ void RegisterTikTokRtmpOutputs()
     info.stop = [](void *data, uint64_t) { static_cast<TikTokRtmpOutput *>(data)->Stop(); };
     info.encoded_packet = [](void *data, encoder_packet *packet) { static_cast<TikTokRtmpOutput *>(data)->Push(packet); };
     info.get_total_bytes = [](void *data) { return static_cast<TikTokRtmpOutput *>(data)->totalBytes.load(); };
+    info.get_dropped_frames = [](void *data) { return static_cast<TikTokRtmpOutput *>(data)->droppedFrames.load(); };
     info.encoded_video_codecs = "h264;hevc";
     info.encoded_audio_codecs = "aac";
     info.protocols = "RTMP;RTMPS";
