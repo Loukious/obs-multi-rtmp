@@ -135,13 +135,13 @@ bool DualOutputSession::Start(const OutputTargetConfig& config, std::function<vo
         f.audio = config.dualLayout.sameAudio ? shared : MakeAudio(LayoutAudio(config.dualLayout, portrait), name + "-audio");
         if (!f.video || !f.audio) { s.error = obs_module_text("Dual.Error.Encoder"); Finish(); return false; }
         OBSDataAutoRelease outputSettings = obs_data_create_from_json(config.outputParam.is_object() ? config.outputParam.dump().c_str() : "{}");
-        const auto *codec = obs_encoder_get_codec(f.video);
         const char *outputId = "rtmp_output";
         if (config.tiktokClient != "pc") outputId = TikTokMobileOutputId;
 #ifndef TIKTOK_NATIVE_TESTING
         else outputId = TikTokDesktopHevcOutputId;
 #else
-        else if (codec && strcmp(codec, "hevc") == 0) outputId = TikTokDesktopHevcOutputId;
+        else if (const auto *codec = obs_encoder_get_codec(f.video); codec && strcmp(codec, "hevc") == 0)
+            outputId = TikTokDesktopHevcOutputId;
 #endif
         f.output = obs_output_create(outputId, name.c_str(), outputSettings, nullptr);
         OBSDataAutoRelease serviceSettings = obs_data_create();
