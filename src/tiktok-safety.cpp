@@ -1,4 +1,5 @@
 #include "tiktok-safety.h"
+#include "tiktok-native/hosted_signing_service.hpp"
 #include "tiktok-native/live_client.hpp"
 #include "tiktok-native/request_cancellation.hpp"
 #include "tiktok-native/domain_routing.hpp"
@@ -26,6 +27,7 @@ namespace {
 QSet<QDialog*> windows;
 QSet<TikTokSafetyMonitor*> monitors;
 QSet<TikTokSafetyMonitor*> finishingMonitors;
+QHash<QString, TikTokSafetyContext> liveContexts;
 QSet<QString> submitted;
 QSet<QString> inFlight;
 QString Receipt(const TikTokAppealState& state)
@@ -201,7 +203,10 @@ public:
 TikTokSafetyContext MakeTikTokSafetyContext(const OutputTargetConfig& config)
 {
     TikTokSafetyContext context; context.cookiePath = QString::fromStdString(config.cookieFilePath); context.label = QString::fromStdString(config.name);
-    auto& account = context.account; account.rapidapi_key = QString::fromStdString(config.rapidApiKey); account.mobile = config.tiktokClient == "mobile";
+    auto& account = context.account; account.rapidapi_key = QString::fromStdString(config.rapidApiKey);
+    account.signer_api_url = HostedSigningServiceConfig::resolve_url(QString::fromStdString(config.signerApiUrl)).toString();
+    account.signer_api_key_header = QString::fromStdString(config.signerApiKeyHeader).trimmed();
+    account.mobile = config.tiktokClient == "mobile";
     const auto profiles = QJsonDocument::fromJson(QByteArray::fromStdString(config.tiktokDeviceProfiles.dump())).object();
     account.device_profile = profiles.value(QString::fromStdString(config.tiktokClient)).toObject(); context.pcProfile = profiles.value("pc").toObject();
     account.device_id = account.device_profile.value("device_id").toString(); account.install_id = account.device_profile.value("install_id").toString();
@@ -227,8 +232,31 @@ void OpenTikTokSafety(const OutputTargetConfig& config, QWidget* parent)
     dialog->raise();
     dialog->activateWindow();
 }
+void RegisterLiveTikTokSafetyContext(const QString& roomId, TikTokSafetyContext context)
+{
+    if (!roomId.isEmpty()) liveContexts.insert(roomId, std::move(context));
+}
+void UnregisterLiveTikTokSafetyContext(const QString& roomId)
+{
+    liveContexts.remove(roomId);
+}
+bool HasLiveTikTokSafetyContext()
+{
+    return !liveContexts.isEmpty();
+}
+bool OpenLiveTikTokSafety(const QString& roomId, QWidget* parent)
+{
+    auto found = roomId.isEmpty() ? liveContexts.constBegin() : liveContexts.constFind(roomId);
+    if (found == liveContexts.constEnd()) found = liveContexts.constBegin();
+    if (found == liveContexts.constEnd()) return false;
+    auto dialog = ShowTikTokSafety(found.value(), {}, {}, parent);
+    dialog->raise();
+    dialog->activateWindow();
+    return true;
+}
 void ShutdownTikTokSafety()
 {
+    liveContexts.clear();
     for (auto monitor : monitors.values()) monitor->Stop();
     for (auto monitor : finishingMonitors.values()) delete monitor;
     for (auto window : windows.values()) delete window;

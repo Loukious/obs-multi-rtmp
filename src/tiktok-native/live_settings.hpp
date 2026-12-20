@@ -15,7 +15,7 @@ inline QList<QPair<QString, QString>> tiktok_live_settings_fields(const TikTokLi
         {"open_commercial_content_toggle", own || third ? "true" : "false"},
         {"commercial_content_promote_myself", own ? "true" : "false"},
         {"commercial_content_promote_third_party", third ? "true" : "false"}};
-    if (third || mobile) fields.append(QPair<QString, QString>{"ecom_bc_toggle", third ? "5" : "0"});
+    if (third || mobile) fields.append(QPair<QString, QString>{"ecom_bc_toggle", third ? "5" : own ? "4" : "3"});
     return fields;
 }
 

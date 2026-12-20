@@ -1,83 +1,11 @@
 #include "live_chat.hpp"
+#include "protobuf.hpp"
 #include <array>
 #include <optional>
 #include <zlib.h>
 
 namespace {
-struct Field {
-    quint64 number, integer = 0;
-    QByteArrayView bytes;
-};
-
-std::optional<quint64> ReadVarint(QByteArrayView data, qsizetype& pos)
-{
-    quint64 value = 0;
-    for (unsigned shift = 0; shift <= 63 && pos < data.size(); shift += 7) {
-        const auto byte = static_cast<unsigned char>(data[pos++]);
-        if (shift == 63 && byte > 1)
-            return {};
-        value |= quint64(byte & 127) << shift;
-        if (!(byte & 128))
-            return value;
-    }
-    return {};
-}
-
-class Message {
-public:
-    QList<Field> fields;
-
-    static std::optional<Message> Read(QByteArrayView data)
-    {
-        Message message;
-        for (qsizetype pos = 0; pos < data.size();) {
-            const auto tag = ReadVarint(data, pos);
-            if (!tag || (*tag >> 3) == 0 || (*tag >> 3) > 0x1fffffff || message.fields.size() >= 16384)
-                return {};
-            Field field{*tag >> 3};
-            switch (*tag & 7) {
-            case 0: {
-                const auto integer = ReadVarint(data, pos);
-                if (!integer) return {};
-                field.integer = *integer;
-                message.fields.push_back(field);
-                break;
-            }
-            case 2: {
-                const auto length = ReadVarint(data, pos);
-                if (!length || *length > quint64(data.size() - pos)) return {};
-                field.bytes = data.sliced(pos, qsizetype(*length));
-                pos += qsizetype(*length);
-                message.fields.push_back(field);
-                break;
-            }
-            case 1:
-            case 5: {
-                const qsizetype length = (*tag & 7) == 1 ? 8 : 4;
-                if (length > data.size() - pos) return {};
-                pos += length;
-                break;
-            }
-            default:
-                return {};
-            }
-        }
-        return message;
-    }
-
-    Field Get(quint64 number) const
-    {
-        for (auto it = fields.crbegin(); it != fields.crend(); ++it)
-            if (it->number == number) return *it;
-        return {};
-    }
-
-    QString Text(quint64 number, qsizetype limit) const
-    {
-        const auto bytes = Get(number).bytes;
-        return QString::fromUtf8(bytes.first(qMin(limit, bytes.size())));
-    }
-};
+using tiktok_protobuf::Message;
 
 QString Id(quint64 number)
 {
@@ -125,15 +53,24 @@ std::optional<TikTokChatMessage> DecodeEvent(QByteArrayView data)
     if (!envelope) return {};
     const auto method = envelope->Get(1).bytes;
     const bool gift = method == "GiftMessage" || method == "WebcastGiftMessage";
-    if (!gift && method != "ChatMessage" && method != "WebcastChatMessage") return {};
+    const bool like = method == "LikeMessage" || method == "WebcastLikeMessage";
+    const bool join = method == "MemberMessage" || method == "WebcastMemberMessage";
+    if (!gift && !like && !join && method != "ChatMessage" && method != "WebcastChatMessage") return {};
     const auto payload = Message::Read(envelope->Get(2).bytes);
     if (!payload) return {};
+    if (join) {
+        const auto action = payload->Get(10).integer;
+        if (action != 0 && action != 1) return {};
+    }
     const auto common = Message::Read(payload->Get(1).bytes);
-    const auto user = Message::Read(payload->Get(gift ? 7 : 2).bytes);
+    const int userField = gift ? 7 : (like ? 5 : 2);
+    const auto user = Message::Read(payload->Get(userField).bytes);
     if (!common || !user) return {};
 
     TikTokChatMessage event;
     event.gift = gift;
+    event.like = like;
+    event.join = join;
     event.id = Id(envelope->Get(3).integer);
     if (event.id.isEmpty()) event.id = Id(common->Get(2).integer);
     event.room = Id(common->Get(3).integer);
@@ -143,6 +80,17 @@ std::optional<TikTokChatMessage> DecodeEvent(QByteArrayView data)
     if (event.name.isEmpty()) event.name = user->Text(38, 400);
     const auto userId = Id(user->Get(1).integer);
     if (event.name.isEmpty()) event.name = userId;
+    if (join) {
+        if (event.name.isEmpty()) return {};
+        return event;
+    }
+    if (like) {
+        event.likeCount = std::max<quint64>(1, payload->Get(2).integer);
+        event.text = event.likeCount > 1
+            ? QStringLiteral("×%1").arg(event.likeCount)
+            : QString();
+        return event;
+    }
     if (!gift) {
         event.text = payload->Text(3, 4096);
         if (event.text.isEmpty()) return {};

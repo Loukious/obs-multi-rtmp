@@ -21,6 +21,7 @@ struct SignedSeiConfig {
 	QString device_id;
 	QString room_id;
 	bool mobile = false;
+	bool ios = false;
 
 	[[nodiscard]] bool complete() const;
 };
@@ -51,6 +52,7 @@ private:
 
 	std::vector<PayloadKind> due_payloads(qint64 stream_timestamp_ms);
 	std::optional<QPair<qint64, FrameSignResult>> signature_near(qint64 timestamp_seconds) const;
+	std::optional<QPair<qint64, FrameSignResult>> latest_signature(qint64 now_seconds) const;
 	bool ensure_signature(qint64 wall_clock_ms, QString *error);
 	bool refresh_signature_if_due(qint64 stream_timestamp_ms, qint64 wall_clock_ms, QString *error);
 	[[nodiscard]] qint64 next_index();

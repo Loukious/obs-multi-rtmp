@@ -198,7 +198,7 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
             Check(form.queryItemValue("open_commercial_content_toggle") == (own || third ? "true" : "false") &&
                 form.queryItemValue("commercial_content_promote_myself") == (own ? "true" : "false") &&
                 form.queryItemValue("commercial_content_promote_third_party") == (third ? "true" : "false"), "Disclosure booleans match the original app's four choices");
-            Check(third ? form.queryItemValue("ecom_bc_toggle") == "5" : mobile ? form.queryItemValue("ecom_bc_toggle") == "0" :
+            Check(third ? form.queryItemValue("ecom_bc_toggle") == "5" : mobile ? form.queryItemValue("ecom_bc_toggle") == (own ? "4" : "3") :
                 !form.hasQueryItem("ecom_bc_toggle"), "Ecommerce field follows client-specific off/own/third-party rules");
             Check(form.queryItemValue("title", QUrl::FullyDecoded) == "LIVE + music & café", "title form encoding preserves plus, ampersand and Unicode");
             Check(query.queryItemValue("aid") == (mobile ? "1233" : "8311"), "client query aid");
@@ -426,7 +426,7 @@ void IOSFixtures()
     account.mobile = true; account.device_profile = ios; account.device_id = "201"; account.install_id = "202"; account.rapidapi_key = "fixture";
     account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n";
     QUrlQuery query; for (const auto &item : mobile_request_params(account, "tw")) query.addQueryItem(item.first, item.second);
-    Check(query.queryItemValue("version_code") == "460500" && query.queryItemValue("channel") == "TestFlight_online" && query.queryItemValue("priority_region") == "tw", "iOS LIVE query uses native version, channel, and region");
+    Check(query.queryItemValue("version_code") == "460500" && query.queryItemValue("channel") == "App Store" && query.queryItemValue("priority_region") == "tw", "iOS LIVE query uses native version, channel, and region");
     Check(query.allQueryItemValues("webcast_sdk_version") == QStringList{"4560"}, "iPhone LIVE uses the SDK build from the iOS bundle");
     const auto sdkVersion = [](const QJsonObject& profile) {
         TikTokStudioAccountCredentials login;
@@ -487,6 +487,10 @@ void MobileFrameInputFixtures()
     FrameSignInput android; android.mobile = true; android.aid = "1233";
     android.uid = "1"; android.device_id = "2"; android.room_id = "3";
     QJsonObject sent;
+    const auto payloadOf = [&] {
+        const auto value = sent.value("payload");
+        return value.isString() ? QJsonDocument::fromJson(value.toString().toUtf8()).object() : value.toObject();
+    };
     bool fail = false;
     int calls = 0;
     tiktok_http_fixture = [&](const QByteArray&, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) {
@@ -495,34 +499,36 @@ void MobileFrameInputFixtures()
         sent = QJsonDocument::fromJson(body).object();
         if (fail) return TikTokHttpFixtureResponse{503, "{}"};
         return TikTokHttpFixtureResponse{200, Json({{"signResult", QJsonObject{
-            {"frametype", sent.value("payload").toObject().value("frametype")}, {"lid", "1877999593"},
+            {"frametype", sent.contains("mode") ? QJsonValue(QString::number(sent.value("mode").toInt())) : payloadOf().value("frametype")}, {"lid", "1877999593"},
             {"signinfo", "fixture"}, {"signvalue", "fixture"}, {"signversion", "2.0"}}}})};
     };
     auto batch = FrameSignClient::fetch_batch(service, android, 1700000000, 300, 1, nullptr, 1700000000123);
-    auto payload = sent.value("payload").toObject();
+    auto payload = payloadOf();
+    Check(sent.value("payload").toString() == R"({"aid":"1233","uid":"1","did":"2","roomid":"3","timestamp":"1700000000123","index":"1"})" &&
+        sent.value("mode").toInt() == 2, "Android sends its exact LinkedHashMap plaintext with a separate mode");
     Check(batch.valid() && payload.value("timestamp") == "1700000000123" && payload.value("index") == "1",
         "Android signs exact Unix milliseconds and initial SDK index 1");
     Check(batch.first_timestamp() == 1700000000, "Mobile cache slots stay in seconds despite Android's signed millisecond field");
     auto copy = android;
     FrameSignClient::fetch_batch(service, copy, 1700000030, 300, 1, nullptr, 1700000030456);
-    payload = sent.value("payload").toObject();
+    payload = payloadOf();
     Check(payload.value("timestamp") == "1700000030456" && payload.value("index") == "2", "Copies of a room's signing input share its request counter");
     fail = true;
     Check(!FrameSignClient::fetch_batch(service, android, 1700000060).valid(), "Signer failures remain errors");
-    Check(sent.value("payload").toObject().value("index") == "3", "Failed signing attempts consume their mobile index");
+    Check(payloadOf().value("index") == "3", "Failed signing attempts consume their mobile index");
     fail = false;
     FrameSignClient::fetch_batch(service, android, 1700000090);
-    Check(sent.value("payload").toObject().value("index") == "4", "Retries cannot reuse a previously submitted index");
+    Check(payloadOf().value("index") == "4", "Retries cannot reuse a previously submitted index");
     FrameSignInput fresh; fresh.mobile = true;
     FrameSignClient::fetch_batch(service, fresh, 1700000000);
-    Check(sent.value("payload").toObject().value("index") == "1", "A new room starts with its own SDK counter");
+    Check(payloadOf().value("index") == "1", "A new room starts with its own SDK counter");
     FrameSignInput ios; ios.mobile = true; ios.mobile_implementation = "ios";
     const QList<QPair<qint64, QString>> cases{{1700000000123, "1700000000"}, {1700000000789, "1700000001"},
         {1700000000500, "1700000000"}, {1700000001500, "1700000002"}};
     int index = 0;
     for (const auto& [ms, expected] : cases) {
         FrameSignClient::fetch_batch(service, ios, ms / 1000, 300, 1, nullptr, ms);
-        payload = sent.value("payload").toObject();
+        payload = payloadOf();
         Check(sent.value("implementation") == "ios" && payload.value("timestamp") == expected &&
             payload.value("index") == QString::number(++index), "iOS retains rounded Unix seconds and increments the signed index");
     }
@@ -530,18 +536,84 @@ void MobileFrameInputFixtures()
         const auto counter = input.signed_index->load();
         input.frame_type = "1";
         const auto startup = FrameSignClient::fetch_batch(service, input, 1700000000, 1, 1, nullptr, 1700000000789);
-        const auto payload = sent.value("payload").toObject();
+        const auto payload = payloadOf();
         Check(startup.valid() && startup.signatures.first().frame_type == "1", "Startup requests a separate type-1 signature");
         Check(input.signed_index->load() == counter, "Startup never consumes a periodic signed index");
         Check(input.mobile_implementation == "ios" ? payload.value("index") == "0" : !payload.contains("index"),
             "iOS startup uses index zero; Android startup omits the periodic index");
+        if (input.mobile_implementation == "ios") {
+            const auto raw = sent.value("payload").toString();
+            qsizetype at = 0;
+            bool ordered = raw.startsWith("{\"index\":\"0\"") && raw.endsWith(",\"frametype\":\"1\"}");
+            for (const auto key : {"\"index\":", "\"uid\":", "\"did\":", "\"roomid\":", "\"aid\":", "\"timestamp\":\"1700000001\"", "\"frametype\":"}) {
+                const auto next = raw.indexOf(QLatin1String(key), at);
+                ordered = ordered && next >= at;
+                at = next + 1;
+            }
+            Check(ordered, "iOS startup signs the NSMutableDictionary's JSON key order");
+        }
     }
     FrameSignInput pc; pc.uid = "1"; pc.device_id = "2"; pc.room_id = "3";
     FrameSignClient::fetch_batch(service, pc, 1700000000, 300, 1, nullptr, 1700000000789);
-    const QJsonObject expected{{"aid", "8311"}, {"uid", "1"}, {"did", "2"}, {"roomid", "3"},
-        {"frametype", "2"}, {"timestamp", "1700000000"}};
-    Check(sent.value("payload").toObject() == expected && !sent.contains("implementation"), "Desktop's six-field payload remains unchanged");
+    Check(sent.value("payload").toString() ==
+            R"({"aid":"8311","uid":"1","did":"2","roomid":"3","frametype":"2","timestamp":"1700000000"})" &&
+        !sent.contains("implementation"), "Desktop signs LIVE Studio's JSON.stringify key order");
+    Check(mobile_frame_context({}).value("captured_rule_1008").toBool() &&
+        mobile_frame_context({}).value("metadata_field7").toInt() == 3,
+        "Android frame metadata defaults to the live registry's successful rule-1008 collection");
+    {
+        QJsonObject stale{{"frame_sdk", QJsonObject{{"sdk_version", "v05.03.01-ov-android"}, {"rk_k", 0},
+            {"metadata_field6", 270088}, {"metadata_field7", 4}, {"captured_rule_1008", false}}}};
+        Check(mobile_frame_context(stale).value("metadata_field7").toInt() == 3,
+            "A saved copy of the old fixture default is upgraded to the live registry state");
+    }
     Check(pc.signed_index->load() == 1, "Desktop signing does not consume a mobile counter");
+    {
+        bool legacyServer = false;
+        tiktok_http_fixture = [&](const QByteArray&, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) {
+            ++calls;
+            Check(url.path() == "/framesign/batch", "Android ticks use the batch route");
+            sent = QJsonDocument::fromJson(body).object();
+            QJsonArray items;
+            for (int k = 0; k < sent.value("count").toInt(); ++k) {
+                const auto ms = sent.value("start_timestamp_ms").toInteger() + k * sent.value("step_ms").toInteger();
+                QJsonObject item{{"timestamp", QString::number(ms / 1000)},
+                    {"signResult", QJsonObject{{"frametype", "2"}, {"lid", "1"}, {"signinfo", QString::number(k)},
+                        {"signvalue", "v"}, {"signversion", "2.0"}}}};
+                if (!legacyServer) {
+                    item["timestamp_ms"] = QString::number(ms);
+                    item["index"] = QString::number(sent.value("start_index").toInteger() + k);
+                }
+                items.append(item);
+            }
+            return TikTokHttpFixtureResponse{200, Json({{"success", true}, {"signatures", items}})};
+        };
+        FrameSignInput ticks; ticks.mobile = true; ticks.aid = "1233"; ticks.uid = "1"; ticks.device_id = "2"; ticks.room_id = "3";
+        const auto pre = FrameSignClient::fetch_mobile_ticks(service, ticks, 1700000000789, 30000, 10, 1);
+        Check(sent.value("payload").toString() == R"({"aid":"1233","uid":"1","did":"2","roomid":"3"})" &&
+            sent.value("mode").toInt() == 2 && sent.value("start_index").toInt() == 1 && sent.value("count").toInt() == 10,
+            "Android tick batches send the ordered template, mode and first index");
+        Check(pre.valid() && pre.signatures.size() == 10 && pre.first_timestamp() == 1700000000 &&
+            pre.last_timestamp() == 1700000270 && pre.signatures.value(1700000030).sign_info == "1",
+            "Ten 30-second Android ticks are cached by their Unix second");
+        legacyServer = true;
+        const auto old = FrameSignClient::fetch_mobile_ticks(service, ticks, 1700000300789, 30000, 10, 11);
+        Check(!old.valid() && old.error.contains("Update the signer"),
+            "A signer that ignores tick fields is rejected instead of reusing one index");
+        SignedSeiSession tickSei({"1233", "1", "2", "3", true});
+        tickSei.merge_signatures(pre.signatures);
+        QByteArray out; QString err;
+        const auto idr = QByteArray::fromHex("00000001658899");
+        Check(tickSei.transform_packet(SignedVideoCodec::H264, idr, 0, 720, 1280, 1700000045000, &out, &err) &&
+            out.contains("\"signinfo\":\"1\""), "A pre-signed tick is published only once its time is reached");
+        legacyServer = false;
+        FrameSignInput iosTicks = ticks; iosTicks.mobile_implementation = "ios";
+        const auto iosPre = FrameSignClient::fetch_mobile_ticks(service, iosTicks, 1700000000789, 30000, 10, 1);
+        Check(iosPre.valid() && iosPre.signatures.size() == 10 && !sent.contains("mode") &&
+            sent.value("implementation") == "ios" && sent.value("payload").toString() ==
+                R"({"index":"0","uid":"1","did":"2","roomid":"3","aid":"1233","timestamp":"0","frametype":"2"})",
+            "iOS batches its ticks with NSJSONSerialization's key order as template");
+    }
     const auto before = calls;
     android.signed_index.reset();
     Check(!FrameSignClient::fetch_batch(service, android, 1700000000).valid() && calls == before, "Invalid mobile counter state fails before a signing request");
@@ -569,7 +641,25 @@ void SigningFixtures()
     packet = QByteArray::fromHex("00000001658899");
     QString error;
     Check(sei.transform_packet(SignedVideoCodec::H264, packet, 0, 1080, 1920, 1700000000000, &replacement, &error), "Android packet receives SEI");
-    Check(replacement.contains("2.0") && !replacement.contains("ttls_live_scene"), "Android SEI uses version 2 without Studio marker");
+    Check(replacement.contains("2.0") && replacement.contains("TTLiveSDK_Android") &&
+        !replacement.contains("ttls_live_scene") && !replacement.contains("live_sei_mute_mic") &&
+        !replacement.contains("live_sei_game_moment") && !replacement.contains("capture_window"),
+        "Android SEI uses version 2 and TTLiveSDK_Android without Studio or desktop-only markers");
+    Check(replacement.contains("\"source\":\"TTLiveSDK_Android\",\"ts\":1700000000000}"),
+        "Android SEI carries the reserved ts as a jsoncpp number on the first keyframe");
+    FrameSignResult newer = batch.signatures.first();
+    newer.sign_info = "newer-info";
+    sei.merge_signatures({{1700000020, newer}});
+    Check(sei.transform_packet(SignedVideoCodec::H264, packet, 1000, 1080, 1920, 1700000021000, &replacement, &error) &&
+        replacement.contains("newer-info"), "Android SEI covers the value with the newest signature immediately");
+    Check(!sei.transform_packet(SignedVideoCodec::H264, packet, 200000, 1080, 1920, 1700000200000, &replacement, &error),
+        "Android SEI stops once no signature from the last two periods is available");
+    SignedSeiSession iosSei({"1233", "1", "2", "3", true, true});
+    iosSei.merge_signatures(batch.signatures);
+    Check(iosSei.transform_packet(SignedVideoCodec::H264, packet, 0, 1080, 1920, 1700000000000, &replacement, &error) &&
+        replacement.contains("\"source\":\"TTLiveSDK_IOS\",\"sei_index\":0}"), "iOS SEI appends sei_index last");
+    Check(iosSei.transform_packet(SignedVideoCodec::H264, packet, 2000, 1080, 1920, 1700000002000, &replacement, &error) &&
+        replacement.contains(",\"ts\":1700000002000,\"sei_index\":1}"), "iOS SEI writes ts with %lld before sei_index");
     versionTwo = false;
     Check(!FrameSignClient::fetch_batch(service, input, 1700000000).valid(), "desktop signature rejected for Android");
     Check(!RapidApiRequestSigner::parse_response("{\"message\":\"rate limit\"}", 429).valid(), "rate limit stops request signing");
@@ -1310,15 +1400,54 @@ void ChatFixtures()
         return bytes(1, "WebcastGiftMessage") + bytes(2, fields + bytes(7, user) +
             bytes(15, QByteArray::fromHex("5801") + QByteArray::fromHex("820104526f7365")));
     };
+    const auto like = bytes(1, "WebcastLikeMessage") +
+        bytes(2, bytes(1, common) + QByteArray::fromHex("100f") + bytes(5, user));
+    const auto join = bytes(1, "WebcastMemberMessage") +
+        bytes(2, bytes(1, common) + bytes(2, user) + QByteArray::fromHex("5001"));
     const auto payload = bytes(1, comment) + bytes(1, QByteArray::fromHex("0aff")) +
-        bytes(1, gift(false)) + bytes(1, gift(true)) + bytes(2, "next") + bytes(5, "opaque");
+        bytes(1, gift(false)) + bytes(1, gift(true)) + bytes(1, like) + bytes(1, join) + bytes(2, "next") + bytes(5, "opaque");
     Check(!DecodeTikTokChatBatch(QByteArray::fromHex("0aff")).valid, "Truncated chat response is rejected");
     const auto decoded = DecodeTikTokChatBatch(payload);
-    Check(decoded.valid && decoded.messages.size() == 2 && decoded.cursor == "next" && decoded.internalExt == "opaque",
+    Check(decoded.valid && decoded.messages.size() == 4 && decoded.cursor == "next" && decoded.internalExt == "opaque",
         "Chat returns cursors and ignores malformed events and incomplete gifts");
     Check(decoded.messages[0].name == "Viewer One" && decoded.messages[0].room == "123" &&
         decoded.messages[0].id == "2" && decoded.messages[0].text == "Hello" &&
-        decoded.messages[1].gift && decoded.messages[1].text == "Rose", "Chat parses comments and completed gifts");
+        decoded.messages[1].gift && decoded.messages[1].text == "Rose" &&
+        decoded.messages[2].like && decoded.messages[2].likeCount == 15 && decoded.messages[2].name == "Viewer One" &&
+        decoded.messages[3].join && decoded.messages[3].name == "Viewer One",
+        "Chat parses comments, completed gifts, likes, and joins");
+    {
+        TikTokStudioAccountCredentials catAccount;
+        catAccount.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n";
+        catAccount.rapidapi_key = "fixture";
+        catAccount.device_id = "5";
+        catAccount.install_id = "6";
+        catAccount.live_webcast_host = "webcast.tiktokv.com";
+        QList<QUrlQuery> sentForms;
+        tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders&,
+            const QByteArray& body) -> TikTokHttpFixtureResponse {
+            if (url.path() == "/signatures")
+                return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a"})"};
+            if (url.path() == "/webcast/room/hashtag/set/" && method == "POST") {
+                sentForms.push_back(QUrlQuery(QString::fromUtf8(body)));
+                return {200, R"({"status_code":0,"data":{}})"};
+            }
+            return {404, "{}"};
+        };
+        Check(update_tiktok_live_category(catAccount, "123", "456", "5", "789").isEmpty(),
+            "Updating to Gaming category should succeed");
+        Check(update_tiktok_live_category(catAccount, "123", "456", "10", "").isEmpty(),
+            "Updating to non-gaming category should succeed");
+        tiktok_http_fixture = {};
+        Check(sentForms.size() == 2 &&
+            sentForms[0].queryItemValue("room_id") == "123" &&
+            sentForms[0].queryItemValue("anchor_id") == "456" &&
+            sentForms[0].queryItemValue("hashtag_id") == "0" &&
+            sentForms[0].queryItemValue("game_tag_id") == "789" &&
+            sentForms[1].queryItemValue("hashtag_id") == "10" &&
+            sentForms[1].queryItemValue("game_tag_id") == "0",
+            "Live category update sends LIVE Studio hashtag/set form parameters");
+    }
     const auto gzip = QByteArray::fromHex("1f8b08000000000002ff1362c94bad28d1622e494cf7600400ea088aee0d000000");
     const auto packet = QByteArray::fromHex("102a") + bytes(6, "gzip") + bytes(7, "msg") +
         bytes(5, bytes(1, "im_cursor") + bytes(2, "newer")) + bytes(8, gzip);
@@ -1350,7 +1479,7 @@ void ChatFixtures()
             "Chat fetch sends a signed, read-only request for the selected room and cursor");
         return {200, payload};
     };
-    Check(FetchTikTokChat(account, "123", "previous", "ext").messages.size() == 2 && signs == 1 && reads == 1,
+    Check(FetchTikTokChat(account, "123", "previous", "ext").messages.size() == 4 && signs == 1 && reads == 1,
         "Signed fetch returns the decoded binary response");
     account.live_webcast_host = "example.com";
     Check(!FetchTikTokChat(account, "123", "previous", "ext").valid && signs == 1 && reads == 1,
@@ -1385,7 +1514,7 @@ void ChatFixtures()
         [&](auto status, int) {
             if (status == TikTokChatStatus::Reconnecting && reads >= 2) stop = true;
         });
-    Check(reads == 2 && delivered == 4, "Chat delivers batches even when the response has no socket route");
+    Check(reads == 2 && delivered == 8, "Chat delivers batches even when the response has no socket route");
     tiktok_http_fixture = {};
     std::cout << "PASS: room-scoped signed Studio chat fetch and protobuf comments and gifts\n";
 }

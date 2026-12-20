@@ -74,6 +74,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
   ./src/connection-settings.h
   ./src/connection-settings.cpp
   src/rapidapi-quota-widget.cpp
+  src/chat-overlay-server.cpp
+  src/platform-chat.cpp
   src/tiktok-chat-dock.cpp
   src/tiktok-dock-size.cpp
   src/tiktok-stats-dock.cpp
@@ -140,6 +142,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE ${TIKTOK_NATIVE_SOURCES} src/tiktok
 
 if(WIN32)
   set(TIKTOK_CRYPTO_LIBRARY bcrypt)
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE winmm ws2_32)
 elseif(NOT APPLE)
   find_package(OpenSSL REQUIRED COMPONENTS Crypto)
   set(TIKTOK_CRYPTO_LIBRARY OpenSSL::Crypto)
@@ -219,7 +222,7 @@ if(ENABLE_CONNECTION_TESTS)
       src/edit-widget.cpp src/edit-targets-dialog.cpp src/push-widget.cpp
       src/connection-settings.cpp src/account-info-widget.cpp src/output-config.cpp
       src/streamlabs-category-widget.cpp src/tiktok-topic-widget.cpp src/obs-properties-widget.cpp src/protocols.cpp
-      src/tiktok-live-session.cpp src/tiktok-mobile-output.cpp src/tiktok-chat-dock.cpp
+      src/tiktok-live-session.cpp src/tiktok-mobile-output.cpp src/chat-overlay-server.cpp src/platform-chat.cpp src/tiktok-chat-dock.cpp
       src/tiktok-dock-size.cpp src/tiktok-stats-dock.cpp
       ${TIKTOK_NATIVE_SOURCES})
     target_include_directories(dual-output-test PRIVATE src dep/nlohmann-json ${TIKTOK_AV_INCLUDE_DIR})
@@ -227,8 +230,8 @@ if(ENABLE_CONNECTION_TESTS)
     set_target_properties(dual-output-test PROPERTIES AUTOMOC ON)
     target_compile_definitions(dual-output-test PRIVATE NOMINMAX TIKTOK_NATIVE_TESTING)
     target_link_libraries(dual-output-test PRIVATE Qt6::Widgets qrcodegencpp::qrcodegencpp CURL::libcurl ZLIB::ZLIB OBS::libobs OBS::obs-frontend-api
-      ${TIKTOK_CRYPTO_LIBRARY} ${TIKTOK_avformat_LIBRARY} ${TIKTOK_avcodec_LIBRARY} ${TIKTOK_avutil_LIBRARY})
+      ${TIKTOK_CRYPTO_LIBRARY} ${TIKTOK_avformat_LIBRARY} ${TIKTOK_avcodec_LIBRARY} ${TIKTOK_avutil_LIBRARY} winmm ws2_32)
     add_test(NAME dual-output COMMAND dual-output-test "${CMAKE_CURRENT_SOURCE_DIR}/.deps/obs-studio-32.2.1/libobs/data")
-    set_tests_properties(dual-output PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=minimal" TIMEOUT 150)
+    set_tests_properties(dual-output PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=minimal:enable_fonts" TIMEOUT 150)
   endif()
 endif()

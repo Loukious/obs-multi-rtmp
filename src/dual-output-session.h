@@ -21,6 +21,13 @@ public:
     obs_encoder_t* AudioEncoder(bool portrait) const;
     uint64_t TotalBytes() const;
     int DroppedFrames() const;
+    struct FeedBandwidth {
+        QString label;
+        double kbps = 0.0;
+        int droppedFrames = 0;
+        int totalFrames = 0;
+    };
+    std::vector<FeedBandwidth> FeedBandwidths() const;
 private:
     struct State;
     std::unique_ptr<State> state_;

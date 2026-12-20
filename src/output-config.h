@@ -95,6 +95,8 @@ struct OutputTargetConfig {
     ConnectionMethod connectionMethod = ConnectionMethod::Custom;
     std::string streamlabsAccessToken;
     std::string rapidApiKey;
+    std::string signerApiUrl;
+    std::string signerApiKeyHeader;
     std::string cookieFilePath;
     std::string tiktokClient = "pc";
     nlohmann::json tiktokDeviceProfiles = nlohmann::json::object();

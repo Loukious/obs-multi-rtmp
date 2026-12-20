@@ -243,6 +243,7 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
     clock::time_point last_info_time_;
     uint64_t total_frames_ = 0;
     uint64_t total_bytes_ = 0;
+    double last_kbps_ = 0.0;
     QTimer* timer_ = 0;
 
     obs_output_t* output_ = 0;
@@ -715,6 +716,7 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
             snprintf(strFps, sizeof(strFps), "%d FPS", static_cast<int>(std::round((new_frames - total_frames_) / interval)));
 
             auto bps = (new_bytes - total_bytes_) * 8 / interval;
+            last_kbps_ = bps > 0 ? bps / 1000.0 : 0.0;
             auto strBps = [&]()-> std::string {
                 if (bps > 0)
                 {
@@ -952,8 +954,13 @@ public:
 	        	blog(LOG_ERROR, TAG "Invalid protocol \"%s\", maybe broken config file.", config_->protocol.c_str());
 	        	protocolInfo = GetProtocolInfos()->GetList();
 	        }
-            auto output_id = config_->connectionMethod == ConnectionMethod::TikTokLiveStudio && config_->tiktokClient != "pc"
-                ? TikTokMobileOutputId : protocolInfo->outputId;
+            const char *output_id = protocolInfo->outputId;
+            if (config_->connectionMethod == ConnectionMethod::TikTokLiveStudio) {
+                if (config_->tiktokClient != "pc") output_id = TikTokMobileOutputId;
+#ifndef TIKTOK_NATIVE_TESTING
+                else output_id = TikTokDesktopHevcOutputId;
+#endif
+            }
 
             blog(LOG_DEBUG, "Streaming to output: %s", output_id);
 
@@ -1203,8 +1210,37 @@ public:
     {
         total_frames_ = 0;
         total_bytes_ = 0;
+        last_kbps_ = 0.0;
         last_info_time_ = clock::now();
         SetMsg({});
+    }
+
+    std::vector<StreamBandwidthEntry> GetLiveBandwidth() const override
+    {
+        std::vector<StreamBandwidthEntry> entries;
+        const QString baseName = config_ && !config_->name.empty()
+            ? QString::fromStdString(config_->name)
+            : QString::fromUtf8(obs_module_text("NewTarget"));
+        if (dualSession_ && dualSession_->Running()) {
+            for (const auto& feed : dualSession_->FeedBandwidths()) {
+                entries.push_back({
+                    QStringLiteral("%1 (%2)").arg(baseName, feed.label),
+                    feed.kbps,
+                    feed.droppedFrames,
+                    feed.totalFrames,
+                });
+            }
+            return entries;
+        }
+        if (output_ && obs_output_active(output_)) {
+            entries.push_back({
+                baseName,
+                last_kbps_,
+                obs_output_get_frames_dropped(output_),
+                obs_output_get_total_frames(output_),
+            });
+        }
+        return entries;
     }
 
     bool IsRunning() override

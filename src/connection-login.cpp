@@ -1,6 +1,7 @@
 #include "connection-login.h"
 #include "streamlabs-desktop.h"
 #include "tiktok-native/qr_login.hpp"
+#include "tiktok-native/hosted_signing_service.hpp"
 #include "tiktok-native/live_client.hpp"
 #include "tiktok-native/request_cancellation.hpp"
 #include <obs-module.h>
@@ -140,11 +141,23 @@ public:
 
 bool LoginTikTokWithQr(QWidget* parent, OutputTargetConfig& config)
 {
-    if (QString::fromStdString(config.rapidApiKey).trimmed().isEmpty()) {
+    HostedSigningServiceConfig signer;
+    signer.base_url = HostedSigningServiceConfig::resolve_url(QString::fromStdString(config.signerApiUrl));
+    signer.api_key = QString::fromStdString(config.rapidApiKey).trimmed();
+    signer.api_key_header = QString::fromStdString(config.signerApiKeyHeader).trimmed();
+    if (!signer.url_valid()) {
+        QMessageBox::information(parent, obs_module_text("Login.QrTitle"), obs_module_text("Error.SignerUrl")); return false;
+    }
+    if (!HostedSigningServiceConfig::valid_header_name(signer.api_key_header)) {
+        QMessageBox::information(parent, obs_module_text("Login.QrTitle"), obs_module_text("Error.SignerHeader")); return false;
+    }
+    if (!signer.valid()) {
         QMessageBox::information(parent, obs_module_text("Login.QrTitle"), obs_module_text("Login.NeedKey")); return false;
     }
     TikTokStudioAccountCredentials account;
-    account.rapidapi_key = QString::fromStdString(config.rapidApiKey);
+    account.rapidapi_key = signer.api_key;
+    account.signer_api_url = signer.base_url.toString();
+    account.signer_api_key_header = signer.api_key_header;
     if (config.tiktokDeviceProfiles.is_object() && config.tiktokDeviceProfiles.contains("pc"))
         account.device_profile = QJsonDocument::fromJson(QByteArray::fromStdString(config.tiktokDeviceProfiles["pc"].dump())).object();
     account.device_id = account.device_profile.value("device_id").toString();

@@ -138,7 +138,11 @@ bool DualOutputSession::Start(const OutputTargetConfig& config, std::function<vo
         const auto *codec = obs_encoder_get_codec(f.video);
         const char *outputId = "rtmp_output";
         if (config.tiktokClient != "pc") outputId = TikTokMobileOutputId;
+#ifndef TIKTOK_NATIVE_TESTING
+        else outputId = TikTokDesktopHevcOutputId;
+#else
         else if (codec && strcmp(codec, "hevc") == 0) outputId = TikTokDesktopHevcOutputId;
+#endif
         f.output = obs_output_create(outputId, name.c_str(), outputSettings, nullptr);
         OBSDataAutoRelease serviceSettings = obs_data_create();
         f.service = obs_service_create("rtmp_custom", (name + "-service").c_str(), serviceSettings, nullptr);
@@ -252,6 +256,23 @@ obs_encoder_t* DualOutputSession::VideoEncoder(bool portrait) const { const auto
 obs_encoder_t* DualOutputSession::AudioEncoder(bool portrait) const { const auto& feed = state_->feeds[portrait ? 0 : 1]; return feed ? feed->audio.Get() : nullptr; }
 uint64_t DualOutputSession::TotalBytes() const { uint64_t bytes = 0; for (const auto& feed : state_->feeds) if (feed && feed->output) bytes += obs_output_get_total_bytes(feed->output); return bytes; }
 int DualOutputSession::DroppedFrames() const { int frames = 0; for (const auto& feed : state_->feeds) if (feed && feed->output) frames += obs_output_get_frames_dropped(feed->output); return frames; }
+std::vector<DualOutputSession::FeedBandwidth> DualOutputSession::FeedBandwidths() const
+{
+    std::vector<FeedBandwidth> result;
+    const auto& s = *state_;
+    if (!s.running) return result;
+    for (size_t i = 0; i < s.feeds.size(); ++i) {
+        const auto& f = s.feeds[i];
+        if (!f || !f->output) continue;
+        result.push_back({
+            QString::fromUtf8(obs_module_text(i == 0 ? "Dual.Portrait" : "Dual.Landscape")),
+            f->kbps,
+            obs_output_get_frames_dropped(f->output),
+            obs_output_get_total_frames(f->output),
+        });
+    }
+    return result;
+}
 QString DualOutputSession::Status() const
 {
     const auto& s = *state_;

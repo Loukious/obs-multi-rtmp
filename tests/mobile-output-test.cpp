@@ -15,6 +15,34 @@
 #include <stdexcept>
 
 static void Check(bool ok, const char *why) { if (!ok) throw std::runtime_error(why); }
+
+// Keys of the first FLV script tag's onMetaData ECMA array, in wire order.
+static QStringList MetadataKeys(const QByteArray &flv)
+{
+    QStringList keys;
+    if (flv.size() < 24 || static_cast<uint8_t>(flv[13]) != 18) return keys;
+    const auto u8 = [&](qsizetype i) { return static_cast<uint8_t>(flv[i]); };
+    const qsizetype end = 24 + ((u8(14) << 16) | (u8(15) << 8) | u8(16));
+    qsizetype p = 24;
+    if (end > flv.size() || u8(p) != 2) return {};
+    p += 3 + ((u8(p + 1) << 8) | u8(p + 2));
+    if (p >= end || u8(p) != 8) return {};
+    const auto count = (u8(p + 1) << 24) | (u8(p + 2) << 16) | (u8(p + 3) << 8) | u8(p + 4);
+    p += 5;
+    while (p + 3 <= end && !(u8(p) == 0 && u8(p + 1) == 0 && u8(p + 2) == 9)) {
+        const int len = (u8(p) << 8) | u8(p + 1);
+        keys << QString::fromUtf8(flv.mid(p + 2, len));
+        p += 2 + len;
+        if (p >= end) return {};
+        switch (u8(p)) {
+        case 0: p += 9; break;
+        case 1: p += 2; break;
+        case 2: p += 3 + ((u8(p + 1) << 8) | u8(p + 2)); break;
+        default: return {};
+        }
+    }
+    return keys.size() == count ? keys : QStringList{};
+}
 static const char *Name(void *) { return "Offline mobile fixture"; }
 static void RegisterCodecs()
 {
@@ -83,50 +111,53 @@ static void RegisterCodecs()
     obs_register_service(&service);
 }
 
-static void CheckDesktopHevc(QApplication &app)
+static void CheckDesktopOutput(QApplication &app, bool hevc, const QString &outDir = {})
 {
     QTemporaryDir temp;
     Check(temp.isValid(), "Temporary folder failed");
+    const QString dir = outDir.isEmpty() ? temp.path() : outDir;
+    const QString fileName = hevc ? QStringLiteral("desktop-hevc.flv") : QStringLiteral("desktop-h264.flv");
     OBSDataAutoRelease settings = obs_data_create();
-    obs_data_set_string(settings, "server", temp.path().toUtf8().constData());
-    obs_data_set_string(settings, "key", "desktop.flv");
+    obs_data_set_string(settings, "server", dir.toUtf8().constData());
+    obs_data_set_string(settings, "key", fileName.toUtf8().constData());
     OBSServiceAutoRelease service = obs_service_create("mobile_test_service", "desktop test", settings, nullptr);
-    OBSEncoder video = obs_video_encoder_create("mobile_test_hevc", "desktop video", nullptr, nullptr);
+    OBSEncoder video = obs_video_encoder_create(hevc ? "mobile_test_hevc" : "mobile_test_h264", "desktop video", nullptr, nullptr);
     OBSEncoder audio = obs_audio_encoder_create("mobile_test_aac", "desktop audio", nullptr, 0, nullptr);
     obs_encoder_set_video(video, obs_get_video());
     obs_encoder_set_audio(audio, obs_get_audio());
-    OBSOutputAutoRelease output = obs_output_create(TikTokDesktopHevcOutputId, "desktop HEVC test", nullptr, nullptr);
-    Check(bool(output), "Create the desktop HEVC output");
+    OBSOutputAutoRelease output = obs_output_create(TikTokDesktopHevcOutputId, hevc ? "desktop HEVC test" : "desktop H264 test", nullptr, nullptr);
+    Check(bool(output), "Create the desktop output");
     obs_output_set_video_encoder(output, video);
     obs_output_set_audio_encoder(output, audio, 0);
     obs_output_set_service(output, service);
     obs_output_set_reconnect_settings(output, 0, 0);
-    Check(obs_output_start(output), "Desktop HEVC should start without mobile startup metadata");
+    Check(obs_output_start(output), "Desktop output should start without mobile startup metadata");
     QElapsedTimer timer;
     timer.start();
     while (obs_output_get_total_bytes(output) < 160 && timer.elapsed() < 5000) {
         app.processEvents();
         QThread::msleep(10);
     }
-    Check(obs_output_get_total_bytes(output) >= 160, "Desktop HEVC output did not mux media");
+    Check(obs_output_get_total_bytes(output) >= 160, "Desktop output did not mux media");
     obs_output_stop(output);
     while (obs_output_active(output) && timer.elapsed() < 7000) {
         app.processEvents();
         QThread::msleep(10);
     }
-    Check(!obs_output_active(output), "Desktop HEVC output did not stop");
-    QFile file(temp.filePath("desktop.flv"));
-    Check(file.open(QIODevice::ReadOnly), "Desktop HEVC FLV fixture not written");
+    Check(!obs_output_active(output), "Desktop output did not stop");
+    QFile file(dir + '/' + fileName);
+    Check(file.open(QIODevice::ReadOnly), "Desktop FLV fixture not written");
     const auto bytes = file.readAll();
     Check(bytes.startsWith("FLV"), "Invalid desktop FLV output");
     bool sawSequenceHeader = false, sawVideoFrame = false;
+    const uint8_t expectedCodecId = hevc ? 12 : 7;
     for (qsizetype pos = 13; pos + 15 <= bytes.size();) {
         const auto at = [&](qsizetype offset) { return static_cast<uint8_t>(bytes[pos + offset]); };
         const int size = (at(1) << 16) | (at(2) << 8) | at(3);
         Check(pos + 15 + size <= bytes.size(), "Incomplete desktop FLV tag");
         if (at(0) == 9) {
-            Check(size > 5 && (at(11) & 0x8f) == 12, "Expected a legacy HEVC video tag");
-            sawSequenceHeader |= at(12) == 0 && at(16) == 1; // HEVCDecoderConfigurationRecord version.
+            Check(size > 5 && (at(11) & 0x8f) == expectedCodecId, "Expected matching desktop video codec ID");
+            sawSequenceHeader |= at(12) == 0 && at(16) == 1;
             sawVideoFrame |= at(12) == 1;
         }
         const uint32_t previousTagSize = (uint32_t(at(11 + size)) << 24) |
@@ -134,8 +165,14 @@ static void CheckDesktopHevc(QApplication &app)
         Check(previousTagSize == static_cast<uint32_t>(11 + size), "Invalid desktop FLV previous tag size");
         pos += 15 + size;
     }
-    Check(sawSequenceHeader && sawVideoFrame, "Missing HEVC configuration or media");
-    Check(!bytes.contains("signResult"), "Desktop HEVC FLV should have no mobile startup metadata");
+    Check(sawSequenceHeader && sawVideoFrame, "Missing desktop video configuration or media");
+    Check(!bytes.contains("signResult"), "Desktop FLV should have no mobile startup metadata");
+    Check(!bytes.contains("Lavf") && !bytes.contains("filesize") && !bytes.contains("os_version"),
+        "Desktop FLV should carry no FFmpeg-only or 1.40.2-only metadata");
+    Check(MetadataKeys(bytes) == QStringList{"duration", "fileSize", "width", "height", "framerate", "videodatarate",
+        "interval", "videocodecid", "platform", "audiodatarate", "audiosamplerate", "stereo", "min_bitrate",
+        "max_bitrate", "default_bitrate", "is_hardware_encode", "audiosamplesize", "audiocodecid", "audiochannels",
+        "sdk_version", "model", "Encoder"}, "Desktop onMetaData matches MediaSDK 1.41.2 field order");
 }
 
 int main(int argc, char **argv)
@@ -161,6 +198,9 @@ int main(int argc, char **argv)
             OBSDataAutoRelease settings = obs_data_create();
             const QByteArray startup = R"({"frametype":"1","lid":"1","signinfo":"fixture","signvalue":"fixture","signversion":"2.0"})";
             obs_data_set_string(settings, TikTokStartupMetadataSetting, startup.constData());
+            obs_data_set_string(settings, TikTokMetadataPlatformSetting, "android");
+            obs_data_set_string(settings, TikTokMetadataModelSetting, "SM-S911B");
+            obs_data_set_string(settings, TikTokMetadataOsVersionSetting, "13");
             OBSDataAutoRelease serviceSettings = obs_data_create();
             obs_data_set_string(serviceSettings, "server", argc > 2 ? argv[2] : temp.path().toUtf8().constData());
             obs_data_set_string(serviceSettings, "key", "mobile.flv");
@@ -213,6 +253,19 @@ int main(int argc, char **argv)
                 const auto metadata = bytes.mid(24, scriptSize);
                 Check(metadata.contains("onMetaData") && metadata.contains("signResult") && metadata.contains(startup),
                     "Type-1 signature missing from real muxer metadata");
+                Check(metadata.contains("platform") && metadata.contains("android") &&
+                    metadata.contains("model") && metadata.contains("SM-S911B") &&
+                    metadata.contains("os_version") && metadata.contains("sdk_version") &&
+                    metadata.contains("start_time") && metadata.contains("push_protocol") &&
+                    metadata.contains("is_hardware_encode") && metadata.contains("default_bitrate") &&
+                    metadata.contains("min_bitrate") && metadata.contains("max_bitrate") &&
+                    metadata.contains("interval") && !metadata.contains("Lavf") && !metadata.contains("bytedmediasdk"),
+                    "Mobile FLV metadata missing Lyrax device/stream fields or contains forbidden encoder tags");
+                Check(MetadataKeys(bytes) == QStringList{"duration", "width", "height", "framerate", "videodatarate",
+                    "interval", "videocodecid", "audiodatarate", "audiosamplerate", "stereo", "audiosamplesize",
+                    "audiocodecid", "default_bitrate", "is_hardware_encode", "max_bitrate", "min_bitrate", "model",
+                    "os_version", "platform", "push_protocol", "sdk_version", "signResult", "start_time"},
+                    "Mobile onMetaData matches the Lyrax writer order without filesize");
                 bool sawAudio = false;
                 int previousVideoMs = -1, videoFrames = 0;
                 for (qsizetype pos = 13; pos + 15 <= bytes.size();) {
@@ -238,7 +291,9 @@ int main(int argc, char **argv)
                 Check(videoFrames >= 2 && sawAudio, "Muxer must emit both video and silent AAC packets");
             }
         }
-        if (argc == 2) CheckDesktopHevc(app);
+        const QString outDir = argc > 2 ? QString::fromLocal8Bit(argv[2]) : QString();
+        CheckDesktopOutput(app, false, outDir);
+        CheckDesktopOutput(app, true, outDir);
         obs_shutdown();
         std::cout << "Mobile output metadata, media packets, stop and restart passed\n";
         return 0;

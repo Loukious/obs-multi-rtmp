@@ -7,6 +7,7 @@ class RapidApiQuotaWidget : public QWidget {
 public:
     explicit RapidApiQuotaWidget(QWidget* parent = nullptr);
     void SetApiKey(const QString& key);
+    void SetSignerUrl(const QString& url);
 private:
     void Refresh();
     HostedSigningServiceConfig service_;

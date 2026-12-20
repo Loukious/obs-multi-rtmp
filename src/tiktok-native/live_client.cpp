@@ -449,14 +449,17 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	if (account.mobile) {
 		input.headers = {{"user-agent", QString::fromUtf8(mobile_user_agent(account.device_profile))},
 			{"accept", "application/json"}, {"accept-language", "en-US"},
-			{"content-type", QString::fromUtf8(content_type)}, {"sdk_aid", "1233"}, {"X-SS-DP", "1233"}};
+			{"sdk_aid", "1233"}, {"X-SS-DP", "1233"}};
+		if (method == "POST" || !body.isEmpty())
+			input.headers.insert("content-type", QString::fromUtf8(content_type));
 	}
 	input.encoded_query = query;
 	if (!body.isEmpty())
 		input.body_stub = QCryptographicHash::hash(body, QCryptographicHash::Md5).toHex();
 	HostedSigningServiceConfig service;
-	service.base_url = QUrl(account.signer_api_url);
+	service.base_url = HostedSigningServiceConfig::resolve_url(account.signer_api_url);
 	service.api_key = account.rapidapi_key;
+	service.api_key_header = account.signer_api_key_header;
 	const TikTokRequestSignatureHeaders signatures = RapidApiRequestSigner::fetch(service, input);
 	if (signatures.quota.known()) {
 		if (signatures.quota.limit >= 0)
@@ -481,11 +484,15 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 			headers.append({it.key().toUtf8(), it.value().toString().toUtf8()});
 		headers.push_back({"X-Gorgon", signatures.x_gorgon});
 	}
-	headers += extra_headers;
-	if (!account.mobile)
+	for (const auto& [name, value] : extra_headers) {
+		headers.removeIf([&](const auto& header) { return header.first.compare(name, Qt::CaseInsensitive) == 0; });
+		headers.push_back({name, value});
+	}
+	if (!account.mobile) {
 		headers.push_back({"Content-Type", content_type});
-	headers.push_back({"Pragma", "no-cache"});
-	headers.push_back({"Cache-Control", "no-cache"});
+		headers.push_back({"Pragma", "no-cache"});
+		headers.push_back({"Cache-Control", "no-cache"});
+	}
 	headers.push_back({"X-Khronos", signatures.x_khronos});
 	headers.push_back({"X-Ladon", signatures.x_ladon});
 	headers.push_back({"X-Argus", signatures.x_argus});
@@ -501,7 +508,7 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 		if (response.error.isEmpty() && response.status == 200)
 			result.binary = std::move(response.body);
 		else
-			result.error = QStringLiteral("TikTok chat request failed.");
+			result.error = QStringLiteral("TikTok request failed.");
 	} else {
 		result.object = response_object(response, QStringLiteral("TikTok request"), &result.error);
 	}
@@ -736,6 +743,8 @@ QString heartbeat_sync(CurlSession &session, TikTokStudioAccountCredentials *acc
 void pre_finish_sync(CurlSession &session, TikTokStudioAccountCredentials *account,
 	const QString &room_id)
 {
+	if (!account || account->mobile)
+		return;
 	const QStringList hosts = webcast_hosts(*account);
 	if (hosts.isEmpty())
 		return;
@@ -1204,6 +1213,47 @@ QVector<TikTokStudioGameTag> fetch_tiktok_game_tags(const QByteArray &cookie_jar
     return {};
 }
 
+QString update_tiktok_live_category(TikTokStudioAccountCredentials account, const QString &room_id,
+    const QString &anchor_id, const QString &topic_id, const QString &game_id)
+{
+    const QString cleanRoom = room_id.trimmed();
+    const QString cleanAnchor = anchor_id.trimmed();
+    const QString cleanTopic = topic_id.trimmed();
+    const QString cleanGame = game_id.trimmed();
+    if (cleanRoom.isEmpty() || cleanAnchor.isEmpty())
+        return QStringLiteral("Missing active LIVE room or account ID.");
+    if (cleanTopic.isEmpty())
+        return QStringLiteral("Choose a category before updating.");
+    const bool isGaming = cleanTopic == QStringLiteral("5");
+    if (isGaming && (cleanGame.isEmpty() || cleanGame == QStringLiteral("0")))
+        return QStringLiteral("Choose a game for the Gaming category.");
+    static const auto initialized = curl_global_init(CURL_GLOBAL_DEFAULT);
+    if (initialized != CURLE_OK) return QStringLiteral("Could not initialize TikTok networking.");
+    CurlSession session(account.cookie_jar);
+    ensure_region_context(session, account);
+    const Params form{
+        {QStringLiteral("room_id"), cleanRoom},
+        {QStringLiteral("anchor_id"), cleanAnchor},
+        {QStringLiteral("hashtag_id"), isGaming ? QStringLiteral("0") : cleanTopic},
+        {QStringLiteral("game_tag_id"), isGaming ? cleanGame : QStringLiteral("0")},
+    };
+    const QByteArray body = encode_params(form);
+    QString firstError;
+    for (const auto &host : webcast_hosts(account)) {
+        if (tiktok_cancel_requested()) return QStringLiteral("TikTok request cancelled.");
+        const auto response = signed_request(session, account, "POST",
+            QStringLiteral("https://%1/webcast/room/hashtag/set/").arg(host),
+            studio_params(account), body);
+        QString detail = response.error.isEmpty() ? webcast_error(response.object, "Update LIVE category") : response.error;
+        if (detail.isEmpty() && response.object.value(QStringLiteral("status_code")).toVariant().toString() == QStringLiteral("0"))
+            return {};
+        if (detail.isEmpty()) detail = QStringLiteral("TikTok rejected the category update.");
+        if (!response.retryable) return detail;
+        if (firstError.isEmpty()) firstError = detail;
+    }
+    return firstError.isEmpty() ? QStringLiteral("Could not update TikTok LIVE category.") : firstError;
+}
+
 QString ping_tiktok_live(TikTokStudioLive &live, int status)
 {
     CurlSession session(live.account.cookie_jar);
@@ -1601,7 +1651,11 @@ TikTokQrLogin begin_tiktok_qr_login(TikTokStudioAccountCredentials account)
     login.account = account;
     static const auto initialized = curl_global_init(CURL_GLOBAL_DEFAULT);
     if (initialized != CURLE_OK) { login.error = "Could not initialize TikTok networking."; return login; }
-    if (account.rapidapi_key.trimmed().isEmpty()) { login.error = "Enter a RapidAPI key before signing in."; return login; }
+    HostedSigningServiceConfig signer;
+    signer.base_url = HostedSigningServiceConfig::resolve_url(account.signer_api_url);
+    signer.api_key = account.rapidapi_key;
+    signer.api_key_header = account.signer_api_key_header;
+    if (!signer.valid()) { login.error = "Enter a valid signer URL and API key before signing in."; return login; }
     CurlSession session;
     if (!account.has_device()) {
         login.error = register_device(session, &account);

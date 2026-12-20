@@ -69,6 +69,8 @@ static nlohmann::json SaveTarget(OutputTargetConfig& config) {
     json["connection-method"] = method;
     json["streamlabs-access-token"] = config.streamlabsAccessToken;
     json["rapidapi-key"] = config.rapidApiKey;
+    json["signer-api-url"] = config.signerApiUrl;
+    json["signer-api-key-header"] = config.signerApiKeyHeader;
     json["cookie-file-path"] = config.cookieFilePath;
     json["tiktok-client"] = config.tiktokClient;
     json["tiktok-device-profiles"] = config.tiktokDeviceProfiles;
@@ -203,6 +205,8 @@ static OutputTargetConfigPtr LoadTargetConfig(nlohmann::json& json) {
         config->connectionMethod = ConnectionMethod::TikTokLiveStudio;
     config->streamlabsAccessToken = GetJsonField<std::string>(json, "streamlabs-access-token").value_or("");
     config->rapidApiKey = GetJsonField<std::string>(json, "rapidapi-key").value_or("");
+    config->signerApiUrl = GetJsonField<std::string>(json, "signer-api-url").value_or("");
+    config->signerApiKeyHeader = GetJsonField<std::string>(json, "signer-api-key-header").value_or("");
     config->cookieFilePath = GetJsonField<std::string>(json, "cookie-file-path").value_or("");
     config->tiktokClient = GetJsonField<std::string>(json, "tiktok-client").value_or("pc");
     if (config->tiktokClient != "mobile")

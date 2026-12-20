@@ -30,6 +30,7 @@
 #include <graphics/vec4.h>
 #include <util/platform.h>
 #include <QApplication>
+#include <QBuffer>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QElapsedTimer>
@@ -52,6 +53,7 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QListWidget>
+#include <QToolButton>
 #include <QComboBox>
 #include <QCheckBox>
 #include <QSettings>
@@ -73,6 +75,7 @@ static std::map<std::string, std::string> translations;
 extern "C" const char* obs_module_text(const char* key) {
     const auto found = translations.find(key); return found == translations.end() ? key : found->second.c_str();
 }
+extern "C" obs_module_t* obs_current_module() { return nullptr; }
 static std::optional<bool> accountAccess = true;
 bool LoginTikTokWithQr(QWidget*, OutputTargetConfig&) { return false; }
 QString DetectStreamlabsDesktopAccount(QWidget*) { return {}; }
@@ -417,6 +420,191 @@ static void CombinedChatFixture()
     chat->findChild<QPushButton*>()->click();
     Until([&] { return resumed.load(); });
     std::cout << "PASS: combined TikTok chat, isolated cursors and in-place room filtering\n";
+}
+
+static void MultiPlatformChatFixture()
+{
+    // 1. Username normalization
+    Check(NormalizeChatUsername(ChatPlatform::Twitch, "https://www.twitch.tv/Shroud/") == "shroud",
+        "Twitch URL normalizes to lowercase username");
+    Check(NormalizeChatUsername(ChatPlatform::Twitch, "#@Some_User") == "some_user",
+        "Twitch @/# prefixes strip cleanly");
+    Check(NormalizeChatUsername(ChatPlatform::Kick, "https://kick.com/xQc-Live") == "xqc-live",
+        "Kick URL normalizes to lowercase slug");
+    Check(NormalizeChatUsername(ChatPlatform::Twitch, "bad user!").isEmpty(),
+        "Invalid chat username is rejected");
+
+    // 2. Twitch IRCv3 parsing
+    const auto twitchMsg = ParseTwitchIrcLine(
+        "@badge-info=;display-name=Alice;id=tw-1;tmi-sent-ts=1700000000123 :alice!alice@alice.tmi.twitch.tv PRIVMSG #shroud :hello twitch!",
+        "twitch:shroud");
+    Check(twitchMsg.has_value() && twitchMsg->id == "tw-1" && twitchMsg->name == "Alice" &&
+        twitchMsg->text == "hello twitch!" && twitchMsg->timestamp == 1700000000,
+        "Twitch IRCv3 PRIVMSG parses tags, timestamp, display name and text");
+    const auto twitchAction = ParseTwitchIrcLine(
+        "@display-name=Bob;id=tw-2 :bob!bob@bob.tmi.twitch.tv PRIVMSG #shroud :\x01" "ACTION waves\x01",
+        "twitch:shroud");
+    Check(twitchAction.has_value() && twitchAction->text == "waves", "Twitch /me ACTION strips CTCP wrapper");
+    const auto twitchSub = ParseTwitchIrcLine(
+        "@display-name=Carol;id=tw-3;system-msg=Carol\\ssubscribed\\sat\\sTier\\s1. :tmi.twitch.tv USERNOTICE #shroud :gg!",
+        "twitch:shroud");
+    Check(twitchSub.has_value() && twitchSub->text.contains("Carol subscribed at Tier 1.") && twitchSub->text.contains("gg!"),
+        "Twitch USERNOTICE unescapes system-msg");
+
+    // 3. Kick Centrifugo & Pusher parsing
+    const QByteArray kickCentrifugo =
+        R"({"push":{"channel":"chatrooms.668.v2","pub":{"data":{"event":"App\\Events\\ChatMessageEvent","data":"{\"id\":\"k-1\",\"content\":\"hi [emote:12345:KEKW]\",\"created_at\":\"2026-12-15T20:00:00+00:00\",\"sender\":{\"username\":\"KickUser\"}}"}}}})";
+    const auto kickMsgs = ParseKickRealtimeFrame(kickCentrifugo, "kick:xqc");
+    Check(kickMsgs.size() == 1 && kickMsgs[0].id == "k-1" && kickMsgs[0].name == "KickUser" &&
+        kickMsgs[0].text == "hi KEKW" && kickMsgs[0].timestamp > 0,
+        "Kick Centrifugo ChatMessageEvent parses and cleans emote tags");
+    const QByteArray kickPusher =
+        R"({"event":"App\\Events\\GiftedSubscriptionsEvent","data":"{\"gifter_username\":\"Generous\",\"gifted_usernames\":[\"a\",\"b\"]}"})";
+    const auto kickGifts = ParseKickRealtimeFrame(kickPusher, "kick:xqc");
+    Check(kickGifts.size() == 1 && kickGifts[0].gift && kickGifts[0].name == "Generous" &&
+        kickGifts[0].text.contains("2 gifted"),
+        "Kick Pusher GiftedSubscriptionsEvent parses as a gift");
+
+    // 4. Persistence + Multi-platform ChatDock UI (TikTok + Twitch + Kick via cog button)
+    QTemporaryDir temp;
+    const QString configPath = temp.filePath("chat-channels.json");
+    Check(SaveExternalChatChannels(configPath, {{ChatPlatform::Twitch, "shroud"}, {ChatPlatform::Kick, "xqc"}}),
+        "Save external chat channels JSON");
+    const auto loaded = LoadExternalChatChannels(configPath);
+    Check(loaded.size() == 2 && loaded[0].Id() == "twitch:shroud" && loaded[1].Id() == "kick:xqc",
+        "Reload external chat channels JSON");
+
+    static std::atomic_int twitchRuns{0}, kickRuns{0};
+    twitchRuns = 0; kickRuns = 0;
+    const auto runTikTok = +[](TikTokStudioAccountCredentials, const QString& room, QString, QString,
+        const std::atomic_bool& stop, TikTokChatDeliver deliver, TikTokChatStatusChanged status) {
+        status(TikTokChatStatus::Connected, 0);
+        TikTokChatBatch batch;
+        batch.messages = {{"tt-1", room, "TikTokViewer", "hello from tiktok"}};
+        deliver(std::move(batch));
+        while (!stop) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    };
+    const auto runExternal = +[](ChatPlatform platform, const QString& username, const QString& roomId,
+        const std::atomic_bool& stop, const std::function<void(TikTokChatBatch)>& deliver,
+        const std::function<void(TikTokChatStatus, int)>& status) {
+        if (platform == ChatPlatform::Twitch) ++twitchRuns;
+        if (platform == ChatPlatform::Kick) ++kickRuns;
+        status(TikTokChatStatus::Connected, 0);
+        TikTokChatBatch batch;
+        batch.messages = {{roomId + "-1", roomId,
+            platform == ChatPlatform::Twitch ? "TwitchChatter" : "KickChatter",
+            QStringLiteral("hello from %1 %2").arg(ChatPlatformKey(platform), username)}};
+        deliver(std::move(batch));
+        while (!stop) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    };
+
+    std::unique_ptr<QWidget> chat(MakeMultiPlatformChatDockForTest(runTikTok, runExternal, configPath));
+    auto* selector = chat->findChild<QComboBox*>();
+    auto* transcript = chat->findChild<QPlainTextEdit*>();
+    auto* cog = chat->findChild<QToolButton*>("chatSettings");
+    Check(selector && transcript && cog, "Multi-platform chat dock has selector, transcript, and cog button");
+    TikTokStudioAccountCredentials tt;
+    tt.username = "tt_host";
+    AddTikTokChatRoom("999", "TikTok", tt);
+    chat->show();
+    Until([&] {
+        const auto text = transcript->toPlainText();
+        return text.contains("hello from tiktok") && text.contains("hello from twitch shroud") &&
+            text.contains("hello from kick xqc");
+    });
+    const auto combinedText = transcript->toPlainText();
+    Check(combinedText.contains("[@tt_host]") && combinedText.contains("[Twitch: shroud]") &&
+        combinedText.contains("[Kick: xqc]") && twitchRuns >= 1 && kickRuns >= 1,
+        "Combined multi-platform chat shows TikTok, Twitch, and Kick messages with platform labels");
+
+    // Filter to Twitch only
+    selector->setCurrentIndex(selector->findData("twitch:shroud"));
+    Check(transcript->toPlainText().contains("hello from twitch shroud") &&
+        !transcript->toPlainText().contains("hello from kick xqc"),
+        "Filtering to a Twitch channel isolates its transcript");
+
+    // Test cog dialog: add a second Kick channel and verify persistence
+    QTimer::singleShot(0, [&] {
+        auto* dlg = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        Check(dlg && dlg->objectName() == "chatChannelsDialog", "Cog opens Chat Platforms dialog");
+        auto* platformCombo = dlg->findChild<QComboBox*>("chatPlatformCombo");
+        auto* userEdit = dlg->findChild<QLineEdit*>("chatUsernameEdit");
+        auto* addBtn = dlg->findChild<QPushButton*>("chatAddChannel");
+        auto* list = dlg->findChild<QListWidget*>("chatChannelsList");
+        Check(platformCombo && userEdit && addBtn && list && list->count() == 2,
+            "Dialog lists saved Twitch and Kick channels");
+        platformCombo->setCurrentIndex(platformCombo->findData(static_cast<int>(ChatPlatform::Kick)));
+        userEdit->setText("https://kick.com/trainwreckstv");
+        addBtn->click();
+        Check(list->count() == 3, "Adding channel updates dialog list");
+        dlg->accept();
+    });
+    cog->click();
+    Until([&] { return selector->findData("kick:trainwreckstv") >= 0; });
+    const auto reloadedAfterAdd = LoadExternalChatChannels(configPath);
+    Check(reloadedAfterAdd.size() == 3 && reloadedAfterAdd[2].Id() == "kick:trainwreckstv",
+        "Channel added via cog dialog is persisted and immediately added to chat dock");
+
+    // 5. Overlay HTTP server & Sound settings persistence
+    ChatOverlayServer overlay;
+    ChatOverlaySettings ovSettings;
+    ovSettings.enabled = true;
+    ovSettings.port = 18791;
+    ovSettings.fontSize = 18;
+    ovSettings.showIcons = true;
+    Check(overlay.Start(ovSettings) && overlay.Running() && overlay.ActualPort() > 0,
+        "Local chat overlay HTTP server starts on loopback");
+    overlay.PushMessage({"ov-1", "twitch", "Twitch: shroud", "Alice", "#9146ff", "overlay hello", 1700000000, false});
+    overlay.PushMessage({"ov-2", "kick", "Kick: xqc", "Bob", "#53fc18", "kick hello", 1700000001, false});
+
+    auto httpGet = [](const QString& url) -> QByteArray {
+        QByteArray out;
+        CURL* h = curl_easy_init();
+        if (!h) return out;
+        const QByteArray u = url.toUtf8();
+        curl_easy_setopt(h, CURLOPT_URL, u.constData());
+        curl_easy_setopt(h, CURLOPT_TIMEOUT_MS, 3000L);
+        curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, +[](char* p, size_t s, size_t n, void* d) -> size_t {
+            static_cast<QByteArray*>(d)->append(p, static_cast<qsizetype>(s * n));
+            return s * n;
+        });
+        curl_easy_setopt(h, CURLOPT_WRITEDATA, &out);
+        curl_easy_perform(h);
+        curl_easy_cleanup(h);
+        return out;
+    };
+    const auto html = httpGet(overlay.Url());
+    Check(html.contains("Stream Chat Overlay") && html.contains(".icon.tiktok") &&
+        html.contains("#9146ff") && html.contains("#53fc18") && html.contains("<svg"),
+        "Overlay HTML serves transparent chat with TikTok/Twitch/Kick SVG icons and colors");
+    const auto historyJson = QJsonDocument::fromJson(httpGet(overlay.Url() + "history")).object();
+    Check(historyJson.value("messages").toArray().size() == 2 &&
+        historyJson.value("settings").toObject().value("fontSize").toInt() == 18,
+        "Overlay /history returns pushed messages and settings");
+    overlay.Stop();
+
+    ChatDockConfig fullCfg;
+    fullCfg.channels = {{ChatPlatform::Twitch, "shroud"}};
+    fullCfg.overlay = ovSettings;
+    fullCfg.sound = {true, 75, 1200, QString(), 3};
+    const QString fullPath = temp.filePath("full-chat-cfg.json");
+    Check(SaveChatDockConfig(fullPath, fullCfg), "Save full ChatDockConfig");
+    const auto loadedFull = LoadChatDockConfig(fullPath);
+    Check(loadedFull.overlay == ovSettings && loadedFull.sound == fullCfg.sound,
+        "Overlay and chat beep sound settings round-trip cleanly");
+    Check(ResolveChatUsernameColor("Alice", "#12ab34") == "#12ab34" &&
+        ResolveChatUsernameColor("Alice", "").startsWith("#"),
+        "Username color preserves valid hex and generates deterministic fallback");
+
+    // 6. Live violation context registry
+    TikTokSafetyContext liveCtx;
+    liveCtx.roomId = "room-live-1";
+    RegisterLiveTikTokSafetyContext("room-live-1", liveCtx);
+    Check(HasLiveTikTokSafetyContext(), "Live safety context registers while live");
+    UnregisterLiveTikTokSafetyContext("room-live-1");
+    Check(!HasLiveTikTokSafetyContext(), "Live safety context unregisters on stream stop");
+
+    std::cout << "PASS: multi-platform chat, overlay HTTP/SVG, beep settings, and live violation access\n";
 }
 
 static void LiveStatsDockFixture()
@@ -1916,6 +2104,7 @@ int main(int argc, char** argv) {
             // translation keys when CTest runs without the locale argument.
             EditorFixture(cookie.fileName(), portrait, landscape, argc > 2 ? QString::fromLocal8Bit(argv[2]) : QString());
             CombinedChatFixture();
+            MultiPlatformChatFixture();
             LiveStatsDockFixture();
             DockSizingFixture();
             GlobalEditorFixture(cookie.fileName(), portrait, landscape);

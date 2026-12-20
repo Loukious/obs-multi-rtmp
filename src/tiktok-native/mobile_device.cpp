@@ -3,9 +3,11 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QJsonDocument>
+#include <QLocale>
 #include <QMap>
 #include <QRandomGenerator>
 #include <QRegularExpression>
+#include <QTimeZone>
 #include <QUrlQuery>
 #include <QUuid>
 #include <stdexcept>
@@ -123,12 +125,17 @@ QJsonObject complete_mobile_device_profile(QJsonObject profile) {
     auto saved = object(profile, "fingerprint");
     auto fingerprint = presets.at(QRandomGenerator::system()->bounded(presets.size()));
     for (const auto& preset : presets) if (preset.value("model") == saved.value("model")) fingerprint = preset;
-    const QList<QJsonObject> zones{
-        {{"timezone", "0"}, {"timezone_name", "Etc/UTC"}, {"tz_offset", 0}, {"region", "US"}},
-        {{"timezone", "1"}, {"timezone_name", "Africa/Tunis"}, {"tz_offset", 3600}, {"region", "TN"}},
-        {{"timezone", "9"}, {"timezone_name", "Asia/Tokyo"}, {"tz_offset", 32400}, {"region", "JP"}}
+    const int tzOffset = QDateTime::currentDateTime().offsetFromUtc();
+    const QString tzName = QString::fromUtf8(QTimeZone::systemTimeZoneId());
+    const QString localeCountry = QLocale::system().name().section(QLatin1Char('_'), 1, 1).toUpper();
+    const QString region = localeCountry.size() == 2 ? localeCountry : QStringLiteral("US");
+    const QJsonObject systemZone{
+        {"timezone", QString::number(tzOffset / 3600)},
+        {"timezone_name", tzName.isEmpty() ? QStringLiteral("Etc/UTC") : tzName},
+        {"tz_offset", tzOffset},
+        {"region", region},
     };
-    merge(fingerprint, zones.at(QRandomGenerator::system()->bounded(zones.size())));
+    merge(fingerprint, systemZone);
     fingerprint["cpu_abi"] = "arm64-v8a"; fingerprint["language"] = "en";
     merge(fingerprint, saved);
     auto ids = object(profile, "identifiers");

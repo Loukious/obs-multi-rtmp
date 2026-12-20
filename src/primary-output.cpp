@@ -122,7 +122,14 @@ public:
 
     bool StartSingle() {
         OBSDataAutoRelease outputSettings = obs_output_get_settings(hold);
-        child = OBSOutputAutoRelease(obs_output_create(config.connectionMethod == ConnectionMethod::TikTokLiveStudio && config.tiktokClient != "pc" ? TikTokMobileOutputId : "rtmp_output", "TikTok primary transport", outputSettings, nullptr)).Get();
+        const char *outputId = "rtmp_output";
+        if (config.connectionMethod == ConnectionMethod::TikTokLiveStudio) {
+            if (config.tiktokClient != "pc") outputId = TikTokMobileOutputId;
+#ifndef TIKTOK_NATIVE_TESTING
+            else outputId = TikTokDesktopHevcOutputId;
+#endif
+        }
+        child = OBSOutputAutoRelease(obs_output_create(outputId, "TikTok primary transport", outputSettings, nullptr)).Get();
         childService = OBSServiceAutoRelease(obs_service_create("rtmp_custom", "TikTok primary transport", nullptr, nullptr)).Get();
         if (!child || !childService) { error = "Could not create the TikTok transport."; return false; }
         auto video = obs_output_get_video_encoder(hold), audio = obs_output_get_audio_encoder(hold, 0);

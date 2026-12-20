@@ -58,4 +58,15 @@ public:
 		const std::atomic_bool *cancelled = nullptr, qint64 signing_timestamp_ms = -1);
 	static FrameSignBatch parse_batch_response(const QByteArray &body, long http_status,
 		const FrameSignInput &input);
+	// Mobile periodic signatures pre-signed for upcoming 30 s ticks in one request.
+	// Slot k signs timestamp first_tick_ms + k * step_ms with index first_index + k.
+	// Results are keyed by the tick's Unix second.
+	static FrameSignBatch fetch_mobile_ticks(const HostedSigningServiceConfig &service, const FrameSignInput &input,
+		qint64 first_tick_ms, qint64 step_ms, int count, qint64 first_index,
+		const std::atomic_bool *cancelled = nullptr);
+	// Android FrameSignHelper's LinkedHashMap plaintext: aid, uid, did, roomid,
+	// timestamp and (periodic only) index. The mode is not part of the JSON.
+	static QByteArray android_payload(const FrameSignInput &input, qint64 timestamp_ms, qint64 index = -1);
+	// iOS signInfoWithType:index: plaintext in NSJSONSerialization's hash-table key order.
+	static QByteArray ios_payload(const FrameSignInput &input, qint64 timestamp_seconds, qint64 index);
 };

@@ -1,6 +1,7 @@
 #include "account-info.h"
 #include "streamlabs-info.h"
 #include "tiktok-native/live_client.hpp"
+#include "tiktok-native/hosted_signing_service.hpp"
 #include "tiktok-native/request_cancellation.hpp"
 #include "tiktok-native/http_fixture.hpp"
 #include <QJsonDocument>
@@ -28,6 +29,8 @@ AccountInfoResult LookupAccountInfo(const OutputTargetConfig &config, const std:
     if (config.connectionMethod != ConnectionMethod::TikTokLiveStudio) return {};
     TikTokStudioAccountCredentials account;
     account.rapidapi_key = QString::fromStdString(config.rapidApiKey);
+    account.signer_api_url = HostedSigningServiceConfig::resolve_url(QString::fromStdString(config.signerApiUrl)).toString();
+    account.signer_api_key_header = QString::fromStdString(config.signerApiKeyHeader).trimmed();
     account.mobile = config.tiktokClient == "mobile";
     if (config.tiktokDeviceProfiles.is_object() && config.tiktokDeviceProfiles.contains(config.tiktokClient))
         account.device_profile = QJsonDocument::fromJson(QByteArray::fromStdString(config.tiktokDeviceProfiles[config.tiktokClient].dump())).object();

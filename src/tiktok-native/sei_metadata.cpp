@@ -18,6 +18,8 @@ constexpr qint64 sei_cycle_ms = 2000;
 constexpr qint64 signature_select_interval_ms = 30000;
 constexpr qint64 signature_tolerance_seconds = 1;
 constexpr qint64 maximum_cadence_gap_ms = 10000;
+// Android signs every 30 s; allow two missed periods before the cached signature is stale.
+constexpr qint64 mobile_signature_max_age_seconds = 95;
 
 QByteArray json_string(const QString &value)
 {
@@ -57,6 +59,32 @@ bool is_annex_b(const QByteArray &packet)
 {
 	return packet.size() >= 3 && packet.at(0) == 0 && packet.at(1) == 0 &&
 		(packet.at(2) == 1 || (packet.size() >= 4 && packet.at(2) == 0 && packet.at(3) == 1));
+}
+
+bool is_annex_b_keyframe(SignedVideoCodec codec, const QByteArray &packet)
+{
+	const qsizetype size = packet.size();
+	for (qsizetype i = 0; i + 3 < size; ++i) {
+		qsizetype start = -1;
+		if (packet.at(i) == 0 && packet.at(i + 1) == 0) {
+			if (packet.at(i + 2) == 1) {
+				start = i + 3;
+			} else if (i + 4 < size && packet.at(i + 2) == 0 && packet.at(i + 3) == 1) {
+				start = i + 4;
+			}
+		}
+		if (start < 0 || start >= size) continue;
+		const unsigned char nal = static_cast<unsigned char>(packet.at(start));
+		if (codec == SignedVideoCodec::Hevc) {
+			const int type = (nal >> 1) & 0x3f;
+			if (type == 19 || type == 20 || type == 21 || type == 32 || type == 33) return true;
+		} else {
+			const int type = nal & 0x1f;
+			if (type == 5 || type == 7) return true;
+		}
+		i = start;
+	}
+	return false;
 }
 
 QByteArray annex_b_nal(SignedVideoCodec codec, const QByteArray &payload)
@@ -196,9 +224,23 @@ std::optional<QPair<qint64, FrameSignResult>> SignedSeiSession::signature_near(q
 		if (timestamp_seconds - before.key() <= after.key() - timestamp_seconds)
 			best = before;
 	}
-	if (qAbs(best.key() - timestamp_seconds) > (config_.mobile ? 30 : signature_tolerance_seconds))
+	if (qAbs(best.key() - timestamp_seconds) > (config_.mobile ? 45 : signature_tolerance_seconds))
 		return std::nullopt;
 	return QPair<qint64, FrameSignResult>{best.key(), best.value()};
+}
+
+std::optional<QPair<qint64, FrameSignResult>> SignedSeiSession::latest_signature(qint64 now_seconds) const
+{
+	std::lock_guard lock(cache_mutex_);
+	if (signatures_.isEmpty())
+		return std::nullopt;
+	auto newest = std::prev(signatures_.end());
+	// Pre-signed ticks become current only once their time is reached.
+	while (newest.key() > now_seconds && newest != signatures_.begin())
+		--newest;
+	if (newest.key() > now_seconds || now_seconds - newest.key() > mobile_signature_max_age_seconds)
+		return std::nullopt;
+	return QPair<qint64, FrameSignResult>{newest.key(), newest.value()};
 }
 
 bool SignedSeiSession::ensure_signature(qint64 wall_clock_ms, QString *error)
@@ -267,6 +309,58 @@ bool SignedSeiSession::transform_packet(SignedVideoCodec codec, const QByteArray
 		return false;
 	}
 
+	if (config_.mobile) {
+		if (stream_started_ && (stream_timestamp_ms < last_stream_ms_ ||
+			stream_timestamp_ms - last_stream_ms_ > maximum_cadence_gap_ms))
+			reset_stream();
+		last_stream_ms_ = stream_timestamp_ms;
+		const bool isKey = is_annex_b_keyframe(codec, packet);
+		if (startup_done_ && !isKey)
+			return false;
+		if (!stream_started_) {
+			base_stream_ms_ = stream_timestamp_ms;
+			stream_started_ = true;
+		}
+		// Android's periodic frameSign result replaces the repeating keyframe SEI value as
+		// soon as it is produced (sendSEI repeat=-1, allowsCovered=true), so every signed
+		// index is published in order. Always use the newest cached signature.
+		const auto latest = latest_signature(wall_clock_ms / 1000);
+		if (!latest) {
+			if (error)
+				*error = QStringLiteral("No current frame signature is available.");
+			return false;
+		}
+		sign_result_ = latest->second;
+		last_signed_ms_ = wall_clock_ms;
+		const bool first = !startup_done_;
+		startup_done_ = true;
+		QByteArray payload;
+		if (!config_.ios) {
+			// Lyrax video_sei_sender_v2 serializes a jsoncpp object (keys in sorted order) and
+			// always adds the reserved "ts" key as a uint.
+			payload = QByteArrayLiteral("JSON{\"push_video_height\":") + QByteArray::number(height) +
+				QByteArrayLiteral(",\"push_video_width\":") + QByteArray::number(width) +
+				QByteArrayLiteral(",\"sei_index\":") + QByteArray::number(next_index()) +
+				QByteArrayLiteral(",\"signResult\":") + sign_result_->compact_json() +
+				QByteArrayLiteral(",\"source\":\"TTLiveSDK_Android\",\"ts\":") + QByteArray::number(wall_clock_ms) + '}';
+		} else {
+			// MusicallyCore 46.5.0 (0x1e4a04ac) builds the field JSON by hand, writes integer
+			// fields with %lld, then replaces the closing brace with ,"sei_index":%lld}.
+			payload = QByteArrayLiteral("JSON{\"push_video_height\":") + QByteArray::number(height) +
+				QByteArrayLiteral(",\"push_video_width\":") + QByteArray::number(width) +
+				QByteArrayLiteral(",\"signResult\":") + sign_result_->compact_json() +
+				QByteArrayLiteral(",\"source\":\"TTLiveSDK_IOS\"");
+			if (!first)
+				payload += QByteArrayLiteral(",\"ts\":") + QByteArray::number(wall_clock_ms);
+			payload += QByteArrayLiteral(",\"sei_index\":") + QByteArray::number(next_index()) + '}';
+		}
+		const QByteArray injected = annex_b_nal(codec, payload);
+		replacement->reserve(injected.size() + packet.size());
+		*replacement = injected;
+		replacement->append(packet);
+		return true;
+	}
+
 	const std::vector<PayloadKind> due = due_payloads(stream_timestamp_ms);
 	if (due.empty())
 		return false;
@@ -275,26 +369,61 @@ bool SignedSeiSession::transform_packet(SignedVideoCodec codec, const QByteArray
 
 	QByteArray injected;
 	for (const PayloadKind kind : due) {
+		if (config_.mobile && kind == PayloadKind::Delay)
+			continue;
 		QByteArray payload;
-		switch (kind) {
-		case PayloadKind::Startup:
-			payload = build_startup_payload(*sign_result_, width, height, next_index());
-			break;
-		case PayloadKind::Delay:
-			payload = build_delay_payload(next_index(), wall_clock_ms);
-			break;
-		case PayloadKind::SignedReuse:
-			payload = build_regular_payload(*sign_result_, width, height, next_index(),
-				last_signed_ms_ > 0 ? last_signed_ms_ : wall_clock_ms);
-			break;
-		case PayloadKind::SignedCurrent:
-			if (!refresh_signature_if_due(stream_timestamp_ms, wall_clock_ms, error))
-				return false;
-			payload = build_regular_payload(*sign_result_, width, height, next_index(), wall_clock_ms);
-			break;
+		if (config_.mobile) {
+			const QByteArray source = config_.ios ? QByteArrayLiteral("TTLiveSDK_IOS") : QByteArrayLiteral("TTLiveSDK_Android");
+			switch (kind) {
+			case PayloadKind::Startup:
+				payload = QByteArrayLiteral("JSON{\"push_video_height\":") + QByteArray::number(height) +
+					QByteArrayLiteral(",\"push_video_width\":") + QByteArray::number(width) +
+					QByteArrayLiteral(",\"sei_index\":") + QByteArray::number(next_index()) +
+					QByteArrayLiteral(",\"signResult\":") + sign_result_->compact_json() +
+					QByteArrayLiteral(",\"source\":\"") + source + QByteArrayLiteral("\"}");
+				break;
+			case PayloadKind::Delay:
+				continue;
+			case PayloadKind::SignedReuse: {
+				const qint64 ts = last_signed_ms_ > 0 ? last_signed_ms_ : wall_clock_ms;
+				payload = QByteArrayLiteral("JSON{\"push_video_height\":") + QByteArray::number(height) +
+					QByteArrayLiteral(",\"push_video_width\":") + QByteArray::number(width) +
+					QByteArrayLiteral(",\"sei_index\":") + QByteArray::number(next_index()) +
+					QByteArrayLiteral(",\"signResult\":") + sign_result_->compact_json() +
+					QByteArrayLiteral(",\"source\":\"") + source +
+					QByteArrayLiteral("\",\"ts\":") + json_string(QString::number(ts)) + QByteArrayLiteral("}");
+				break;
+			}
+			case PayloadKind::SignedCurrent:
+				if (!refresh_signature_if_due(stream_timestamp_ms, wall_clock_ms, error))
+					return false;
+				payload = QByteArrayLiteral("JSON{\"push_video_height\":") + QByteArray::number(height) +
+					QByteArrayLiteral(",\"push_video_width\":") + QByteArray::number(width) +
+					QByteArrayLiteral(",\"sei_index\":") + QByteArray::number(next_index()) +
+					QByteArrayLiteral(",\"signResult\":") + sign_result_->compact_json() +
+					QByteArrayLiteral(",\"source\":\"") + source +
+					QByteArrayLiteral("\",\"ts\":") + json_string(QString::number(wall_clock_ms)) + QByteArrayLiteral("}");
+				break;
+			}
+		} else {
+			switch (kind) {
+			case PayloadKind::Startup:
+				payload = build_startup_payload(*sign_result_, width, height, next_index());
+				break;
+			case PayloadKind::Delay:
+				payload = build_delay_payload(next_index(), wall_clock_ms);
+				break;
+			case PayloadKind::SignedReuse:
+				payload = build_regular_payload(*sign_result_, width, height, next_index(),
+					last_signed_ms_ > 0 ? last_signed_ms_ : wall_clock_ms);
+				break;
+			case PayloadKind::SignedCurrent:
+				if (!refresh_signature_if_due(stream_timestamp_ms, wall_clock_ms, error))
+					return false;
+				payload = build_regular_payload(*sign_result_, width, height, next_index(), wall_clock_ms);
+				break;
+			}
 		}
-		if (config_.mobile)
-			payload.replace(",\"ttls_live_scene\":\"live_studio\"", "");
 		injected += annex_b_nal(codec, payload);
 	}
 	replacement->reserve(injected.size() + packet.size());

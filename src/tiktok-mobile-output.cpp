@@ -22,6 +22,8 @@ extern "C" {
 
 #include <atomic>
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <vector>
 #include <climits>
 #include <cerrno>
@@ -46,9 +48,37 @@ struct Packet {
     bool video, keyframe;
 };
 
-// The legacy HEVC framing uses an AVC-style FLV video header with codec ID 12.
-struct LegacyHevcFlv {
+struct AmfProp {
+    enum class Type { Number, Boolean, String } type;
+    std::string key;
+    double numValue = 0.0;
+    bool boolValue = false;
+    std::string strValue;
+
+    static AmfProp Number(std::string k, double v) { return {Type::Number, std::move(k), v, false, {}}; }
+    static AmfProp Boolean(std::string k, bool v) { return {Type::Boolean, std::move(k), 0.0, v, {}}; }
+    static AmfProp String(std::string k, std::string v) { return {Type::String, std::move(k), 0.0, false, std::move(v)}; }
+};
+
+static bool IsHardwareVideoEncoder(obs_encoder_t *encoder)
+{
+    const char *id = encoder ? obs_encoder_get_id(encoder) : nullptr;
+    if (!id) return false;
+    std::string lower(id);
+    for (char &c : lower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return lower.find("nvenc") != std::string::npos || lower.find("qsv") != std::string::npos ||
+        lower.find("amf") != std::string::npos || lower.find("amd") != std::string::npos ||
+        lower.find("vaapi") != std::string::npos || lower.find("vt_") != std::string::npos ||
+        lower.find("videotoolbox") != std::string::npos || lower.find("apple") != std::string::npos;
+}
+
+// FLV filter: replaces FFmpeg's onMetaData with the complete AMF0 object written by
+// TikTok LIVE Studio's MediaSDK (desktop) or Lyrax (mobile), and rewrites Enhanced FLV
+// HEVC packets to legacy codec ID 12 when needed.
+struct TikTokFlvFilter {
     AVIOContext *network = nullptr;
+    bool rewriteHevc = false;
+    std::vector<AmfProp> metadataProps;
     std::vector<uint8_t> buffer;
     bool sentHeader = false;
 
@@ -65,11 +95,55 @@ struct LegacyHevcFlv {
         auto *data = header + tagHeaderSize;
         const auto type = header[0] & 31;
         if (type == 18) {
-            constexpr uint8_t property[]{0, 12, 'v', 'i', 'd', 'e', 'o', 'c', 'o', 'd', 'e', 'c', 'i', 'd', 0};
-            auto *match = std::search(data, data + size, std::begin(property), std::end(property));
-            if (data + size - match >= static_cast<ptrdiff_t>(sizeof(property) + sizeof(uint64_t)))
-                AV_WB64(match + sizeof(property), av_double2int(12.0));
-        } else if (type == 9 && size >= 5 && (data[0] & 0x80) && memcmp(data + 1, "hvc1", 4) == 0) {
+            if (rewriteHevc) {
+                constexpr uint8_t property[]{0, 12, 'v', 'i', 'd', 'e', 'o', 'c', 'o', 'd', 'e', 'c', 'i', 'd', 0};
+                auto *match = std::search(data, data + size, std::begin(property), std::end(property));
+                if (data + size - match >= static_cast<ptrdiff_t>(sizeof(property) + sizeof(uint64_t)))
+                    AV_WB64(match + sizeof(property), av_double2int(12.0));
+            }
+            constexpr uint8_t metaName[]{2, 0, 10, 'o', 'n', 'M', 'e', 't', 'a', 'D', 'a', 't', 'a'};
+            if (!metadataProps.empty() && size >= static_cast<int>(sizeof(metaName)) &&
+                memcmp(data, metaName, sizeof(metaName)) == 0) {
+                // Replace FFmpeg's onMetaData with the SDK's own field order and types.
+                std::vector<uint8_t> encoded(std::begin(metaName), std::end(metaName));
+                encoded.push_back(8);
+                encoded.insert(encoded.end(), 4, 0);
+                uint32_t count = 0;
+                for (const auto &prop : metadataProps) {
+                    if (prop.key.empty() || prop.key.size() > 0xffff) continue;
+                    encoded.push_back(static_cast<uint8_t>(prop.key.size() >> 8));
+                    encoded.push_back(static_cast<uint8_t>(prop.key.size() & 0xff));
+                    encoded.insert(encoded.end(), prop.key.begin(), prop.key.end());
+                    if (prop.type == AmfProp::Type::Number) {
+                        encoded.push_back(0);
+                        uint8_t buf[8];
+                        AV_WB64(buf, av_double2int(prop.numValue));
+                        encoded.insert(encoded.end(), std::begin(buf), std::end(buf));
+                    } else if (prop.type == AmfProp::Type::Boolean) {
+                        encoded.push_back(1);
+                        encoded.push_back(prop.boolValue ? 1 : 0);
+                    } else {
+                        const size_t slen = std::min<size_t>(prop.strValue.size(), 0xffff);
+                        encoded.push_back(2);
+                        encoded.push_back(static_cast<uint8_t>(slen >> 8));
+                        encoded.push_back(static_cast<uint8_t>(slen & 0xff));
+                        encoded.insert(encoded.end(), prop.strValue.begin(), prop.strValue.begin() + slen);
+                    }
+                    ++count;
+                }
+                encoded.insert(encoded.end(), {0, 0, 9});
+                AV_WB32(encoded.data() + sizeof(metaName) + 1, count);
+                if (encoded.size() > 0xffffff) return AVERROR_INVALIDDATA;
+                const int newSize = static_cast<int>(encoded.size());
+                std::vector<uint8_t> tag(header, header + tagHeaderSize);
+                AV_WB24(tag.data() + 1, newSize);
+                tag.insert(tag.end(), encoded.begin(), encoded.end());
+                uint8_t tail[4];
+                AV_WB32(tail, static_cast<uint32_t>(tagHeaderSize + newSize));
+                tag.insert(tag.end(), std::begin(tail), std::end(tail));
+                return Send(tag.data(), static_cast<int>(tag.size()));
+            }
+        } else if (rewriteHevc && type == 9 && size >= 5 && (data[0] & 0x80) && memcmp(data + 1, "hvc1", 4) == 0) {
             const uint8_t packetType = data[0] & 15;
             const uint8_t frameAndCodec = (((data[0] >> 4) & 7) << 4) | 12;
             switch (packetType) {
@@ -102,7 +176,7 @@ struct LegacyHevcFlv {
     template<typename Byte>
     static int Write(void *opaque, Byte *data, int size)
     {
-        auto &s = *static_cast<LegacyHevcFlv *>(opaque);
+        auto &s = *static_cast<TikTokFlvFilter *>(opaque);
         try {
             s.buffer.insert(s.buffer.end(), data, data + size);
         } catch (const std::bad_alloc &) {
@@ -187,7 +261,7 @@ struct TikTokRtmpOutput {
         stream->time_base = {1, 1000};
         stream->codecpar->codec_type = video ? AVMEDIA_TYPE_VIDEO : AVMEDIA_TYPE_AUDIO;
         stream->codecpar->codec_id = id;
-        if (desktopHevc) {
+        {
             OBSDataAutoRelease settings = obs_encoder_get_settings(encoder);
             const auto bitrate = obs_data_get_int(settings, "bitrate");
             if (bitrate > 0) stream->codecpar->bit_rate = bitrate * 1000;
@@ -198,9 +272,8 @@ struct TikTokRtmpOutput {
             const video_output_info *info = video_output_get_info(obs_encoder_video(encoder));
             if (info) {
                 const AVRational canvasRate{static_cast<int>(info->fps_num), static_cast<int>(info->fps_den)};
-                stream->avg_frame_rate = desktopHevc
-                    ? av_div_q(canvasRate, {static_cast<int>(obs_encoder_get_frame_rate_divisor(encoder)), 1})
-                    : canvasRate;
+                const int divisor = std::max(1, static_cast<int>(obs_encoder_get_frame_rate_divisor(encoder)));
+                stream->avg_frame_rate = av_div_q(canvasRate, {divisor, 1});
             }
         } else {
             stream->codecpar->sample_rate = static_cast<int>(obs_encoder_get_sample_rate(encoder));
@@ -224,18 +297,121 @@ struct TikTokRtmpOutput {
         return true;
     }
 
-    void Run(std::string url, std::string startup, uint64_t runGeneration)
+    struct DeviceMetadata {
+        std::string platform;
+        std::string model;
+        std::string osVersion;
+    };
+
+    void Run(std::string url, std::string startup, DeviceMetadata deviceMeta, uint64_t runGeneration)
     {
         AVFormatContext *format = nullptr;
-        LegacyHevcFlv legacy;
+        TikTokFlvFilter flvFilter;
         bool capturing = false, header = false;
+        auto *videoEnc = obs_output_get_video_encoder(output);
+        auto *audioEnc = obs_output_get_audio_encoder(output, 0);
+        const char *videoCodec = videoEnc ? obs_encoder_get_codec(videoEnc) : nullptr;
+        const bool useLegacyHevc = desktopHevc && videoCodec && strcmp(videoCodec, "hevc") == 0;
+        flvFilter.rewriteHevc = useLegacyHevc;
+        int64_t videoBitrate = 0;
+        int64_t keyintSec = 2;
+        if (videoEnc) {
+            OBSDataAutoRelease vSettings = obs_encoder_get_settings(videoEnc);
+            videoBitrate = obs_data_get_int(vSettings, "bitrate");
+            const auto ki = obs_data_get_int(vSettings, "keyint_sec");
+            if (ki > 0) keyintSec = ki;
+        }
+        double fps = 30.0;
+        if (videoEnc) {
+            const video_output_info *info = video_output_get_info(obs_encoder_video(videoEnc));
+            if (info && info->fps_den > 0) {
+                const int divisor = std::max(1, static_cast<int>(obs_encoder_get_frame_rate_divisor(videoEnc)));
+                fps = static_cast<double>(info->fps_num) / (static_cast<double>(info->fps_den) * divisor);
+            }
+        }
+        const double intervalFrames = static_cast<double>(keyintSec) * std::round(fps);
+        const double bitrateKbps = static_cast<double>(std::max<int64_t>(0, videoBitrate));
+        int64_t audioBitrate = 0;
+        double sampleRate = 48000.0;
+        bool stereoAudio = true;
+        if (audioEnc) {
+            OBSDataAutoRelease aSettings = obs_encoder_get_settings(audioEnc);
+            audioBitrate = std::max<int64_t>(0, obs_data_get_int(aSettings, "bitrate"));
+            if (const auto rate = obs_encoder_get_sample_rate(audioEnc)) sampleRate = static_cast<double>(rate);
+            stereoAudio = audio_output_get_channels(obs_encoder_audio(audioEnc)) == 2;
+        }
+        const bool hevc = videoCodec && strcmp(videoCodec, "hevc") == 0;
+        int width = 0, height = 0;
+        if (videoEnc) {
+            width = static_cast<int>(obs_encoder_get_width(videoEnc));
+            height = static_cast<int>(obs_encoder_get_height(videoEnc));
+        }
+        if (desktopHevc) {
+            // MediaSDK 1.41.2 FlvMetaDataBuilder (mediasdk.dll 0x1802668a0): every value is an
+            // integer from its stream config, the three bitrate fields share the target kbps,
+            // audio fields are fixed, and the object ends at "Encoder" (no os_version/custom map).
+            flvFilter.metadataProps = {
+                AmfProp::Number("duration", 0.0),
+                AmfProp::Number("fileSize", 0.0),
+                AmfProp::Number("width", width),
+                AmfProp::Number("height", height),
+                AmfProp::Number("framerate", std::round(fps)),
+                AmfProp::Number("videodatarate", bitrateKbps),
+                AmfProp::Number("interval", intervalFrames),
+                AmfProp::Number("videocodecid", hevc ? 12.0 : 7.0),
+                AmfProp::String("platform", "windows"),
+                AmfProp::Number("audiodatarate", static_cast<double>(audioBitrate)),
+                AmfProp::Number("audiosamplerate", 48000.0),
+                AmfProp::Boolean("stereo", true),
+                AmfProp::Number("min_bitrate", bitrateKbps),
+                AmfProp::Number("max_bitrate", bitrateKbps),
+                AmfProp::Number("default_bitrate", bitrateKbps),
+                AmfProp::Boolean("is_hardware_encode", IsHardwareVideoEncoder(videoEnc)),
+                AmfProp::Number("audiosamplesize", 16.0),
+                AmfProp::Number("audiocodecid", 10.0),
+                AmfProp::Number("audiochannels", 2.0),
+                AmfProp::String("sdk_version", "7.33.0.95900"), // LIVE Studio 1.42.4 mediasdk.dll
+                AmfProp::String("model", "64-bit"),
+                AmfProp::String("Encoder", "bytedmediasdk"),
+            };
+        } else {
+            // Lyrax FLV writer (liblyrax.so 0x61af00): fixed media fields with data rates in
+            // bps/1024 and no filesize/encoder, followed by the publisher's metadata members.
+            const auto startMs = static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+            flvFilter.metadataProps = {
+                AmfProp::Number("duration", 0.0),
+                AmfProp::Number("width", width),
+                AmfProp::Number("height", height),
+                AmfProp::Number("framerate", fps),
+                AmfProp::Number("videodatarate", bitrateKbps * 1000.0 / 1024.0),
+                AmfProp::Number("interval", intervalFrames),
+                AmfProp::Number("videocodecid", hevc ? 12.0 : 7.0),
+                AmfProp::Number("audiodatarate", static_cast<double>(audioBitrate) * 1000.0 / 1024.0),
+                AmfProp::Number("audiosamplerate", sampleRate),
+                AmfProp::Boolean("stereo", stereoAudio),
+                AmfProp::Number("audiosamplesize", 16.0),
+                AmfProp::Number("audiocodecid", 10.0),
+                // Lyrax collects these in a jsoncpp object, whose members iterate in key order.
+                AmfProp::Number("default_bitrate", bitrateKbps),
+                AmfProp::Number("is_hardware_encode", 1.0),
+                AmfProp::Number("max_bitrate", bitrateKbps),
+                AmfProp::Number("min_bitrate", bitrateKbps),
+                AmfProp::String("model", deviceMeta.model.empty() ? "Pixel 8" : deviceMeta.model),
+                AmfProp::String("os_version", deviceMeta.osVersion.empty() ? "14" : deviceMeta.osVersion),
+                AmfProp::String("platform", deviceMeta.platform.empty() ? "android" : deviceMeta.platform),
+                AmfProp::String("push_protocol", "rtmp"),
+                // Lyrax 47.7.3 (Android) / MusicallyCore 46.5.0 (iOS) metadata builders.
+                AmfProp::String("sdk_version", deviceMeta.platform == "ios" ? "7.24.0.84300" : "7.30.0.76300"),
+                AmfProp::String("signResult", startup),
+                AmfProp::Number("start_time", startMs),
+            };
+        }
         const char *failure = "Could not initialize the TikTok FLV muxer.";
         int status = avformat_alloc_output_context2(&format, nullptr, "flv", url.c_str());
         if (status >= 0 && format) {
             format->interrupt_callback = {Interrupt, this};
-            format->flags |= AVFMT_FLAG_FLUSH_PACKETS;
-            if (!desktopHevc)
-                status = av_dict_set(&format->metadata, "signResult", startup.c_str(), 0);
+            format->flags |= AVFMT_FLAG_FLUSH_PACKETS | AVFMT_FLAG_BITEXACT;
             if (status >= 0) {
                 failure = "Could not open the TikTok RTMP connection.";
                 Deadline();
@@ -246,13 +422,13 @@ struct TikTokRtmpOutput {
                 if (status >= 0 && desktopHevc)
                     status = av_dict_set(&options, "tcp_nodelay", "1", 0);
                 if (status >= 0)
-                    status = avio_open2(desktopHevc ? &legacy.network : &format->pb, url.c_str(),
+                    status = avio_open2(&flvFilter.network, url.c_str(),
                         AVIO_FLAG_WRITE, &format->interrupt_callback, &options);
                 av_dict_free(&options);
-                if (status >= 0 && desktopHevc) {
+                if (status >= 0) {
                     constexpr int bufferSize = 32 * 1024;
                     auto *buffer = static_cast<uint8_t *>(av_malloc(bufferSize));
-                    if (buffer) format->pb = avio_alloc_context(buffer, bufferSize, 1, &legacy, nullptr, LegacyHevcFlv::Write, nullptr);
+                    if (buffer) format->pb = avio_alloc_context(buffer, bufferSize, 1, &flvFilter, nullptr, TikTokFlvFilter::Write, nullptr);
                     if (!format->pb) { av_free(buffer); status = AVERROR(ENOMEM); }
                     format->flags |= AVFMT_FLAG_CUSTOM_IO;
                 }
@@ -285,7 +461,7 @@ struct TikTokRtmpOutput {
                     status = avformat_write_header(format, nullptr);
                     if (status < 0) break;
                     header = true;
-                    if (desktopHevc)
+                    if (useLegacyHevc)
                         blog(LOG_INFO, "[obs-multi-rtmp] '%s' started TikTok RTMP (HEVC, legacy framing).", obs_output_get_name(output));
                 }
                 failure = "Could not write a TikTok RTMP media packet.";
@@ -328,13 +504,11 @@ struct TikTokRtmpOutput {
         if (status < 0 || !capturing) failed = true;
         if (format) {
             if (header && !stop && !failed && status >= 0) { Deadline(); av_write_trailer(format); }
-            if (desktopHevc) {
-                if (format->pb) {
-                    av_freep(&format->pb->buffer);
-                    avio_context_free(&format->pb);
-                }
-                if (legacy.network) { Deadline(); avio_closep(&legacy.network); }
-            } else if (format->pb) { Deadline(); avio_closep(&format->pb); }
+            if (format->pb) {
+                av_freep(&format->pb->buffer);
+                avio_context_free(&format->pb);
+            }
+            if (flvFilter.network) { Deadline(); avio_closep(&flvFilter.network); }
             avformat_free_context(format);
         }
         if (stop) return;
@@ -366,6 +540,11 @@ struct TikTokRtmpOutput {
         const char *key = service ? obs_service_get_connect_info(service, OBS_SERVICE_CONNECT_INFO_STREAM_KEY) : nullptr;
         auto *settings = obs_output_get_settings(output);
         std::string startup = obs_data_get_string(settings, TikTokStartupMetadataSetting);
+        DeviceMetadata deviceMeta{
+            obs_data_get_string(settings, TikTokMetadataPlatformSetting),
+            obs_data_get_string(settings, TikTokMetadataModelSetting),
+            obs_data_get_string(settings, TikTokMetadataOsVersionSetting),
+        };
         obs_data_release(settings);
         if (!server || !*server || !key || !*key || (!desktopHevc && startup.empty())) return false;
         std::string url = server;
@@ -373,8 +552,8 @@ struct TikTokRtmpOutput {
         url += key;
         { std::lock_guard lock(packetMutex); queue.clear(); queuedBytes = 0; gotVideo = false; }
         stop = false; failed = false; totalBytes = 0; ioDeadline = 0;
-        worker = std::thread([this, url = std::move(url), startup = std::move(startup), runGeneration = ++generation] {
-            Run(url, startup, runGeneration);
+        worker = std::thread([this, url = std::move(url), startup = std::move(startup), deviceMeta = std::move(deviceMeta), runGeneration = ++generation] {
+            Run(url, startup, deviceMeta, runGeneration);
         });
         return true;
     }

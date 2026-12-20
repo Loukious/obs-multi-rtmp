@@ -28,6 +28,8 @@ struct TikTokDualAccess {
 };
 TikTokDualAccess lookup_tiktok_dual_access(TikTokStudioAccountCredentials account);
 QVector<TikTokStudioGameTag> fetch_tiktok_game_tags(const QByteArray &cookie_jar, QString *error);
+QString update_tiktok_live_category(TikTokStudioAccountCredentials account, const QString &room_id,
+    const QString &anchor_id, const QString &topic_id, const QString &game_id);
 QString ping_tiktok_live(TikTokStudioLive &live, int status);
 QString end_tiktok_live(TikTokStudioLive &live);
 struct TikTokLiveStats {

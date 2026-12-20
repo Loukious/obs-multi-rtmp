@@ -50,6 +50,11 @@ private:
     QLabel* categoryLabel_;
     QLineEdit* token_;
     QLineEdit* rapidApiKey_;
+    QCheckBox* useCustomSigner_;
+    QLabel* signerApiUrlLabel_;
+    QLineEdit* signerApiUrl_;
+    QLabel* signerApiKeyHeaderLabel_;
+    QLineEdit* signerApiKeyHeader_;
     QLineEdit* cookieFile_;
     QComboBox* client_;
     QWidget* mobileOptions_;

@@ -9,6 +9,13 @@ struct GlobalConfigUpdateContext;
 struct OutputTargetConfig;
 using OutputTargetConfigPtr = std::shared_ptr<OutputTargetConfig>;
 
+struct StreamBandwidthEntry {
+    QString name;
+    double kbps = 0.0;
+    int droppedFrames = 0;
+    int totalFrames = 0;
+};
+
 class PushWidget : virtual public QWidget {
 public:
     virtual ~PushWidget() {}
@@ -25,6 +32,7 @@ public:
     // while the target is live also force-stops it.
     virtual bool GetEnabled() = 0;
     virtual void SetEnabled(bool enabled) = 0;
+    virtual std::vector<StreamBandwidthEntry> GetLiveBandwidth() const { return {}; }
 };
 
 PushWidget* createPushWidget(const std::string& targetId, QWidget* parent = nullptr,

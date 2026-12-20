@@ -1,4 +1,5 @@
 #include "tiktok-native/mobile_profile.hpp"
+#include "tiktok-native/hosted_signing_service.hpp"
 #include <QJsonDocument>
 #include "connection-settings.h"
 #include "connection-login.h"
@@ -35,7 +36,15 @@ const char* ValidateConnectionSettings(const OutputTargetConfig& config)
             return "Error.StreamlabsToken";
     } else if (config.connectionMethod == ConnectionMethod::TikTokLiveStudio) {
         if (!config.tiktokLiveSettings.Valid()) return "Error.ContentDisclosure";
-        if (QString::fromStdString(config.rapidApiKey).trimmed().isEmpty())
+        HostedSigningServiceConfig signer;
+        signer.base_url = HostedSigningServiceConfig::resolve_url(QString::fromStdString(config.signerApiUrl));
+        signer.api_key = QString::fromStdString(config.rapidApiKey).trimmed();
+        signer.api_key_header = QString::fromStdString(config.signerApiKeyHeader).trimmed();
+        if (!signer.url_valid())
+            return "Error.SignerUrl";
+        if (!HostedSigningServiceConfig::valid_header_name(signer.api_key_header))
+            return "Error.SignerHeader";
+        if (!signer.valid())
             return "Error.RapidApiKey";
         const auto path = QString::fromStdString(config.cookieFilePath);
         if (path.trimmed().isEmpty())
@@ -173,9 +182,30 @@ ConnectionSettingsWidget::ConnectionSettingsWidget(QWidget* customSettings, QWid
     });
     static_cast<QHBoxLayout*>(rapidApiRow->layout())->addWidget(getApiKey);
     liveStudio->addRow(obs_module_text("Connection.RapidApiKey"), rapidApiRow);
+    useCustomSigner_ = new QCheckBox(obs_module_text("Connection.UseCustomSigner"), liveStudioSettings_);
+    useCustomSigner_->setObjectName("useCustomSigner");
+    liveStudio->addRow(useCustomSigner_);
+    signerApiUrlLabel_ = new QLabel(obs_module_text("Connection.SignerUrl"), liveStudioSettings_);
+    signerApiUrl_ = new QLineEdit(liveStudioSettings_);
+    signerApiUrl_->setObjectName("signerApiUrl");
+    signerApiUrl_->setPlaceholderText(obs_module_text("Connection.SignerUrlPlaceholder"));
+    liveStudio->addRow(signerApiUrlLabel_, signerApiUrl_);
+    signerApiKeyHeaderLabel_ = new QLabel(obs_module_text("Connection.SignerHeader"), liveStudioSettings_);
+    signerApiKeyHeader_ = new QLineEdit(liveStudioSettings_);
+    signerApiKeyHeader_->setObjectName("signerApiKeyHeader");
+    signerApiKeyHeader_->setPlaceholderText(obs_module_text("Connection.SignerHeaderPlaceholder"));
+    liveStudio->addRow(signerApiKeyHeaderLabel_, signerApiKeyHeader_);
     auto quota = new RapidApiQuotaWidget(liveStudioSettings_);
     liveStudio->addRow(quota);
     QObject::connect(rapidApiKey_, &QLineEdit::textChanged, quota, &RapidApiQuotaWidget::SetApiKey);
+    const auto syncSignerQuota = [this, quota] {
+        quota->SetSignerUrl(useCustomSigner_->isChecked() ? signerApiUrl_->text() : QString());
+    };
+    QObject::connect(signerApiUrl_, &QLineEdit::textChanged, this, syncSignerQuota);
+    QObject::connect(useCustomSigner_, &QCheckBox::toggled, this, [this, syncSignerQuota] {
+        syncSignerQuota();
+        UpdateVisibility();
+    });
     auto cookieRow = new QWidget(liveStudioSettings_);
     auto cookieLayout = new QHBoxLayout(cookieRow);
     cookieLayout->setContentsMargins(0, 0, 0, 0);
@@ -313,7 +343,7 @@ ConnectionSettingsWidget::ConnectionSettingsWidget(QWidget* customSettings, QWid
         if (methodChanged_)
             methodChanged_();
     });
-    for (auto field : {token_, rapidApiKey_, cookieFile_, deviceId_, installId_})
+    for (auto field : {token_, rapidApiKey_, signerApiUrl_, signerApiKeyHeader_, cookieFile_, deviceId_, installId_})
     {
         QObject::connect(field, &QLineEdit::textChanged, error_, &QWidget::hide);
         QObject::connect(field, &QLineEdit::textChanged, this, [this] { RefreshAccountLookup(); });
@@ -336,6 +366,11 @@ void ConnectionSettingsWidget::UpdateVisibility()
     const bool screenCapture = broadcastType_->currentData().toString() == "screen_record";
     orientation_->setVisible(screenCapture);
     orientationLabel_->setVisible(screenCapture);
+    const bool customSigner = useCustomSigner_->isChecked();
+    signerApiUrlLabel_->setVisible(customSigner);
+    signerApiUrl_->setVisible(customSigner);
+    signerApiKeyHeaderLabel_->setVisible(customSigner);
+    signerApiKeyHeader_->setVisible(customSigner);
     error_->hide();
     RefreshAccountLookup();
     UpdateDualAccess();
@@ -350,6 +385,12 @@ void ConnectionSettingsWidget::Load(const OutputTargetConfig& config)
     method_->setCurrentIndex(index < 0 ? 0 : index);
     token_->setText(QString::fromStdString(config.streamlabsAccessToken));
     rapidApiKey_->setText(QString::fromStdString(config.rapidApiKey));
+    {
+        QSignalBlocker blockSigner(useCustomSigner_);
+        useCustomSigner_->setChecked(!config.signerApiUrl.empty() || !config.signerApiKeyHeader.empty());
+    }
+    signerApiUrl_->setText(QString::fromStdString(config.signerApiUrl));
+    signerApiKeyHeader_->setText(QString::fromStdString(config.signerApiKeyHeader));
     cookieFile_->setText(QString::fromStdString(config.cookieFilePath));
     deviceProfiles_ = config.tiktokDeviceProfiles.is_object() ? config.tiktokDeviceProfiles : nlohmann::json::object();
     deviceClient_ = config.tiktokClient;
@@ -377,6 +418,8 @@ void ConnectionSettingsWidget::Save(OutputTargetConfig& config) const
     config.connectionMethod = static_cast<ConnectionMethod>(method_->currentData().toInt());
     config.streamlabsAccessToken = token_->text().trimmed().toStdString();
     config.rapidApiKey = rapidApiKey_->text().trimmed().toStdString();
+    config.signerApiUrl = useCustomSigner_->isChecked() ? signerApiUrl_->text().trimmed().toStdString() : "";
+    config.signerApiKeyHeader = useCustomSigner_->isChecked() ? signerApiKeyHeader_->text().trimmed().toStdString() : "";
     config.cookieFilePath = cookieFile_->text().trimmed().toStdString();
     config.tiktokClient = deviceClient_;
     config.tiktokDeviceProfiles = deviceProfiles_;
@@ -419,6 +462,8 @@ bool ConnectionSettingsWidget::Validate()
     QWidget* field = method_;
     if (key == "Error.StreamlabsToken") field = token_;
     else if (key == "Error.RapidApiKey") field = rapidApiKey_;
+    else if (key == "Error.SignerUrl") field = signerApiUrl_;
+    else if (key == "Error.SignerHeader") field = signerApiKeyHeader_;
     else if (key.startsWith("Error.CookieFile")) field = cookieFile_;
     else if (key == "Error.TikTokDeviceIds") field = installId_->text().isEmpty() ? installId_ : deviceId_;
     else if (key == "Error.TikTokTopic" || key == "Error.TikTokGame")

@@ -31,6 +31,12 @@ void RapidApiQuotaWidget::SetApiKey(const QString& key)
     Refresh();
 }
 
+void RapidApiQuotaWidget::SetSignerUrl(const QString& url)
+{
+    service_.base_url = HostedSigningServiceConfig::resolve_url(url);
+    Refresh();
+}
+
 void RapidApiQuotaWidget::Refresh()
 {
     const auto quota = ReadRapidApiQuota(service_);

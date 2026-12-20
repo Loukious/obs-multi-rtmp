@@ -29,7 +29,8 @@ QJsonObject mobile_profile_defaults(QJsonObject profile)
 {
     if (mobile_is_ios(profile)) {
         if (!profile.contains("app_version")) profile["app_version"] = "46.5.0";
-        if (!profile.contains("channel")) profile["channel"] = "TestFlight_online";
+        if (!profile.contains("channel") || profile.value("channel").toString() == "TestFlight_online")
+            profile["channel"] = "App Store";
         for (const auto key : {"header_sdk", "frame_sdk"}) {
             auto context = profile.value(key).toObject();
             if (context.value("sdk_version").toString().endsWith("-android") || context.contains("rk_k")) context = {};
@@ -129,6 +130,16 @@ TikTokParams mobile_request_params(const TikTokStudioAccountCredentials &account
     values["update_version_code"] = profile.value("update_version_code").toString(values["manifest_version_code"]);
     values["ttnet_version"] = profile.value("ttnet_version").toString("4.2.243.66-tiktok");
     values["cronet_version"] = profile.value("cronet_version").toString("093e42e6_2026-09-28");
+    values["ac"] = "wifi";
+    values["is_pad"] = "0";
+    values["app_type"] = "normal";
+    values["ssmix"] = "a";
+    values["abi"] = fingerprint.value("cpu_abi").toString("arm64-v8a");
+    values["locale"] = "en";
+    const QString regionVal = values.value("region", QStringLiteral("US"));
+    if (!values.contains("sys_region")) values["sys_region"] = regionVal;
+    if (!values.contains("carrier_region")) values["carrier_region"] = regionVal;
+    if (!values.contains("op_region")) values["op_region"] = regionVal;
     values.remove("webcast_sdk_version");
     if (!webcastSdk.isEmpty()) values["webcast_sdk_version"] = webcastSdk;
     values["language"] = values["app_language"] = values["webcast_language"] = "en";
@@ -153,6 +164,29 @@ TikTokParams mobile_create_form(const QString &title, const QString &topic_id, c
         {"has_commerce_goods", "false"}, {"deco_list", ""}, {"hold_living_room", "1"},
         {"create_source", "0"}, {"chat_l_2", "1"},
         {"timestamp", QString::number(timestamp_ms)}};
+    if (!ios) {
+        if (profile.value("broadcast_type").toString("video") == "video") {
+            form.append(QPair<QString, QString>{"probe_recommend_resolution", "0"});
+            form.append(QPair<QString, QString>{"is_user_select", "0"});
+        }
+        const TikTokParams androidCommon{
+            {"optout_gift_gallery", "false"}, {"chat_sub_only_auth", "2"},
+            {"transaction_history", "0"}, {"shopping_ranking", "0"}, {"friend_rank_switch", "0"},
+            {"live_sub_only", "0"}, {"disable_preview_sub_only", "0"},
+            {"star_comment_switch", "false"}, {"grant_group", "0"}, {"grant_level", "0"},
+            {"star_comment_qualification", "false"}, {"live_sub_only_use_music", "0"},
+            {"allow_preview_duration_exp", "0"}, {"live_sub_only_tier", "0"}, {"live_sub_only_month", "0"},
+            {"event_id", "0"}, {"mobile_binded", "0"}, {"mobile_validated", "0"},
+            {"screenshot_cover_status", "0"}, {"spam_comments", "1"},
+            {"community_flagged_chat_auth", "2"}, {"community_flagged_chat_review_auth", "2"},
+            {"enigma_whisper", "2"}, {"caption", "0"}, {"group_chat_id", "0"},
+            {"enable_http_dns", "0"}, {"mute_duration", "0"}, {"comment_tray_switch", "1"},
+            {"account_level_age_restricted", "0"}, {"multi_guest_group_chat_auto_approve", "0"},
+            {"is_gps_enabled", "false"}, {"enable_stream_translation", "false"},
+            {"ai_beauty_usage_state", "0"}, {"ai_beauty_agree_state", "0"},
+        };
+        form += androidCommon;
+    }
     if (profile.value("broadcast_type").toString("video") == "screen_record") {
         form.append(QPair<QString, QString>{"screen_shot", "1"});
         if (!ios) form.append(QPair<QString, QString>{"live_room_mode", "4"});
@@ -179,14 +213,36 @@ TikTokParams mobile_create_form(const QString &title, const QString &topic_id, c
 QJsonObject mobile_frame_context(const QJsonObject &profile)
 {
     const auto saved = mobile_profile_defaults(profile).value("frame_sdk").toObject();
-    return saved.isEmpty() ? QJsonObject{{"sdk_version", "v05.03.01-ov-android"}, {"rk_k", 0},
-        {"metadata_field6", 270088}, {"metadata_field7", 4}, {"captured_rule_1008", false}} : saved;
+    // The live app's registry holds the "*" rule 229 (version 1008), which matches
+    // /live/ms/framesign: collection succeeds (field 7 = 3) with one evidence record.
+    // field 7 = 4 with no evidence is only the empty-registry fixture state.
+    // Profiles saved by older builds (or the GUI) carry that fixture default verbatim; it was
+    // never a user choice, so it is upgraded like an empty context.
+    const QJsonObject fixtureDefault{{"sdk_version", "v05.03.01-ov-android"}, {"rk_k", 0},
+        {"metadata_field6", 270088}, {"metadata_field7", 4}, {"captured_rule_1008", false}};
+    return saved.isEmpty() || saved == fixtureDefault ? QJsonObject{{"sdk_version", "v05.03.01-ov-android"}, {"rk_k", 0},
+        {"metadata_field6", 270088}, {"metadata_field7", 3}, {"captured_rule_1008", true}} : saved;
 }
 
 QByteArray mobile_user_agent(const QJsonObject &profile)
 {
     const auto normalized = mobile_profile_defaults(profile);
-    const auto platform = normalized.value("mobile_platform").toString("android");
-    const auto name = platform == "ipad" ? "iPad" : platform == "iphone" ? "iPhone" : "Android";
-    return normalized.value("user_agent").toString("TikTok/" + normalized.value("app_version").toString() + " (" + name + ")").toUtf8();
+    const auto explicitUa = normalized.value("user_agent").toString().trimmed();
+    if (!explicitUa.isEmpty()) return explicitUa.toUtf8();
+    const auto fp = normalized.value("fingerprint").toObject();
+    const auto version = normalized.value("app_version").toString();
+    if (mobile_is_ios(normalized)) {
+        const auto platform = normalized.value("mobile_platform").toString("iphone");
+        const auto device = platform == "ipad" ? QStringLiteral("iPad") : QStringLiteral("iPhone");
+        const auto osVersion = fp.value("os_version").toString("17.6.1");
+        int rv = 0;
+        for (const auto &part : version.split('.')) rv = rv * 100 + part.toInt();
+        return QStringLiteral("TikTok %1 rv:%2 (%3; iOS %4; en_US) Cronet")
+            .arg(version).arg(rv).arg(device, osVersion).toUtf8();
+    }
+    const auto versionCode = normalized.value("version_code").toVariant().toString();
+    const auto osVersion = fp.value("os_version").toString("14");
+    const auto model = fp.value("model").toString("Pixel 8");
+    return QStringLiteral("com.zhiliaoapp.musically/%1 (Linux; U; Android %2; en_US; %3; Build/UP1A.231005.007;tt-ok/3.12.13.4-tiktok)")
+        .arg(versionCode.isEmpty() ? QStringLiteral("2024709030") : versionCode, osVersion, model).toUtf8();
 }

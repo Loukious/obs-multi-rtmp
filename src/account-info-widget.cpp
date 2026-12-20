@@ -1,4 +1,5 @@
 #include "account-info-widget.h"
+#include "tiktok-native/hosted_signing_service.hpp"
 #include "json-util.hpp"
 #include <obs-module.h>
 #include <QFormLayout>
@@ -73,7 +74,11 @@ const char *AccountInfoWidget::InputHint() const
     if (request_.connectionMethod == ConnectionMethod::Custom) return "Account.NotApplicable";
     if (request_.connectionMethod == ConnectionMethod::Streamlabs)
         return request_.streamlabsAccessToken.empty() ? "Account.EnterToken" : nullptr;
-    return request_.rapidApiKey.empty() || request_.cookieFilePath.empty() ? "Account.EnterCookies" : nullptr;
+    HostedSigningServiceConfig signer;
+    signer.base_url = HostedSigningServiceConfig::resolve_url(QString::fromStdString(request_.signerApiUrl));
+    signer.api_key = QString::fromStdString(request_.rapidApiKey).trimmed();
+    signer.api_key_header = QString::fromStdString(request_.signerApiKeyHeader).trimmed();
+    return !signer.valid() || request_.cookieFilePath.empty() ? "Account.EnterCookies" : nullptr;
 }
 
 static std::string LookupIdentity(const OutputTargetConfig& config)
@@ -81,8 +86,8 @@ static std::string LookupIdentity(const OutputTargetConfig& config)
     nlohmann::json identity{{"method", static_cast<int>(config.connectionMethod)}};
     if (config.connectionMethod == ConnectionMethod::Streamlabs) identity["token"] = config.streamlabsAccessToken;
     else if (config.connectionMethod == ConnectionMethod::TikTokLiveStudio)
-        identity.update({{"key", config.rapidApiKey}, {"cookies", config.cookieFilePath},
-            {"client", config.tiktokClient}, {"devices", config.tiktokDeviceProfiles}});
+        identity.update({{"key", config.rapidApiKey}, {"signer", config.signerApiUrl}, {"signerHeader", config.signerApiKeyHeader},
+            {"cookies", config.cookieFilePath}, {"client", config.tiktokClient}, {"devices", config.tiktokDeviceProfiles}});
     return identity.dump();
 }
 
@@ -95,6 +100,8 @@ void AccountInfoWidget::SetConfig(const OutputTargetConfig &config)
         request.streamlabsAccessToken = config.streamlabsAccessToken;
     } else if (config.connectionMethod == ConnectionMethod::TikTokLiveStudio) {
         request.rapidApiKey = config.rapidApiKey;
+        request.signerApiUrl = config.signerApiUrl;
+        request.signerApiKeyHeader = config.signerApiKeyHeader;
         request.cookieFilePath = config.cookieFilePath;
         request.tiktokClient = config.tiktokClient;
         request.tiktokDeviceProfiles = config.tiktokDeviceProfiles;

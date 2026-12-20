@@ -3,7 +3,8 @@
 #include "tiktok-native/live_client.hpp"
 
 void RegisterTikTokStatsDock();
-void AddTikTokStatsRoom(const QString& room, const QString& targetName, const TikTokStudioAccountCredentials& account);
+void AddTikTokStatsRoom(const QString& room, const QString& targetName, const TikTokStudioAccountCredentials& account,
+    const QString& anchorId = {}, const QString& topicId = {}, const QString& gameId = {}, const QString& gameName = {});
 void RemoveTikTokStatsRoom(const QString& room);
 void StopTikTokStatsDock();
 

@@ -88,11 +88,24 @@ int main()
 	HostedSigningServiceConfig api;
 	api.api_key = QStringLiteral("fixture-key");
 	passed &= expect(api.valid(), "default RapidAPI endpoint was rejected");
-	api.base_url = QUrl(QStringLiteral("https://rapidapi.com.evil.example/"));
-	passed &= expect(!api.valid(), "a lookalike RapidAPI hostname was accepted");
+	api.base_url = QUrl(QStringLiteral("https://signer.example.com/v1/"));
+	passed &= expect(api.valid(), "a custom HTTPS signer endpoint was rejected");
+	api.api_key.clear();
+	passed &= expect(api.valid(), "a custom non-RapidAPI signer without an API key was rejected");
+	api.base_url = QUrl(QStringLiteral("http://localhost:8080/"));
+	passed &= expect(api.valid(), "a local HTTP signer endpoint was rejected");
+	api.base_url = QUrl(QStringLiteral("http://signer.example.com/"));
+	passed &= expect(!api.valid(), "a remote non-HTTPS signer endpoint was accepted");
 	api.base_url = QUrl(QStringLiteral("https://tiktok-live-studio-api-signer1.p.rapidapi.com/"));
+	passed &= expect(!api.valid(), "a RapidAPI endpoint without an API key was accepted");
 	api.api_key = QStringLiteral("fixture-key\r\nInjected: value");
 	passed &= expect(!api.valid(), "a RapidAPI key containing a header break was accepted");
+	api.api_key = QStringLiteral("fixture-key");
+	api.api_key_header = QStringLiteral("X-API-Key");
+	passed &= expect(api.valid() && api.effective_api_key_header() == "X-API-Key",
+		"a valid custom API key header name was rejected");
+	api.api_key_header = QStringLiteral("Bad: Header");
+	passed &= expect(!api.valid(), "an invalid custom API key header name was accepted");
 
 	const FrameSignBatch rejected = FrameSignClient::parse_batch_response(
 		QByteArrayLiteral("{\"success\":false,\"error\":\"quota exceeded\"}"), 429, input);

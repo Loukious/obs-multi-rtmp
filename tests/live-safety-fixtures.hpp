@@ -53,7 +53,7 @@ inline void LiveSafetyFixtures()
                 const auto contentTypes = std::count_if(headers.begin(), headers.end(), [](const auto& header) {
                     return header.first.compare("Content-Type", Qt::CaseInsensitive) == 0;
                 });
-                Check(contentTypes == 1, "Android violation GET sends a single Content-Type header");
+                Check(contentTypes == 0, "Android violation GET omits Content-Type header");
             }
             auto records = extraRecords;
             if (listed) records.prepend(record);

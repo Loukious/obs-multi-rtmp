@@ -11,6 +11,10 @@ struct TikTokChatMessage {
     QString id, room, name, text, giftCombo;
     qint64 timestamp = 0;
     bool gift = false;
+    bool like = false;
+    bool join = false;
+    quint64 likeCount = 0;
+    QString color;
 };
 
 struct TikTokChatBatch {

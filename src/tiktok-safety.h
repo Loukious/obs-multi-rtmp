@@ -22,6 +22,10 @@ TikTokSafetyContext MakeTikTokSafetyContext(const OutputTargetConfig& config);
 QDialog* ShowTikTokSafety(TikTokSafetyContext context, const QVector<QJsonObject>& records = {},
     TikTokSafetyBackend backend = {}, QWidget* parent = nullptr);
 void OpenTikTokSafety(const OutputTargetConfig& config, QWidget* parent);
+void RegisterLiveTikTokSafetyContext(const QString& roomId, TikTokSafetyContext context);
+void UnregisterLiveTikTokSafetyContext(const QString& roomId);
+bool HasLiveTikTokSafetyContext();
+bool OpenLiveTikTokSafety(const QString& roomId = {}, QWidget* parent = nullptr);
 void ShutdownTikTokSafety();
 // Retain the monitor until pending results and one final disconnect check finish.
 void FinishTikTokSafety(std::unique_ptr<TikTokSafetyMonitor> monitor);

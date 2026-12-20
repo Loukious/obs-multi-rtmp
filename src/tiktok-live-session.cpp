@@ -86,10 +86,20 @@ void WaitForNetwork(const QString &label, const std::function<void()> &work, std
 struct TikTokLiveSession::State {
     TikTokStudioLive live;
     TikTokStudioAccountCredentials chatAccount, statsAccount;
-    QString chatRoom, chatName;
+    QString chatRoom, chatName, topicId, gameId, gameName;
     HostedSigningServiceConfig signer;
     FrameSignInput frameInput;
     QByteArray startupMetadata;
+    // Every client pre-signs a five-minute window per request and refills it once less
+    // than a minute remains: desktop signs each second (LIVE Studio's 1 s cadence), mobile
+    // the app's 30 s timer ticks, each with its own timestamp and index.
+    static constexpr int signWindowSeconds = 300;
+    static constexpr int signRefillSeconds = 60;
+    static constexpr qint64 mobilePeriodMs = 30000;
+    static constexpr int mobileTicksPerRequest = signWindowSeconds * 1000 / mobilePeriodMs;
+    // Mobile keeps publishing its newest tick for this long after a refill failure.
+    static constexpr qint64 mobileSignatureMaxAgeSeconds = 95;
+    qint64 mobileNextTickMs = 0;
     struct Feed {
         State* owner;
         std::unique_ptr<SignedSeiSession> metadata;
@@ -128,11 +138,31 @@ struct TikTokLiveSession::State {
         if (error.isEmpty()) error = std::move(message);
         failed = true;
     }
+    FrameSignBatch SignWindow(qint64 nowMs)
+    {
+        if (!frameInput.mobile)
+            return FrameSignClient::fetch_batch(signer, frameInput, nowMs / 1000, signWindowSeconds, 1, &cancelled, nowMs);
+        // Ticks missed during an outage keep their indices, as the app's timer would.
+        while (mobileNextTickMs + mobilePeriodMs <= nowMs) {
+            mobileNextTickMs += mobilePeriodMs;
+            frameInput.signed_index->fetch_add(1);
+        }
+        const auto first = frameInput.signed_index->load();
+        auto batch = FrameSignClient::fetch_mobile_ticks(signer, frameInput, mobileNextTickMs, mobilePeriodMs,
+            mobileTicksPerRequest, first, &cancelled);
+        // Indices are committed only for signed ticks, so a failed refill can be retried.
+        if (batch.valid()) {
+            frameInput.signed_index->store(first + batch.signatures.size());
+            mobileNextTickMs += batch.signatures.size() * mobilePeriodMs;
+        }
+        return batch;
+    }
     bool Wait(int seconds)
     {
         std::unique_lock lock(wakeMutex);
         return wake.wait_for(lock, std::chrono::seconds(seconds), [this] { return cancelled.load(); });
     }
+
     static void Packet(obs_output_t *, encoder_packet *packet, encoder_packet_time *, void *opaque)
     {
         auto &feed = *static_cast<Feed *>(opaque);
@@ -213,6 +243,8 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
     }
     auto &account = s.live.account;
     account.rapidapi_key = QString::fromStdString(config.rapidApiKey);
+    account.signer_api_url = HostedSigningServiceConfig::resolve_url(QString::fromStdString(config.signerApiUrl)).toString();
+    account.signer_api_key_header = QString::fromStdString(config.signerApiKeyHeader).trimmed();
     account.mobile = config.tiktokClient == "mobile";
     const auto devices = config.tiktokDeviceProfiles.is_object() ? config.tiktokDeviceProfiles : nlohmann::json::object();
     const auto profile = devices.contains(config.tiktokClient) && devices[config.tiktokClient].is_object()
@@ -224,8 +256,10 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
     QString cookieError;
     account.cookie_jar = read_tiktok_cookie_file(QString::fromStdString(config.cookieFilePath), &cookieError);
     if (!cookieError.isEmpty()) { s.Fail(cookieError); return false; }
+    s.signer.base_url = HostedSigningServiceConfig::resolve_url(account.signer_api_url);
     s.signer.api_key = account.rapidapi_key;
-    if (!s.signer.valid()) { s.Fail("Enter a valid RapidAPI key."); return false; }
+    s.signer.api_key_header = account.signer_api_key_header;
+    if (!s.signer.valid()) { s.Fail("Enter a valid signer URL and API key."); return false; }
     if (!s.Reserve(AccountKey(account.cookie_jar), s.accountLease)) {
         s.Fail("This TikTok account already has a starting or running target."); return false;
     }
@@ -250,7 +284,8 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
             s.frameInput.device_id = account.device_id;
             s.frameInput.uid = s.live.owner_user_id;
             s.frameInput.room_id = s.live.room_id;
-            SignedSeiConfig sei{s.frameInput.aid, s.frameInput.uid, s.frameInput.device_id, s.frameInput.room_id, account.mobile};
+            SignedSeiConfig sei{s.frameInput.aid, s.frameInput.uid, s.frameInput.device_id, s.frameInput.room_id,
+                account.mobile, account.mobile && mobile_is_ios(account.device_profile)};
             s.frameInput.signed_index->store(1);
             const auto signingMs = QDateTime::currentMSecsSinceEpoch();
             s.startupMetadata.clear();
@@ -263,7 +298,9 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
                 if (result.frame_type != "1") { s.Fail("The signer returned invalid mobile startup metadata."); return; }
                 s.startupMetadata = result.compact_json();
             }
-            auto batch = FrameSignClient::fetch_batch(s.signer, s.frameInput, signingMs / 1000, 300, 1, &s.cancelled, signingMs);
+            // The mobile timer's first periodic tick fires immediately (interval(0, 30 s)).
+            s.mobileNextTickMs = signingMs;
+            const auto batch = s.SignWindow(signingMs);
             if (!batch.valid()) { s.Fail(batch.error); return; }
             for (auto output : outputs) {
                 auto feed = std::make_unique<State::Feed>();
@@ -291,6 +328,9 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
     if (s.failed) { Stop(); return false; }
     s.chatRoom = s.live.room_id;
     s.chatName = config.name.empty() ? s.live.account.username : QString::fromStdString(config.name);
+    s.topicId = QString::fromStdString(config.tiktokTopicId);
+    s.gameId = QString::fromStdString(config.tiktokGameId);
+    s.gameName = QString::fromStdString(config.tiktokGameName);
     s.statsAccount = s.live.account;
     // The chat request uses Studio identity even for a mobile-created LIVE.
     s.chatAccount = s.live.account;
@@ -306,13 +346,25 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
     for (const auto &feed : s.feeds) {
         auto *settings = obs_output_get_settings(feed->output);
         obs_data_set_string(settings, TikTokStartupMetadataSetting, s.startupMetadata.constData());
+        if (s.live.account.mobile) {
+            const auto &profile = s.live.account.device_profile;
+            const auto fp = profile.value("fingerprint").toObject();
+            const bool ios = mobile_is_ios(profile);
+            obs_data_set_string(settings, TikTokMetadataPlatformSetting, ios ? "ios" : "android");
+            const auto model = fp.value("model").toString().toUtf8();
+            const auto osVer = fp.value("os_version").toString().toUtf8();
+            if (!model.isEmpty()) obs_data_set_string(settings, TikTokMetadataModelSetting, model.constData());
+            if (!osVer.isEmpty()) obs_data_set_string(settings, TikTokMetadataOsVersionSetting, osVer.constData());
+        }
         obs_output_update(feed->output, settings);
         obs_data_release(settings);
     }
-    if (config.monitorTikTokViolations) {
+    {
         auto context = MakeTikTokSafetyContext(config);
         context.account = s.live.account; context.userId = s.live.owner_user_id; context.roomId = s.live.room_id;
-        s.safety = std::make_unique<TikTokSafetyMonitor>(std::move(context));
+        RegisterLiveTikTokSafetyContext(s.live.room_id, context);
+        if (config.monitorTikTokViolations)
+            s.safety = std::make_unique<TikTokSafetyMonitor>(std::move(context));
     }
     if (!s.live.account.mobile)
         s.reporter = std::make_unique<TikTokTnsReporter>(s.live, outputs, QString::fromStdString(config.tiktokTopicId),
@@ -331,20 +383,20 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
         }
     });
     s.signatures = std::thread([&s] {
-        qint64 nextMobile = QDateTime::currentSecsSinceEpoch() + 15;
+        // Same policy for every client: refill the pre-signed window once less than a minute
+        // remains, retry a failed refill every 5 s, and stop only when nothing current is left.
+        const qint64 maxAge = s.frameInput.mobile ? State::mobileSignatureMaxAgeSeconds : 0;
         while (!s.Wait(1)) {
-            const auto signingMs = QDateTime::currentMSecsSinceEpoch();
-            const auto now = signingMs / 1000;
-            if (s.frameInput.mobile ? now < nextMobile : s.feeds.front()->metadata->cache_last_timestamp() > now + 60) continue;
+            const auto nowMs = QDateTime::currentMSecsSinceEpoch();
+            const auto now = nowMs / 1000;
+            const auto last = s.feeds.front()->metadata->cache_last_timestamp();
+            if (last > now + State::signRefillSeconds) continue;
             try {
-                const auto batch = FrameSignClient::fetch_batch(s.signer, s.frameInput, now, 300, 1, &s.cancelled, signingMs);
+                const auto batch = s.SignWindow(nowMs);
                 if (batch.valid()) {
                     for (const auto& feed : s.feeds) feed->metadata->merge_signatures(batch.signatures);
-                    nextMobile = QDateTime::currentSecsSinceEpoch() + 15;
                 } else {
-                    if (s.feeds.front()->metadata->cache_last_timestamp() < now - (s.frameInput.mobile ? 25 : 0)) {
-                        s.Fail(batch.error); return;
-                    }
+                    if (last < now - maxAge) { s.Fail(batch.error); return; }
                     if (s.Wait(5)) return;
                 }
             } catch (...) { s.Fail("TikTok frame signing failed."); return; }
@@ -362,6 +414,7 @@ void TikTokLiveSession::Stop()
     if (s.adopted) {
         RemoveTikTokChatRoom(s.chatRoom);
         RemoveTikTokStatsRoom(s.chatRoom);
+        UnregisterLiveTikTokSafetyContext(s.chatRoom);
     }
     if (s.reporter) s.reporter->Stop();
     if (s.safety) {
@@ -412,7 +465,7 @@ void TikTokLiveSession::ConfirmStarted() {
     if (s.awaitingMedia) return;
     s.adopted = true;
     AddTikTokChatRoom(s.chatRoom, s.chatName, s.chatAccount);
-    AddTikTokStatsRoom(s.chatRoom, s.chatName, s.statsAccount);
+    AddTikTokStatsRoom(s.chatRoom, s.chatName, s.statsAccount, s.live.owner_user_id, s.topicId, s.gameId, s.gameName);
     if (s.safety) s.safety->Start();
     if (s.reporter) s.reporter->Start();
 }

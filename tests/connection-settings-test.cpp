@@ -1008,6 +1008,83 @@ static void CheckQuotaMeter(const QString& screenshotDir)
     SetRapidApiQuotaDirectory({});
 }
 
+static void CheckCustomSignerUrl()
+{
+    QTemporaryDir temp;
+    QFile cookie(temp.filePath("cookies.txt"));
+    Check(cookie.open(QIODevice::WriteOnly), "Create cookie fixture for custom signer");
+    cookie.write("sessionid=test");
+    cookie.close();
+
+    OutputTargetConfig config;
+    config.connectionMethod = ConnectionMethod::TikTokLiveStudio;
+    config.cookieFilePath = cookie.fileName().toStdString();
+    config.tiktokTopicId = "6";
+
+    // Default RapidAPI signer requires an API key.
+    Check(std::string(ValidateConnectionSettings(config)) == "Error.RapidApiKey",
+        "Default signer still requires a RapidAPI key");
+
+    // Custom HTTPS signer works with or without an API key.
+    config.signerApiUrl = "https://signer.example.com/v1/";
+    Check(ValidateConnectionSettings(config) == nullptr,
+        "Custom HTTPS signer without API key is valid");
+
+    // Local HTTP signer works.
+    config.signerApiUrl = "http://localhost:8787/";
+    Check(ValidateConnectionSettings(config) == nullptr,
+        "Local HTTP signer is valid");
+
+    // Remote non-HTTPS signer is rejected.
+    config.signerApiUrl = "http://signer.example.com/";
+    Check(std::string(ValidateConnectionSettings(config)) == "Error.SignerUrl",
+        "Remote non-HTTPS signer URL is rejected");
+
+    // Persistence + UI round-trip.
+    config.signerApiUrl = "https://custom-signer.example.org/api/";
+    config.signerApiKeyHeader = "X-API-Key";
+    config.rapidApiKey = "custom-key";
+    Check(ValidateConnectionSettings(config) == nullptr, "Valid custom signer header passes validation");
+    config.signerApiKeyHeader = "Bad: Header";
+    Check(std::string(ValidateConnectionSettings(config)) == "Error.SignerHeader",
+        "Invalid custom signer header fails validation");
+    config.signerApiKeyHeader = "X-API-Key";
+    MultiOutputConfig multi;
+    multi.targets.push_back(std::make_shared<OutputTargetConfig>(config));
+    const auto serialized = SerializeMultiOutputConfig(multi);
+    const auto reloaded = DeserializeMultiOutputConfig(serialized);
+    Check(reloaded.has_value() && !reloaded->targets.empty() &&
+        reloaded->targets.front()->signerApiUrl == config.signerApiUrl &&
+        reloaded->targets.front()->signerApiKeyHeader == config.signerApiKeyHeader,
+        "Custom signer URL and header persist in target config JSON");
+
+    auto custom = new QWidget;
+    ConnectionSettingsWidget widget(custom);
+    widget.Load(config);
+    auto* signerCheck = widget.findChild<QCheckBox*>("useCustomSigner");
+    auto* signerEdit = widget.findChild<QLineEdit*>("signerApiUrl");
+    auto* headerEdit = widget.findChild<QLineEdit*>("signerApiKeyHeader");
+    Check(signerCheck && signerCheck->isChecked() && signerEdit && !signerEdit->isHidden() &&
+        headerEdit && !headerEdit->isHidden() &&
+        signerEdit->text() == "https://custom-signer.example.org/api/" &&
+        headerEdit->text() == "X-API-Key",
+        "Custom signer checkbox, URL and header load into settings inputs");
+    signerEdit->setText("https://updated-signer.example.org/");
+    headerEdit->setText("X-Custom-Auth");
+    OutputTargetConfig saved;
+    widget.Save(saved);
+    Check(saved.signerApiUrl == "https://updated-signer.example.org/" &&
+        saved.signerApiKeyHeader == "X-Custom-Auth",
+        "Custom signer URL and header save from settings inputs");
+    signerCheck->setChecked(false);
+    Check(signerEdit->isHidden() && headerEdit->isHidden(),
+        "Unchecking custom signer hides both URL and header inputs");
+    widget.Save(saved);
+    Check(saved.signerApiUrl.empty() && saved.signerApiKeyHeader.empty(),
+        "Unchecking custom signer clears both saved URL and header back to default");
+    std::cout << "PASS: custom signer URL validation, persistence, and UI round-trip\n";
+}
+
 int main(int argc, char** argv)
 {
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
@@ -1019,6 +1096,7 @@ int main(int argc, char** argv)
                 translations[key.toStdString()] = locale.value(key).toString().toStdString();
         }
         CheckPersistence();
+        CheckCustomSignerUrl();
         CheckLoginControls();
         CheckLiveSettings();
         CheckQuotaMeter(argc > 2 ? QString::fromLocal8Bit(argv[2]) : QString());

@@ -34,13 +34,6 @@ struct ResponseSink {
 	bool too_large = false;
 };
 
-bool is_rapidapi_host(const QString &host)
-{
-	const QString normalized = host.trimmed().toLower();
-	return normalized == QStringLiteral("rapidapi.com") ||
-		normalized.endsWith(QStringLiteral(".rapidapi.com"));
-}
-
 size_t append_response(char *data, size_t size, size_t count, void *user_data)
 {
 	auto *sink = static_cast<ResponseSink *>(user_data);
@@ -81,8 +74,9 @@ HttpResult post_json(const HostedSigningServiceConfig &service, const QUrl &url,
 	const std::atomic_bool *cancelled)
 {
 	HttpResult result;
-	if (!service.valid() || url.scheme() != QStringLiteral("https") || !is_rapidapi_host(url.host())) {
-		result.error = QStringLiteral("The frame-signing service must use a valid RapidAPI HTTPS address and API key.");
+	if (!service.valid() || url.scheme() != service.base_url.scheme() ||
+		url.host().compare(service.base_url.host(), Qt::CaseInsensitive) != 0) {
+		result.error = QStringLiteral("The frame-signing service must use a valid signer URL and API key.");
 		return result;
 	}
 	if (cancelled && cancelled->load(std::memory_order_relaxed)) {
@@ -91,7 +85,7 @@ HttpResult post_json(const HostedSigningServiceConfig &service, const QUrl &url,
 	}
 	static const CURLcode initialized = curl_global_init(CURL_GLOBAL_DEFAULT);
 #ifdef TIKTOK_NATIVE_TESTING
-	const auto mock = fixture_request("POST", url, {{"X-RapidAPI-Key", service.api_key.toUtf8()}}, body);
+	const auto mock = fixture_request("POST", url, {{service.effective_api_key_header(), service.api_key.trimmed().toUtf8()}}, body);
 	result.status = mock.status;
 	result.body = mock.body;
 	result.headers = mock.headers;
@@ -112,9 +106,14 @@ HttpResult post_json(const HostedSigningServiceConfig &service, const QUrl &url,
 	headers = curl_slist_append(headers, "Accept: application/json");
 	headers = curl_slist_append(headers, "Content-Type: application/json");
 	const QByteArray host = url.host().toUtf8();
-	if (is_rapidapi_host(url.host())) {
-		headers = curl_slist_append(headers, (QByteArrayLiteral("X-RapidAPI-Key: ") + service.api_key.toUtf8()).constData());
-		headers = curl_slist_append(headers, (QByteArrayLiteral("X-RapidAPI-Host: ") + host).constData());
+	const QByteArray key = service.api_key.trimmed().toUtf8();
+	const QByteArray key_header = service.effective_api_key_header();
+	if (!key.isEmpty()) {
+		headers = curl_slist_append(headers, (key_header + ": " + key).constData());
+		if (HostedSigningServiceConfig::is_rapidapi_host(url.host()) ||
+			key_header.compare("X-RapidAPI-Key", Qt::CaseInsensitive) == 0) {
+			headers = curl_slist_append(headers, (QByteArrayLiteral("X-RapidAPI-Host: ") + host).constData());
+		}
 	}
 	const QByteArray encoded_url = url.toEncoded();
 	curl_easy_setopt(handle, CURLOPT_URL, encoded_url.constData());
@@ -252,14 +251,36 @@ FrameSignBatch FrameSignClient::fetch_batch(const HostedSigningServiceConfig &se
             sign_input["index"] = QString::number(input.signed_index->fetch_add(1));
         }
     }
+	QJsonValue payload = sign_input;
+	if (!input.mobile) {
+		// LIVE Studio signs JSON.stringify({aid, uid, did, roomid, frametype, timestamp});
+		// a QJsonObject would sort the keys.
+		const auto str = [](const QString &value) {
+			const QByteArray array = QJsonDocument(QJsonArray{value}).toJson(QJsonDocument::Compact);
+			return array.sliced(1, array.size() - 2);
+		};
+		payload = QString::fromUtf8("{\"aid\":" + str(input.aid) + ",\"uid\":" + str(input.uid) +
+			",\"did\":" + str(input.device_id) + ",\"roomid\":" + str(input.room_id) +
+			",\"frametype\":" + str(input.frame_type) + ",\"timestamp\":" + str(QString::number(start_timestamp_seconds)) + '}');
+	} else if (input.mobile_implementation == "ios") {
+		payload = QString::fromUtf8(ios_payload(input, sign_input.value("timestamp").toString().toLongLong(),
+			sign_input.value("index").toString().toLongLong()));
+	} else {
+		// Send the exact Android plaintext; a QJsonObject would sort keys and add frametype.
+		payload = QString::fromUtf8(android_payload(input, sign_input.value("timestamp").toString().toLongLong(),
+			sign_input.contains("index") ? sign_input.value("index").toString().toLongLong() : -1));
+	}
 	QJsonObject request{
-		{QStringLiteral("payload"), sign_input},
+		{QStringLiteral("payload"), payload},
 		{QStringLiteral("start_timestamp"), start_timestamp_seconds},
 		{QStringLiteral("duration_seconds"), std::clamp(duration_seconds, 1, 900)},
 		{QStringLiteral("step_seconds"), std::clamp(step_seconds, 1, 30)},
 	};
-	if (input.mobile)
-		request = {{"payload", sign_input}, {"implementation", input.mobile_implementation}, {"sdk_context", input.sdk_context}};
+	if (input.mobile) {
+		request = {{"payload", payload}, {"implementation", input.mobile_implementation}, {"sdk_context", input.sdk_context}};
+		if (input.mobile_implementation != "ios")
+			request["mode"] = input.frame_type.toInt();
+	}
 	const HttpResult response = post_json(service, endpoint,
 		QJsonDocument(request).toJson(QJsonDocument::Compact), cancelled);
 	const auto quota = RecordRapidApiQuota(service, response.headers);
@@ -278,6 +299,102 @@ FrameSignBatch FrameSignClient::fetch_batch(const HostedSigningServiceConfig &se
 	}
 	batch = parse_batch_response(response_body, response.status, input);
 	batch.quota = quota;
+	if (!batch.error.isEmpty() && !service.api_key.isEmpty())
+		batch.error.replace(service.api_key, QStringLiteral("<redacted>"), Qt::CaseSensitive);
+	return batch;
+}
+
+QByteArray FrameSignClient::android_payload(const FrameSignInput &input, qint64 timestamp_ms, qint64 index)
+{
+	const auto str = [](const QString &value) {
+		const QByteArray array = QJsonDocument(QJsonArray{value}).toJson(QJsonDocument::Compact);
+		return array.sliced(1, array.size() - 2);
+	};
+	QByteArray json = "{\"aid\":" + str(input.aid) + ",\"uid\":" + str(input.uid) + ",\"did\":" + str(input.device_id) +
+		",\"roomid\":" + str(input.room_id) + ",\"timestamp\":" + str(QString::number(timestamp_ms));
+	if (index >= 0)
+		json += ",\"index\":" + str(QString::number(index));
+	return json + '}';
+}
+
+QByteArray FrameSignClient::ios_payload(const FrameSignInput &input, qint64 timestamp_seconds, qint64 index)
+{
+	const auto str = [](const QString &value) {
+		const QByteArray array = QJsonDocument(QJsonArray{value}).toJson(QJsonDocument::Compact);
+		return array.sliced(1, array.size() - 2);
+	};
+	// signInfoWithType:index: fills an NSMutableDictionary (aid, uid, did, roomid, frametype,
+	// index, timestamp) and btd_jsonStringEncoded writes it with NSJSONSerialization options 0,
+	// i.e. in the hash table's slot order. For these seven keys (CFStringHash, 13-slot
+	// __NSDictionaryM with linear probing) that order is fixed:
+	return "{\"index\":" + str(QString::number(index)) + ",\"uid\":" + str(input.uid) + ",\"did\":" +
+		str(input.device_id) + ",\"roomid\":" + str(input.room_id) + ",\"aid\":" + str(input.aid) +
+		",\"timestamp\":" + str(QString::number(timestamp_seconds)) + ",\"frametype\":" + str(input.frame_type) + '}';
+}
+
+FrameSignBatch FrameSignClient::fetch_mobile_ticks(const HostedSigningServiceConfig &service, const FrameSignInput &input,
+	qint64 first_tick_ms, qint64 step_ms, int count, qint64 first_index, const std::atomic_bool *cancelled)
+{
+	FrameSignBatch batch;
+	if (!service.valid()) {
+		batch.error = QStringLiteral("A RapidAPI frame-signing key is required.");
+		return batch;
+	}
+	if (!input.mobile || first_tick_ms < 0 || step_ms < 1000 || count < 1 || first_index < 0) {
+		batch.error = QStringLiteral("Invalid mobile frame-signing tick request.");
+		return batch;
+	}
+	QUrl endpoint = service.base_url;
+	QString path = endpoint.path();
+	if (!path.endsWith(QLatin1Char('/')))
+		path += QLatin1Char('/');
+	endpoint.setPath(path + QStringLiteral("framesign/batch"));
+	// The server fills timestamp and index per slot, in place when the template has them.
+	QByteArray templ;
+	if (input.mobile_implementation == "ios") {
+		templ = ios_payload(input, 0, 0);
+	} else {
+		// Android: LinkedHashMap keys; timestamp and index are appended in put order.
+		const QByteArray full = android_payload(input, 0);
+		templ = full.left(full.indexOf(",\"timestamp\"")) + '}';
+	}
+	QJsonObject request{
+		{"payload", QString::fromUtf8(templ)}, {"implementation", input.mobile_implementation},
+		{"sdk_context", input.sdk_context},
+		{"start_timestamp_ms", first_tick_ms}, {"step_ms", step_ms}, {"count", count}, {"start_index", first_index},
+	};
+	if (input.mobile_implementation != "ios")
+		request["mode"] = input.frame_type.toInt();
+	const HttpResult response = post_json(service, endpoint, QJsonDocument(request).toJson(QJsonDocument::Compact), cancelled);
+	batch.quota = RecordRapidApiQuota(service, response.headers);
+	if (!response.error.isEmpty()) {
+		batch.error = QStringLiteral("The frame-signing service could not be reached: %1").arg(response.error);
+		return batch;
+	}
+	const QJsonObject root = QJsonDocument::fromJson(response.body).object();
+	if (response.status < 200 || response.status >= 300 || root.value("success") == QJsonValue(false)) {
+		const QString detail = response_error(root);
+		batch.error = QStringLiteral("The frame-signing service rejected the request (HTTP %1%2).")
+			.arg(response.status).arg(detail.isEmpty() ? QString() : QStringLiteral(": ") + detail);
+		return batch;
+	}
+	const QJsonArray items = root.value("signatures").toArray();
+	for (qsizetype k = 0; k < items.size(); ++k) {
+		const QJsonObject item = items.at(k).toObject();
+		const FrameSignResult result = normalized_result(item, input);
+		// An older signer ignores the tick fields and would reuse one index and a seconds
+		// timestamp for every slot; accept only exact per-tick results.
+		if (item.value("timestamp_ms").toString() != QString::number(first_tick_ms + k * step_ms) ||
+			item.value("index").toString() != QString::number(first_index + k) || !result.valid() ||
+			result.sign_version != "2.0" || result.frame_type != input.frame_type) {
+			batch.signatures.clear();
+			batch.error = QStringLiteral("The frame-signing service does not support mobile tick batches. Update the signer.");
+			return batch;
+		}
+		batch.signatures.insert((first_tick_ms + k * step_ms) / 1000, result);
+	}
+	if (batch.signatures.isEmpty())
+		batch.error = QStringLiteral("The frame-signing service returned no usable signatures.");
 	if (!batch.error.isEmpty() && !service.api_key.isEmpty())
 		batch.error.replace(service.api_key, QStringLiteral("<redacted>"), Qt::CaseSensitive);
 	return batch;

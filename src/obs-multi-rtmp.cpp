@@ -5,8 +5,14 @@
 #include <regex>
 #include <filesystem>
 #include <unordered_map>
+#include <QHeaderView>
+#include <QLocale>
+#include <QPointer>
 #include <QScreen>
 #include <QScrollBar>
+#include <QStatusBar>
+#include <QTableWidget>
+#include <QToolButton>
 
 #include "push-widget.h"
 #include "edit-targets-dialog.h"
@@ -668,6 +674,255 @@ private:
     }
 };
 
+class MultiBandwidthStatus : public QObject {
+    QPointer<QMainWindow> mainwin_;
+    QPointer<QLabel> obsKbpsLabel_;
+    QPointer<QToolButton> button_;
+    QPointer<QWidget> popup_;
+    QPointer<QTableWidget> table_;
+    QTimer timer_;
+    std::function<std::list<PushWidget*>()> getWidgets_;
+    uint64_t lastMainBytes_ = 0;
+    std::chrono::steady_clock::time_point lastMainTime_{};
+    double lastMainKbps_ = 0.0;
+    bool mainWasActive_ = false;
+    bool obsKbpsHidden_ = false;
+
+    static QString FormatKbps(double kbps)
+    {
+        return QStringLiteral("%1 kbps").arg(QLocale().toString(static_cast<qint64>(std::llround(std::max(0.0, kbps)))));
+    }
+
+    static QString FormatDropped(int dropped, int total)
+    {
+        if (dropped <= 0) return QStringLiteral("0");
+        const double pct = total > 0 ? (100.0 * dropped / total) : 0.0;
+        return QStringLiteral("%1 (%2%)").arg(dropped).arg(pct, 0, 'f', 1);
+    }
+
+    void SetObsKbpsCollapsed(bool collapsed)
+    {
+        if (!obsKbpsLabel_ || obsKbpsHidden_ == collapsed) return;
+        obsKbpsHidden_ = collapsed;
+        if (collapsed) {
+            obsKbpsLabel_->setMaximumWidth(0);
+        } else {
+            obsKbpsLabel_->setMaximumWidth(QWIDGETSIZE_MAX);
+            obsKbpsLabel_->setMinimumWidth(0);
+        }
+    }
+
+    void EnsurePopup()
+    {
+        if (popup_) return;
+        popup_ = new QWidget(mainwin_, Qt::Popup | Qt::FramelessWindowHint);
+        popup_->setObjectName("multiBandwidthPopup");
+        popup_->setStyleSheet(QStringLiteral(
+            "QWidget#multiBandwidthPopup { background: #1e2028; border: 1px solid #3c404d; border-radius: 6px; }"
+            "QTableWidget { background: transparent; color: #eceff4; border: none; gridline-color: #2e323d; }"
+            "QHeaderView::section { background: #262933; color: #aeb4c2; border: none; padding: 4px 8px; font-weight: 600; }"));
+        auto* layout = new QVBoxLayout(popup_);
+        layout->setContentsMargins(8, 8, 8, 8);
+        layout->setSpacing(4);
+        auto* title = new QLabel(obs_module_text("Bandwidth.Title"), popup_);
+        title->setStyleSheet(QStringLiteral("color: #ffffff; font-weight: 700; padding: 2px 4px;"));
+        layout->addWidget(title);
+        table_ = new QTableWidget(0, 3, popup_);
+        table_->setHorizontalHeaderLabels({
+            obs_module_text("Bandwidth.Stream"),
+            obs_module_text("Bandwidth.Bitrate"),
+            obs_module_text("Bandwidth.Dropped"),
+        });
+        table_->verticalHeader()->hide();
+        table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+        table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table_->setSelectionMode(QAbstractItemView::NoSelection);
+        table_->setFocusPolicy(Qt::NoFocus);
+        table_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        table_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        layout->addWidget(table_);
+    }
+
+    void PopulatePopup(const std::vector<StreamBandwidthEntry>& entries, double totalKbps, int totalDropped, int totalFrames)
+    {
+        if (!popup_ || !table_) return;
+        const int rows = static_cast<int>(entries.size()) + 1;
+        table_->setRowCount(rows);
+        auto setCell = [&](int r, int c, const QString& text, Qt::Alignment align, bool bold, const QColor& color = {}) {
+            auto* item = table_->item(r, c);
+            if (!item) {
+                item = new QTableWidgetItem;
+                table_->setItem(r, c, item);
+            }
+            item->setText(text);
+            item->setTextAlignment(align);
+            auto f = table_->font();
+            f.setBold(bold);
+            item->setFont(f);
+            if (color.isValid()) item->setForeground(color);
+        };
+        for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
+            const auto& e = entries[i];
+            setCell(i, 0, e.name, Qt::AlignLeft | Qt::AlignVCenter, false);
+            setCell(i, 1, FormatKbps(e.kbps), Qt::AlignRight | Qt::AlignVCenter, false);
+            setCell(i, 2, FormatDropped(e.droppedFrames, e.totalFrames), Qt::AlignRight | Qt::AlignVCenter,
+                false, e.droppedFrames > 0 ? QColor(QStringLiteral("#f39c12")) : QColor(QStringLiteral("#9aa0a6")));
+        }
+        const int totalRow = static_cast<int>(entries.size());
+        setCell(totalRow, 0, obs_module_text("Bandwidth.Total"), Qt::AlignLeft | Qt::AlignVCenter, true, QColor(QStringLiteral("#ffffff")));
+        setCell(totalRow, 1, FormatKbps(totalKbps), Qt::AlignRight | Qt::AlignVCenter, true, QColor(QStringLiteral("#2ecc71")));
+        setCell(totalRow, 2, FormatDropped(totalDropped, totalFrames), Qt::AlignRight | Qt::AlignVCenter,
+            true, totalDropped > 0 ? QColor(QStringLiteral("#f39c12")) : QColor(QStringLiteral("#9aa0a6")));
+
+        table_->resizeRowsToContents();
+        int tableHeight = table_->horizontalHeader()->height() + 4;
+        for (int r = 0; r < rows; ++r) tableHeight += table_->rowHeight(r);
+        table_->setFixedHeight(tableHeight);
+        popup_->setFixedWidth(360);
+        popup_->adjustSize();
+    }
+
+    void TogglePopup()
+    {
+        if (!button_) return;
+        EnsurePopup();
+        if (popup_->isVisible()) {
+            popup_->hide();
+            return;
+        }
+        Refresh();
+        if (!button_->isVisible()) return;
+        const QPoint topLeft = button_->mapToGlobal(QPoint(0, 0));
+        int x = topLeft.x() + button_->width() - popup_->width();
+        int y = topLeft.y() - popup_->height() - 4;
+        if (auto* screen = button_->screen()) {
+            const QRect avail = screen->availableGeometry();
+            x = std::clamp(x, avail.left() + 4, avail.right() - popup_->width() - 4);
+            if (y < avail.top() + 4) y = topLeft.y() + button_->height() + 4;
+        }
+        popup_->move(x, y);
+        popup_->show();
+    }
+
+    void Refresh()
+    {
+        std::vector<StreamBandwidthEntry> entries;
+        const auto now = std::chrono::steady_clock::now();
+
+        OBSOutputAutoRelease mainOut(obs_frontend_get_streaming_output());
+        if (mainOut && obs_output_active(mainOut)) {
+            const uint64_t bytes = obs_output_get_total_bytes(mainOut);
+            if (!mainWasActive_ || bytes < lastMainBytes_) {
+                lastMainBytes_ = bytes;
+                lastMainTime_ = now;
+                lastMainKbps_ = 0.0;
+            } else {
+                const double sec = std::chrono::duration<double>(now - lastMainTime_).count();
+                if (sec >= 0.5) {
+                    lastMainKbps_ = static_cast<double>(bytes - lastMainBytes_) * 8.0 / sec / 1000.0;
+                    lastMainBytes_ = bytes;
+                    lastMainTime_ = now;
+                }
+            }
+            mainWasActive_ = true;
+            entries.push_back({
+                QString::fromUtf8(obs_module_text("Bandwidth.MainStream")),
+                lastMainKbps_,
+                obs_output_get_frames_dropped(mainOut),
+                obs_output_get_total_frames(mainOut),
+            });
+        } else {
+            mainWasActive_ = false;
+            lastMainBytes_ = 0;
+            lastMainKbps_ = 0.0;
+        }
+
+        if (getWidgets_) {
+            for (auto* w : getWidgets_()) {
+                if (!w) continue;
+                auto sub = w->GetLiveBandwidth();
+                entries.insert(entries.end(), sub.begin(), sub.end());
+            }
+        }
+
+        if (!button_) return;
+        if (entries.empty()) {
+            button_->hide();
+            if (popup_ && popup_->isVisible()) popup_->hide();
+            SetObsKbpsCollapsed(false);
+            return;
+        }
+
+        double totalKbps = 0.0;
+        int totalDropped = 0;
+        int totalFrames = 0;
+        QStringList tipLines;
+        for (const auto& e : entries) {
+            totalKbps += e.kbps;
+            totalDropped += e.droppedFrames;
+            totalFrames += e.totalFrames;
+            tipLines << QStringLiteral("%1: %2").arg(e.name, FormatKbps(e.kbps));
+        }
+        tipLines << QStringLiteral("─────────────");
+        tipLines << QStringLiteral("%1: %2").arg(QString::fromUtf8(obs_module_text("Bandwidth.Total")), FormatKbps(totalKbps));
+        tipLines << QString::fromUtf8(obs_module_text("Bandwidth.ClickHint"));
+
+        SetObsKbpsCollapsed(true);
+        const QString label = entries.size() > 1
+            ? QStringLiteral("%1 (%2) \u25BE").arg(FormatKbps(totalKbps)).arg(entries.size())
+            : QStringLiteral("%1 \u25BE").arg(FormatKbps(totalKbps));
+        button_->setText(label);
+        button_->setToolTip(tipLines.join('\n'));
+        if (!button_->isVisible()) button_->show();
+        if (popup_ && popup_->isVisible())
+            PopulatePopup(entries, totalKbps, totalDropped, totalFrames);
+    }
+
+public:
+    MultiBandwidthStatus(QMainWindow* mainwin, std::function<std::list<PushWidget*>()> getWidgets, QObject* parent = nullptr)
+        : QObject(parent), mainwin_(mainwin), getWidgets_(std::move(getWidgets))
+    {
+        if (!mainwin_ || !mainwin_->statusBar()) return;
+        auto* statusBar = mainwin_->statusBar();
+        obsKbpsLabel_ = statusBar->findChild<QLabel*>(QStringLiteral("kbps"));
+
+        button_ = new QToolButton(statusBar);
+        button_->setObjectName("multiBandwidthStatus");
+        button_->setAutoRaise(true);
+        button_->setCursor(Qt::PointingHandCursor);
+        button_->setStyleSheet(QStringLiteral(
+            "QToolButton#multiBandwidthStatus { border: none; padding: 1px 6px; background: transparent; }"
+            "QToolButton#multiBandwidthStatus:hover { background: rgba(255,255,255,0.10); border-radius: 3px; }"));
+        button_->hide();
+
+        bool inserted = false;
+        if (obsKbpsLabel_ && obsKbpsLabel_->parentWidget()) {
+            if (auto* box = qobject_cast<QHBoxLayout*>(obsKbpsLabel_->parentWidget()->layout())) {
+                const int idx = box->indexOf(obsKbpsLabel_);
+                if (idx >= 0) {
+                    box->insertWidget(idx + 1, button_);
+                    inserted = true;
+                }
+            }
+        }
+        if (!inserted) statusBar->addPermanentWidget(button_);
+
+        connect(button_, &QToolButton::clicked, this, [this] { TogglePopup(); });
+        connect(&timer_, &QTimer::timeout, this, [this] { Refresh(); });
+        timer_.start(1000);
+    }
+
+    ~MultiBandwidthStatus() override
+    {
+        timer_.stop();
+        SetObsKbpsCollapsed(false);
+        if (popup_) popup_->deleteLater();
+        if (button_) button_->deleteLater();
+    }
+};
+
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-multi-rtmp", "en-US")
 OBS_MODULE_AUTHOR("雷鳴 (@sorayukinoyume)")
@@ -696,8 +951,26 @@ bool obs_module_load()
         delete dock;
         return false;
     }
+    new MultiBandwidthStatus(mainwin, [dock]() { return dock->GetAllPushWidgets(); }, dock);
     RegisterTikTokChatDock();
     RegisterTikTokStatsDock();
+    obs_frontend_add_tools_menu_item(obs_module_text("Safety.Check"), [](void*) {
+        auto* mainWindow = static_cast<QWidget*>(obs_frontend_get_main_window());
+        if (OpenLiveTikTokSafety({}, mainWindow)) return;
+        for (const auto& target : GlobalMultiOutputConfig().targets) {
+            if (target && target->connectionMethod == ConnectionMethod::TikTokLiveStudio) {
+                OpenTikTokSafety(*target, mainWindow);
+                return;
+            }
+        }
+        QMessageBox::information(mainWindow, obs_module_text("Safety.Title"), obs_module_text("Safety.NoLiveTarget"));
+    }, nullptr);
+    obs_frontend_add_tools_menu_item(obs_module_text("Chat.ToolsAddChatOverlay"), [](void*) {
+        AddChatOverlayToCurrentScene(false);
+    }, nullptr);
+    obs_frontend_add_tools_menu_item(obs_module_text("Chat.ToolsAddAlertsOverlay"), [](void*) {
+        AddChatOverlayToCurrentScene(true);
+    }, nullptr);
 
     obs_hotkey_register_frontend(
         "obs-multi-rtmp.start_all",
