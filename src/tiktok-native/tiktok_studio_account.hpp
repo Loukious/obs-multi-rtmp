@@ -47,6 +47,16 @@ struct TikTokStudioAccountCredentials {
     // Runtime discovery only: environment priority is not the account's IDC.
     QString priority_region, store_region, live_webcast_host;
     bool region_checked = false;
+    // Region chosen in settings: used as the priority region without a region_check
+    // request, and as the country of a newly created Android device. Empty = Auto.
+    QString preferred_region;
+
+    void set_preferred_region(const std::string& region)
+    {
+        const auto code = QString::fromStdString(region).trimmed().toLower();
+        preferred_region = code.size() == 2 && code.at(0).isLetter() && code.at(1).isLetter() ? code : QString();
+        if (!preferred_region.isEmpty()) priority_region = preferred_region;
+    }
 
 	[[nodiscard]] bool has_device() const
 	{

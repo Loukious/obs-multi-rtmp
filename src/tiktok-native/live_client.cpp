@@ -714,6 +714,13 @@ void ensure_region_context(CurlSession& session, TikTokStudioAccountCredentials&
 {
     if (account.region_checked) return;
     account.region_checked = true;
+    if (!account.preferred_region.isEmpty()) {
+        // Chosen in settings: no region_check request. The store region comes from the login cookie.
+        account.priority_region = account.preferred_region;
+        if (account.store_region.isEmpty())
+            account.store_region = tiktok_country_code(QString::fromUtf8(cookie_value(account.cookie_jar, "store-country-code")));
+        return;
+    }
     const auto key = tiktok_region_cache_key(account);
     const auto now = QDateTime::currentSecsSinceEpoch();
     {
@@ -1243,6 +1250,13 @@ QString initialize_tiktok_account(TikTokStudioAccountCredentials &account)
             if ((!account.device_id.isEmpty() || !account.install_id.isEmpty()) &&
                 (!validId(account.device_id) || !validId(account.install_id)))
                 return "Enter both valid mobile IDs, or leave both blank for automatic setup.";
+            // A new Android device takes the region chosen in settings (its SIM follows it).
+            if (!account.preferred_region.isEmpty() && !mobile_is_ios(account.device_profile) &&
+                account.device_profile.value("identifiers").toObject().value("android_id").toString().isEmpty()) {
+                auto fingerprint = account.device_profile.value("fingerprint").toObject();
+                if (fingerprint.value("region").toString().isEmpty()) fingerprint["region"] = account.preferred_region.toUpper();
+                account.device_profile["fingerprint"] = fingerprint;
+            }
             account.device_profile = complete_mobile_device_profile(account.device_profile);
             account.device_profile["device_id"] = account.device_id;
             account.device_profile["install_id"] = account.install_id;

@@ -135,6 +135,24 @@ void MobileDeviceFixtures()
         try { parse_mobile_registration(bad); } catch (const std::exception&) { rejected = true; }
         Check(rejected, "Zero, partial, non-integer and malformed registration IDs rejected");
     }
+    {
+        // A new Android device takes the region chosen in settings; registration fails here on purpose.
+        TikTokStudioAccountCredentials fresh;
+        fresh.mobile = true;
+        fresh.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n";
+        fresh.set_preferred_region("FR");
+        Check(fresh.priority_region == "fr", "A chosen region is the priority region straight away");
+        tiktok_http_fixture = [](const QByteArray&, const QUrl&, const TikTokHttpHeaders&, const QByteArray&) {
+            return TikTokHttpFixtureResponse{503, "{}"};
+        };
+        initialize_tiktok_account(fresh);
+        Check(fresh.device_profile.value("fingerprint").toObject().value("region") == "FR",
+            "A new Android device takes the chosen region");
+        TikTokStudioAccountCredentials invalid;
+        invalid.set_preferred_region("France");
+        Check(invalid.preferred_region.isEmpty() && invalid.priority_region.isEmpty(), "Invalid regions mean Auto");
+        tiktok_http_fixture = nullptr;
+    }
     TikTokStudioAccountCredentials account;
     account.mobile = true;
     account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n";

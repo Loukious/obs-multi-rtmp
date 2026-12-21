@@ -207,6 +207,7 @@ TikTokSafetyContext MakeTikTokSafetyContext(const OutputTargetConfig& config)
     account.signer_api_url = HostedSigningServiceConfig::resolve_url(QString::fromStdString(config.signerApiUrl)).toString();
     account.signer_api_key_header = QString::fromStdString(config.signerApiKeyHeader).trimmed();
     account.mobile = config.tiktokClient == "mobile";
+    account.set_preferred_region(config.tiktokRegion);
     const auto profiles = QJsonDocument::fromJson(QByteArray::fromStdString(config.tiktokDeviceProfiles.dump())).object();
     account.device_profile = profiles.value(QString::fromStdString(config.tiktokClient)).toObject(); context.pcProfile = profiles.value("pc").toObject();
     account.device_id = account.device_profile.value("device_id").toString(); account.install_id = account.device_profile.value("install_id").toString();

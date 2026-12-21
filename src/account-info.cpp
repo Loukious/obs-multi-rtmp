@@ -32,6 +32,7 @@ AccountInfoResult LookupAccountInfo(const OutputTargetConfig &config, const std:
     account.signer_api_url = HostedSigningServiceConfig::resolve_url(QString::fromStdString(config.signerApiUrl)).toString();
     account.signer_api_key_header = QString::fromStdString(config.signerApiKeyHeader).trimmed();
     account.mobile = config.tiktokClient == "mobile";
+    account.set_preferred_region(config.tiktokRegion);
     if (config.tiktokDeviceProfiles.is_object() && config.tiktokDeviceProfiles.contains(config.tiktokClient))
         account.device_profile = QJsonDocument::fromJson(QByteArray::fromStdString(config.tiktokDeviceProfiles[config.tiktokClient].dump())).object();
     account.device_id = account.device_profile.value("device_id").toString();

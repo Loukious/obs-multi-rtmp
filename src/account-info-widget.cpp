@@ -87,7 +87,8 @@ static std::string LookupIdentity(const OutputTargetConfig& config)
     if (config.connectionMethod == ConnectionMethod::Streamlabs) identity["token"] = config.streamlabsAccessToken;
     else if (config.connectionMethod == ConnectionMethod::TikTokLiveStudio)
         identity.update({{"key", config.rapidApiKey}, {"signer", config.signerApiUrl}, {"signerHeader", config.signerApiKeyHeader},
-            {"cookies", config.cookieFilePath}, {"client", config.tiktokClient}, {"devices", config.tiktokDeviceProfiles}});
+            {"cookies", config.cookieFilePath}, {"client", config.tiktokClient}, {"region", config.tiktokRegion},
+            {"devices", config.tiktokDeviceProfiles}});
     return identity.dump();
 }
 
@@ -104,6 +105,7 @@ void AccountInfoWidget::SetConfig(const OutputTargetConfig &config)
         request.signerApiKeyHeader = config.signerApiKeyHeader;
         request.cookieFilePath = config.cookieFilePath;
         request.tiktokClient = config.tiktokClient;
+        request.tiktokRegion = config.tiktokRegion;
         request.tiktokDeviceProfiles = config.tiktokDeviceProfiles;
     }
     setVisible(config.connectionMethod != ConnectionMethod::Custom);

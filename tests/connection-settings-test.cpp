@@ -431,6 +431,7 @@ static void CheckPersistence()
         target->streamlabsAccessToken = "saved-token";
         target->rapidApiKey = "saved-rapidapi-key";
         target->tiktokClient = "mobile";
+        target->tiktokRegion = "fr";
         target->tiktokTopicId = "5";
         target->tiktokGameId = "202";
         target->tiktokGameName = "Fortnite";
@@ -455,6 +456,7 @@ static void CheckPersistence()
             "Native topic and game IDs and display name survive serialization");
         Check(roundtrip->tiktokClient == "mobile" && roundtrip->tiktokDeviceProfiles == target->tiktokDeviceProfiles,
             "Both device profiles and additional device data must persist");
+        Check(roundtrip->tiktokRegion == "fr", "The chosen region survives serialization");
         Check(roundtrip->serviceParam == target->serviceParam && roundtrip->streamlabsTitle == target->streamlabsTitle &&
             roundtrip->streamlabsCategory == target->streamlabsCategory && roundtrip->streamlabsMatureContent,
             "Hidden method values and metadata must survive serialization");
@@ -521,6 +523,18 @@ static void CheckWidget(const QString& screenshotDir)
     auto topic = widget.findChild<QComboBox*>("tiktokTopic");
     topic->setCurrentIndex(topic->findData("6"));
     Check(widget.Validate(), "Readable cookie file and key satisfy required fields");
+    auto region = widget.findChild<QComboBox*>("tiktokRegion");
+    region->setCurrentText("France");
+    Check(!widget.Validate() && error->text() == obs_module_text("Error.TikTokRegion"), "Region must be a two-letter code");
+    region->setCurrentText("FR");
+    Check(widget.Validate(), "A two-letter region is accepted (any case)");
+    {
+        OutputTargetConfig saved;
+        widget.Save(saved);
+        Check(saved.tiktokRegion == "fr", "The region is saved in lower case");
+    }
+    region->setCurrentText("");
+    Check(widget.Validate(), "Blank region means Auto");
     auto client = widget.findChild<QComboBox*>("tiktokClient");
     auto device = widget.findChild<QLineEdit*>("tiktokDeviceId");
     auto install = widget.findChild<QLineEdit*>("tiktokInstallId");

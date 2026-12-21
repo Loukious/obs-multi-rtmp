@@ -57,6 +57,7 @@ private:
     QLineEdit* signerApiKeyHeader_;
     QLineEdit* cookieFile_;
     QComboBox* client_;
+    QComboBox* region_;
     QWidget* mobileOptions_;
     QComboBox* mobilePlatform_;
     QComboBox* broadcastType_;

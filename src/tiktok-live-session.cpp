@@ -247,6 +247,7 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
     account.signer_api_url = HostedSigningServiceConfig::resolve_url(QString::fromStdString(config.signerApiUrl)).toString();
     account.signer_api_key_header = QString::fromStdString(config.signerApiKeyHeader).trimmed();
     account.mobile = config.tiktokClient == "mobile";
+    account.set_preferred_region(config.tiktokRegion);
     const auto devices = config.tiktokDeviceProfiles.is_object() ? config.tiktokDeviceProfiles : nlohmann::json::object();
     const auto profile = devices.contains(config.tiktokClient) && devices[config.tiktokClient].is_object()
         ? devices[config.tiktokClient] : nlohmann::json::object();

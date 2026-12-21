@@ -61,6 +61,10 @@ const char* ValidateConnectionSettings(const OutputTargetConfig& config)
         };
         if ((!device.empty() || !install.empty()) && (!validId(device) || !validId(install)))
             return "Error.TikTokDeviceIds";
+        const auto& region = config.tiktokRegion;
+        if (!region.empty() && (region.size() != 2 || !std::isalpha(static_cast<unsigned char>(region[0])) ||
+            !std::isalpha(static_cast<unsigned char>(region[1]))))
+            return "Error.TikTokRegion";
         const auto topic = QString::fromStdString(config.tiktokTopicId);
         const auto& topics = tiktok_studio_topics();
         if (std::none_of(topics.begin(), topics.end(), [&](const auto& item) { return item.id == topic; }))
@@ -152,6 +156,16 @@ ConnectionSettingsWidget::ConnectionSettingsWidget(QWidget* customSettings, QWid
     client_->addItem(obs_module_text("Connection.Desktop"), "pc");
     client_->addItem(obs_module_text("Connection.Mobile"), "mobile");
     liveStudio->addRow(obs_module_text("Connection.Client"), client_);
+    region_ = new QComboBox(liveStudioSettings_);
+    region_->setObjectName("tiktokRegion");
+    region_->setEditable(true);
+    region_->setInsertPolicy(QComboBox::NoInsert);
+    region_->addItem(QString());
+    for (const auto& code : QStringLiteral("af ax al dz as ad ao ai aq ag ar am aw au at az bs bh bd bb by be bz bj bm bt bo bq ba bw bv br io bn bg bf bi cv kh cm ca ky cf td cl cn cx cc co km cg cd ck cr ci hr cu cw cy cz dk dj dm do ec eg sv et fk fo fj fi fr gf pf tf ga gm ge de gh gi gr gl gd gp gu gt gg gn gw gy ht hm va hn hk hu is in id ir iq ie im il it jm jp je jo kz ke ki kp kr kw kg la lv lb ls lr ly li lt lu mo mg mw my mv ml mt mh mq mr mu yt mx fm md mc mn me ms ma mz mm na nr np nl nc nz ni ne ng nu nf mk mp no om pk pw ps pa pg py pe ph pn pl pt pr qa re ro ru rw bl sh kn lc mf pm vc ws sm st sa sn rs sc sl sg sx sk si sb so za gs ss es lk sd sr sj se ch sy tw tj tz th tl tg tk to tt tn tr tm tc tv ug ua ae gb um us uy uz vu ve vn vg vi wf eh ye zm zw").split(QLatin1Char(' ')))
+        region_->addItem(code);
+    region_->lineEdit()->setPlaceholderText(obs_module_text("Connection.RegionAuto"));
+    region_->setToolTip(obs_module_text("Connection.RegionTooltip"));
+    liveStudio->addRow(obs_module_text("Connection.Region"), region_);
     mobileOptions_ = new QWidget(liveStudioSettings_);
     auto mobileOptions = new QFormLayout(mobileOptions_);
     mobileOptions->setContentsMargins(0, 0, 0, 0);
@@ -343,6 +357,8 @@ ConnectionSettingsWidget::ConnectionSettingsWidget(QWidget* customSettings, QWid
         if (methodChanged_)
             methodChanged_();
     });
+    QObject::connect(region_, &QComboBox::editTextChanged, error_, &QWidget::hide);
+    QObject::connect(region_, &QComboBox::editTextChanged, this, [this] { RefreshAccountLookup(); });
     for (auto field : {token_, rapidApiKey_, signerApiUrl_, signerApiKeyHeader_, cookieFile_, deviceId_, installId_})
     {
         QObject::connect(field, &QLineEdit::textChanged, error_, &QWidget::hide);
@@ -395,6 +411,10 @@ void ConnectionSettingsWidget::Load(const OutputTargetConfig& config)
     deviceProfiles_ = config.tiktokDeviceProfiles.is_object() ? config.tiktokDeviceProfiles : nlohmann::json::object();
     deviceClient_ = config.tiktokClient;
     {
+        QSignalBlocker blockRegion(region_);
+        region_->setCurrentText(QString::fromStdString(config.tiktokRegion));
+    }
+    {
         QSignalBlocker blockClient(client_);
         client_->setCurrentIndex(deviceClient_ == "mobile" ? 1 : 0);
     }
@@ -422,6 +442,7 @@ void ConnectionSettingsWidget::Save(OutputTargetConfig& config) const
     config.signerApiKeyHeader = useCustomSigner_->isChecked() ? signerApiKeyHeader_->text().trimmed().toStdString() : "";
     config.cookieFilePath = cookieFile_->text().trimmed().toStdString();
     config.tiktokClient = deviceClient_;
+    config.tiktokRegion = region_->currentText().trimmed().toLower().toStdString();
     config.tiktokDeviceProfiles = deviceProfiles_;
     auto& profile = config.tiktokDeviceProfiles[deviceClient_];
     if (!profile.is_object())
@@ -466,6 +487,7 @@ bool ConnectionSettingsWidget::Validate()
     else if (key == "Error.SignerHeader") field = signerApiKeyHeader_;
     else if (key.startsWith("Error.CookieFile")) field = cookieFile_;
     else if (key == "Error.TikTokDeviceIds") field = installId_->text().isEmpty() ? installId_ : deviceId_;
+    else if (key == "Error.TikTokRegion") field = region_;
     else if (key == "Error.TikTokTopic" || key == "Error.TikTokGame")
         field = topics_->findChild<QComboBox*>(key == "Error.TikTokTopic" ? "tiktokTopic" : "tiktokGame");
     else if (key == "Error.ContentDisclosure") field = contentDisclosure_;

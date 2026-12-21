@@ -99,6 +99,8 @@ struct OutputTargetConfig {
     std::string signerApiKeyHeader;
     std::string cookieFilePath;
     std::string tiktokClient = "pc";
+    // Two-letter country chosen in settings; empty = detect it with region_check (Auto).
+    std::string tiktokRegion;
     nlohmann::json tiktokDeviceProfiles = nlohmann::json::object();
     std::string tiktokTopicId;
     std::string tiktokGameId;

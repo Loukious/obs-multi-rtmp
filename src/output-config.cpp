@@ -73,6 +73,7 @@ static nlohmann::json SaveTarget(OutputTargetConfig& config) {
     json["signer-api-key-header"] = config.signerApiKeyHeader;
     json["cookie-file-path"] = config.cookieFilePath;
     json["tiktok-client"] = config.tiktokClient;
+    json["tiktok-region"] = config.tiktokRegion;
     json["tiktok-device-profiles"] = config.tiktokDeviceProfiles;
     json["tiktok-topic-id"] = config.tiktokTopicId;
     json["tiktok-game-id"] = config.tiktokGameId;
@@ -211,6 +212,11 @@ static OutputTargetConfigPtr LoadTargetConfig(nlohmann::json& json) {
     config->tiktokClient = GetJsonField<std::string>(json, "tiktok-client").value_or("pc");
     if (config->tiktokClient != "mobile")
         config->tiktokClient = "pc";
+    config->tiktokRegion = GetJsonField<std::string>(json, "tiktok-region").value_or("");
+    if (config->tiktokRegion.size() != 2 || !std::isalpha(static_cast<unsigned char>(config->tiktokRegion[0])) ||
+        !std::isalpha(static_cast<unsigned char>(config->tiktokRegion[1])))
+        config->tiktokRegion.clear();
+    for (auto& c : config->tiktokRegion) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     config->tiktokDeviceProfiles = GetJsonField<nlohmann::json>(json, "tiktok-device-profiles").value_or(nlohmann::json::object());
     config->tiktokTopicId = GetJsonField<std::string>(json, "tiktok-topic-id").value_or("");
     config->tiktokGameId = GetJsonField<std::string>(json, "tiktok-game-id").value_or("");
