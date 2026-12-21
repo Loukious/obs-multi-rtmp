@@ -1,4 +1,5 @@
 #include "mobile_profile.hpp"
+#include "client_versions.hpp"
 #include <QMap>
 #include <stdexcept>
 
@@ -11,9 +12,9 @@ QString MobileWebcastSdkVersion(const QJsonObject& profile, bool ios)
     const auto version = profile.value("app_version").toString();
     // The LIVE SDK has its own version series, independent of the app build.
     if (ios) return version == "46.5.0" ? QStringLiteral("4560") : QString{};
-    if (version == "47.9.3") return "4700";
-    if (version == "48.0.4") return "4710";
-    return {};
+    const auto published = tiktok_android_release_value(version, "webcast_sdk_version");
+    if (!published.isEmpty()) return published;
+    return version == "48.0.4" ? QStringLiteral("4710") : QString{};
 }
 }
 
@@ -43,15 +44,35 @@ QJsonObject mobile_profile_defaults(QJsonObject profile)
             profile[key] = context;
         }
     } else {
-        const QList<QPair<QString, QPair<QString, QString>>> upgrades{
-            {"app_version", {"47.1.4", "47.9.3"}}, {"version_code", {"2024701040", "2024709030"}},
-            {"ttnet_version", {"4.2.243.64-tiktok", "4.2.243.66-tiktok"}},
-            {"cronet_version", {"eeeffe19_2026-08-31", "093e42e6_2026-09-28"}}};
-        for (const auto &[key, versions] : upgrades)
-            if (!profile.contains(key) || profile.value(key).toVariant().toString() == versions.first) profile[key] = versions.second;
-        for (const auto key : {"manifest_version_code", "update_version_code"})
-            if (profile.value(key).toVariant().toString() == "2024701040") profile[key] = "2024709030";
-        if (profile.value("header_sdk").toObject().value("sdk_version").toString() == "v05.03.01-ov-android") profile.remove("header_sdk");
+        // Profiles on a release this plugin or the API published follow the API's
+        // current release, keeping installation identifiers. Versions a user
+        // entered are left alone.
+        const auto release = tiktok_android_release();
+        const auto earlier = tiktok_earlier_android_releases();
+        const auto current = release.value("app_version").toString();
+        const auto build = release.value("manifest_version_code").toString();
+        bool published = !profile.contains("app_version");
+        for (const auto &entry : earlier)
+            published = published || entry.value("app_version").toString() == profile.value("app_version").toVariant().toString();
+        if (published) {
+            profile["app_version"] = current;
+            profile["version_code"] = build;
+            for (const auto key : {"manifest_version_code", "update_version_code"})
+                if (profile.contains(key)) profile[key] = build;
+        }
+        if (profile.value("app_version").toString() == current) {
+            for (const auto key : {"ttnet_version", "cronet_version"}) {
+                bool earlierValue = !profile.contains(key);
+                for (const auto &entry : earlier)
+                    earlierValue = earlierValue || (entry.contains(key) && entry.value(key) == profile.value(key));
+                if (earlierValue) profile[key] = release.value(key);
+            }
+            // Old captured header state cannot be promoted into a new SDK session.
+            const auto headerSdk = profile.value("header_sdk").toObject().value("sdk_version").toString();
+            for (const auto &entry : earlier)
+                if (!headerSdk.isEmpty() && entry.value("header_sdk_version").toString() == headerSdk) profile.remove("header_sdk");
+        }
+        if (!profile.contains("version_code")) profile["version_code"] = build;
     }
     return profile;
 }
@@ -115,7 +136,8 @@ TikTokParams mobile_request_params(const TikTokStudioAccountCredentials &account
     for (const auto key : {"install_id", "live_studio", "live_mode", "browser_name", "browser_version",
         "browser_platform", "browser_language", "screen_width", "screen_height", "multi_stream_scene", "multi_stream_source"})
         values.remove(key);
-    const QString version = profile.value("app_version").toString("47.9.3");
+    const auto release = tiktok_android_release();
+    const QString version = profile.value("app_version").toString(release.value("app_version").toString());
     int code = 0;
     for (const auto &part : version.split('.')) code = code * 100 + part.toInt();
     values["aid"] = "1233";
@@ -126,10 +148,11 @@ TikTokParams mobile_request_params(const TikTokStudioAccountCredentials &account
     values["channel"] = "googleplay";
     values["version_name"] = version;
     values["version_code"] = QString::number(code);
-    values["manifest_version_code"] = profile.value("manifest_version_code").toString(profile.value("version_code").toString("2024709030"));
+    values["manifest_version_code"] = profile.value("manifest_version_code").toString(
+        profile.value("version_code").toString(release.value("manifest_version_code").toString()));
     values["update_version_code"] = profile.value("update_version_code").toString(values["manifest_version_code"]);
-    values["ttnet_version"] = profile.value("ttnet_version").toString("4.2.243.66-tiktok");
-    values["cronet_version"] = profile.value("cronet_version").toString("093e42e6_2026-09-28");
+    values["ttnet_version"] = profile.value("ttnet_version").toString(release.value("ttnet_version").toString());
+    values["cronet_version"] = profile.value("cronet_version").toString(release.value("cronet_version").toString());
     values["ac"] = "wifi";
     values["is_pad"] = "0";
     values["app_type"] = "normal";
@@ -240,9 +263,9 @@ QByteArray mobile_user_agent(const QJsonObject &profile)
         return QStringLiteral("TikTok %1 rv:%2 (%3; iOS %4; en_US) Cronet")
             .arg(version).arg(rv).arg(device, osVersion).toUtf8();
     }
-    const auto versionCode = normalized.value("version_code").toVariant().toString();
-    const auto osVersion = fp.value("os_version").toString("14");
-    const auto model = fp.value("model").toString("Pixel 8");
-    return QStringLiteral("com.zhiliaoapp.musically/%1 (Linux; U; Android %2; en_US; %3; Build/UP1A.231005.007;tt-ok/3.12.13.4-tiktok)")
-        .arg(versionCode.isEmpty() ? QStringLiteral("2024709030") : versionCode, osVersion, model).toUtf8();
+    auto build = normalized.value("manifest_version_code").toVariant().toString();
+    if (build.isEmpty()) build = normalized.value("version_code").toVariant().toString();
+    if (build.isEmpty()) build = tiktok_android_release().value("manifest_version_code").toString();
+    return tiktok_cronet_user_agent(build, fp.value("os_version").toString("14"), fp.value("model").toString("Pixel 8"),
+        fp.value("build_id").toString()).toUtf8();
 }

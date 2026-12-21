@@ -2,6 +2,7 @@
 // Copyright (C) 2026 TikTok Live OBS Contributors
 
 #include "frame_signing.hpp"
+#include "client_versions.hpp"
 #include "api_error.hpp"
 #include "http_fixture.hpp"
 #include "rapidapi_quota.hpp"
@@ -293,6 +294,7 @@ FrameSignBatch FrameSignClient::fetch_batch(const HostedSigningServiceConfig &se
 	if (input.mobile && response.status >= 200 && response.status < 300) {
 		auto single = QJsonDocument::fromJson(response.body).object();
 		if (!single.contains("success") || single.value("success").toBool()) {
+			tiktok_record_client_versions(single.take("client_versions"));
 			single.insert("timestamp", start_timestamp_seconds);
 			response_body = QJsonDocument(QJsonArray{single}).toJson(QJsonDocument::Compact);
 		}
@@ -378,6 +380,7 @@ FrameSignBatch FrameSignClient::fetch_mobile_ticks(const HostedSigningServiceCon
 			.arg(response.status).arg(detail.isEmpty() ? QString() : QStringLiteral(": ") + detail);
 		return batch;
 	}
+	tiktok_record_client_versions(root.value("client_versions"));
 	const QJsonArray items = root.value("signatures").toArray();
 	for (qsizetype k = 0; k < items.size(); ++k) {
 		const QJsonObject item = items.at(k).toObject();
@@ -421,6 +424,7 @@ FrameSignBatch FrameSignClient::parse_batch_response(const QByteArray &body, lon
 				.arg(http_status).arg(detail);
 		return batch;
 	}
+	tiktok_record_client_versions(root.value(QStringLiteral("client_versions")));
 
 	QJsonArray items = document.isArray() ? document.array() : QJsonArray{};
 	const QJsonObject startup = root.value(QStringLiteral("startup")).toObject();

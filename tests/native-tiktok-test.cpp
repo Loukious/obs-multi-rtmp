@@ -1,4 +1,6 @@
 // Offline protocol fixtures; never contacts RapidAPI or TikTok.
+#include "client_versions.hpp"
+#include <QTemporaryDir>
 #include "live_client.hpp"
 #include "live_chat.hpp"
 #include "mobile_profile.hpp"
@@ -99,8 +101,10 @@ void MobileDeviceFixtures()
     inspect["registration_options"] = QJsonObject{{"encoding", "json"}, {"host", "api-boot.tiktokv.com"}};
     const auto plain = prepare_mobile_registration(inspect, 1700000000000, "00000000-0000-0000-0000-000000000001");
     const auto header = QJsonDocument::fromJson(plain.body).object().value("header").toObject();
-    Check(header.value("aid").toInt() == 1233 && header.value("version_code").toInt() == 470903 &&
-        header.value("manifest_version_code").toInteger() == 2024709030 && header.value("sdk_version") == "2.5.14.6", "Android registration app/build/SDK versions match reference");
+    Check(header.value("aid").toInt() == 1233 && header.value("version_code").toInt() == 480204 &&
+        header.value("manifest_version_code").toInteger() == 2024802040 && header.value("sdk_version") == "2.5.14.9" &&
+        header.value("git_hash") == "2830775" && header.value("sdk_version_code").toInteger() == 205140990,
+        "Android registration app/build/AppLog versions match 48.2.4");
     Check(header.value("openudid") == "abcdef0123456789" && !header.contains("device_id") &&
         QUrlQuery(plain.url).queryItemValue("device_platform") == "android", "Bootstrap uses generated fingerprint without invented server IDs");
     Check(plain.headers.contains({"x-ss-stub", QCryptographicHash::hash(plain.body, QCryptographicHash::Md5).toHex()}), "Registration hashes transmitted bytes");
@@ -184,7 +188,7 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
             return {200, R"({"headers":{"x-khronos":"1700000000","x-ladon":"ladon","x-argus":"argus","x-gorgon":"gorgon"}})"};
         }
         Check(url.host().endsWith("tiktokv.com"), "requests only target expected TikTok region");
-        Check(QUrlQuery(url).allQueryItemValues("webcast_sdk_version") == QStringList{mobile ? "4700" : "1402"},
+        Check(QUrlQuery(url).allQueryItemValues("webcast_sdk_version") == QStringList{mobile ? "4730" : "1402"},
             "Region discovery and every signed LIVE lifecycle request use the selected client's SDK version");
         if (path == "/webcast/game/basic/region_check/") return {200, R"({"status_code":0,"data":{"priority_region":"gb"}})"};
         if (path == "/webcast/room/create/") {
@@ -400,10 +404,61 @@ void StudioVersionFixtures()
     Check(calls == 1 && account.live_studio_version == "1.40.3", "Version discovery is cached and preserves a newer saved API version");
 }
 
+void ClientVersionsFixtures()
+{
+    QTemporaryDir directory;
+    Check(directory.isValid(), "Client versions fixture has a writable directory");
+    tiktok_set_client_versions_directory(directory.path());
+    const auto android = complete_mobile_device_profile({{"device_id", "101"}, {"install_id", "102"}});
+    Check(tiktok_android_release().value("app_version") == "48.2.4" && android.value("app_version") == "48.2.4" &&
+        QString::fromUtf8(mobile_user_agent(android)).startsWith("com.zhiliaoapp.musically/2024802040 (Linux; U; Android ") &&
+        QString::fromUtf8(mobile_user_agent(android)).endsWith("; Cronet/TTNetVersion:61c46069 2026-11-11 QuicVersion:11b0c8c6 2026-10-27)"),
+        "The built-in release is 48.2.4 with its Cronet user agent");
+    const QByteArray response = R"({"success":true,"headers":{"x-khronos":"1","x-ladon":"l","x-argus":"a","x-gorgon":"g"},
+        "client_versions":{"schema":1,"android":{"app_version":"49.1.2","version_code":"490102",
+        "manifest_version_code":"2024901020","update_version_code":"2024901020","ttnet_version":"4.2.250.1-tiktok",
+        "cronet_version":"abcdef12_2027-01-01","cronet_user_agent":"Cronet/TTNetVersion:abcdef12 2027-01-01 QuicVersion:12345678 2027-01-01",
+        "webcast_sdk_version":"4800","media_sdk_version":"7.40.0.1","header_sdk_version":"v05.03.06-ov-android",
+        "applog_git_hash":"1234567","applog_sdk_version":"2.5.15.0","applog_sdk_version_code":205150090}}})";
+    Check(RapidApiRequestSigner::parse_response(response, 200).x_gorgon == "g", "Signing responses carrying client versions still parse");
+    tiktok_set_client_versions_directory(directory.path());   // a restarted plugin reads the saved release
+    auto withHeader = android;
+    withHeader["header_sdk"] = QJsonObject{{"sdk_version", "v05.03.05-ov-android"}};
+    const auto moved = mobile_profile_defaults(withHeader);
+    Check(moved.value("app_version") == "49.1.2" && moved.value("version_code") == "2024901020" &&
+        moved.value("ttnet_version") == "4.2.250.1-tiktok" && moved.value("device_id") == "101" && !moved.contains("header_sdk"),
+        "Profiles on a published release follow the API's new release without new IDs or old SDK state");
+    TikTokStudioAccountCredentials login;
+    login.device_profile = moved;
+    QUrlQuery query;
+    for (const auto& item : mobile_request_params(login, {})) query.addQueryItem(item.first, item.second);
+    Check(query.queryItemValue("version_code") == "490102" && query.queryItemValue("manifest_version_code") == "2024901020" &&
+        query.queryItemValue("webcast_sdk_version") == "4800" && query.queryItemValue("cronet_version") == "abcdef12_2027-01-01",
+        "Request parameters use the published release");
+    const auto agent = QString::fromUtf8(mobile_user_agent(moved));
+    Check(agent.contains("musically/2024901020 ") && agent.contains("Cronet/TTNetVersion:abcdef12"), "The user agent uses the published release");
+    auto registration = complete_mobile_device_profile(moved);
+    registration["registration_options"] = QJsonObject{{"encoding", "json"}};
+    const auto header = QJsonDocument::fromJson(prepare_mobile_registration(registration, 1700000000000,
+        "00000000-0000-0000-0000-000000000001").body).object().value("header").toObject();
+    Check(header.value("git_hash") == "1234567" && header.value("sdk_version") == "2.5.15.0" &&
+        header.value("sdk_version_code").toInteger() == 205150090 && header.value("version_code").toInt() == 490102,
+        "Registration uses the published AppLog SDK");
+    Check(tiktok_android_release_value("49.1.2", "media_sdk_version") == "7.40.0.1" &&
+        tiktok_applog_version("47.9.3").git_hash == "43cd1bf", "RTMP metadata and older AppLog values resolve per release");
+    Check(mobile_profile_defaults({{"app_version", "48.0.0"}, {"version_code", "2024800000"}}).value("app_version") == "48.0.0",
+        "Versions a user entered are kept");
+    Check(!tiktok_record_client_versions(QJsonObject{{"schema", 1}, {"android", QJsonObject{{"app_version", "49"}}}}) &&
+        !tiktok_record_client_versions(QJsonObject{{"schema", 2}, {"android", tiktok_android_release()}}),
+        "Malformed published versions are ignored");
+    tiktok_set_client_versions_directory({});
+    Check(tiktok_android_release().value("app_version") == "48.2.4", "Without saved versions the built-in release applies");
+}
+
 void IOSFixtures()
 {
     const auto android = complete_mobile_device_profile({{"device_id", "101"}, {"install_id", "102"}, {"app_version", "47.1.4"}});
-    Check(android.value("app_version") == "47.9.3" && android.value("device_id") == "101", "Android migration preserves server identity");
+    Check(android.value("app_version") == "48.2.4" && android.value("device_id") == "101", "Android migration preserves server identity");
     auto ios = complete_mobile_device_profile(switch_mobile_platform(android, "iphone"));
     Check(!ios.contains("device_id") && !ios.value("identifiers").toObject().contains("android_id"), "iOS never inherits an Android identity");
     Check(complete_mobile_device_profile(ios) == ios, "iOS completion preserves stable vendor and installation UUIDs");
@@ -435,7 +490,7 @@ void IOSFixtures()
         for (const auto& item : mobile_request_params(login, {})) query.addQueryItem(item.first, item.second);
         return query.allQueryItemValues("webcast_sdk_version");
     };
-    Check(sdkVersion(ipad) == QStringList{"4560"} && sdkVersion(android) == QStringList{"4700"} &&
+    Check(sdkVersion(ipad) == QStringList{"4560"} && sdkVersion(android) == QStringList{"4730"} &&
         sdkVersion({{"app_version", "48.0.4"}}) == QStringList{"4710"} &&
         sdkVersion({{"app_version", "49.0.1"}}).isEmpty(), "Known builds match their SDK versions, including iPad");
     const QJsonObject sdkOverride{{"webcast_sdk_version", 4991}};
@@ -965,7 +1020,7 @@ void RoutingAndErrorFixtures()
             if (url.path() == "/get_domains/v4/") {
                 ++dispatches; const QUrlQuery query(url);
                 Check(query.queryItemValue("aid") == (mobile ? "1233" : "8311") && query.queryItemValue("device_platform") == (mobile ? "android" : "win"), "TNC gets client-specific app and platform");
-                if (mobile) Check(query.queryItemValue("iid") == "992" && query.queryItemValue("version_code") == "470903", "Android dispatch gets its own install identity and version");
+                if (mobile) Check(query.queryItemValue("iid") == "992" && query.queryItemValue("version_code") == "480204", "Android dispatch gets its own install identity and version");
                 else Check(query.queryItemValue("tnc_src") == "6" && query.queryItemValue("version_code") == "1.40.2", "Desktop dispatch gets LIVE Studio version");
                 return {200, Json(payload)};
             }
@@ -1379,7 +1434,7 @@ void LiveStatsFixture()
     account.mobile = true;
     wrongRoom = false;
     for (const auto* platform : {"android", "iphone", "ipad"}) {
-        expectedSdk = QString::fromLatin1(platform) == "android" ? "4700" : "4560";
+        expectedSdk = QString::fromLatin1(platform) == "android" ? "4730" : "4560";
         account.device_profile = {{"mobile_platform", platform}};
         Check(fetch_tiktok_live_stats(account, "123").watching == 3, "Mobile LIVE stats include the platform's SDK version");
     }
@@ -1551,6 +1606,7 @@ int main(int argc, char **argv)
             LiveFixtures(mobile, false, true);
         }
         IOSFixtures();
+        ClientVersionsFixtures();
         MobileFrameInputFixtures();
         SigningFixtures();
         QuotaFixtures();

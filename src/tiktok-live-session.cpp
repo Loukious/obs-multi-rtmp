@@ -9,6 +9,7 @@
 #include "tiktok-native/live_client.hpp"
 #include "tiktok-native/sei_metadata.hpp"
 #include "tiktok-native/mobile_profile.hpp"
+#include "tiktok-native/client_versions.hpp"
 #include "tiktok-native/request_cancellation.hpp"
 #include <obs-module.h>
 #include <obs-frontend-api.h>
@@ -355,6 +356,10 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
             const auto osVer = fp.value("os_version").toString().toUtf8();
             if (!model.isEmpty()) obs_data_set_string(settings, TikTokMetadataModelSetting, model.constData());
             if (!osVer.isEmpty()) obs_data_set_string(settings, TikTokMetadataOsVersionSetting, osVer.constData());
+            // Lyrax labels onMetaData with its own version; follow the published release.
+            const auto mediaSdk = ios ? QByteArray() : tiktok_android_release_value(
+                mobile_profile_defaults(profile).value("app_version").toString(), "media_sdk_version").toUtf8();
+            obs_data_set_string(settings, TikTokMetadataSdkVersionSetting, mediaSdk.constData());
         }
         obs_output_update(feed->output, settings);
         obs_data_release(settings);

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 TikTok Live OBS Contributors
 
 #include "tiktok_request_signer.hpp"
+#include "client_versions.hpp"
 
 #include "localization.hpp"
 #include "request_cancellation.hpp"
@@ -244,6 +245,8 @@ TikTokRequestSignatureHeaders RapidApiRequestSigner::parse_response(const QByteA
         if (!detail.isEmpty() && !signatures.error.contains(detail)) signatures.error += "\n" + detail;
 		return signatures;
 	}
+	// Follow the app release the API signs for (see client_versions.hpp).
+	tiktok_record_client_versions(root.value(QStringLiteral("client_versions")));
 	const QJsonObject headers = root.value(QStringLiteral("headers")).isObject()
 		? root.value(QStringLiteral("headers")).toObject() : root;
 	signatures.x_khronos = header_value(headers, QStringLiteral("x-khronos"));

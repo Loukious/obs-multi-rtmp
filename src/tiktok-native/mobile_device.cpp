@@ -1,5 +1,6 @@
 #include "mobile_device.hpp"
 #include "mobile_profile.hpp"
+#include "client_versions.hpp"
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QJsonDocument>
@@ -222,12 +223,15 @@ MobileRegistrationRequest prepare_mobile_registration(const QJsonObject& profile
     bool validApi = false;
     const int osApi = fp.value("os_api").toVariant().toString().toInt(&validApi);
     require(validApi && osApi >= 1 && osApi <= 100, "Invalid Android API level.");
-    const auto version = profile.value("app_version").toString("47.9.3");
+    const auto release = tiktok_android_release();
+    const auto version = profile.value("app_version").toString(release.value("app_version").toString());
     require(QRegularExpression("^[0-9]+\\.[0-9]+\\.[0-9]+$").match(version).hasMatch(), "Invalid Android app version.");
     qint64 versionCode = 0;
     for (const auto& part : version.split('.')) { require(part.size() <= 3, "Invalid Android app version."); versionCode = versionCode * 100 + part.toInt(); }
     bool validBuild = true;
-    const auto build = profile.contains("version_code") ? profile.value("version_code").toVariant().toString().toLongLong(&validBuild) : 2024709030;
+    const auto build = profile.contains("version_code") ? profile.value("version_code").toVariant().toString().toLongLong(&validBuild)
+        : release.value("manifest_version_code").toString().toLongLong();
+    const auto applog = tiktok_applog_version(version);
     require(validBuild && build > 0, "Invalid Android build code.");
     if (timestampMs < 0) timestampMs = QDateTime::currentMSecsSinceEpoch();
     if (requestId.isEmpty()) requestId = uuid();
@@ -238,7 +242,7 @@ MobileRegistrationRequest prepare_mobile_registration(const QJsonObject& profile
         {"os", "Android"}, {"os_version", fp.value("os_version")}, {"os_api", osApi},
         {"device_model", fp.value("model")}, {"device_brand", fp.value("brand")},
         {"openudid", ids.value("openudid")}, {"clientudid", ids.value("clientudid")}, {"cdid", ids.value("cdid")},
-        {"git_hash", "43cd1bf"}, {"sdk_version_code", 205140690}, {"sdk_target_version", 30}, {"sdk_version", "2.5.14.6"},
+        {"git_hash", applog.git_hash}, {"sdk_version_code", applog.sdk_version_code}, {"sdk_target_version", 30}, {"sdk_version", applog.sdk_version},
         {"sdk_flavor", "i18nInner"}, {"guest_mode", 0}, {"is_system_app", 0}, {"req_id", requestId},
         {"apk_first_install_time", profile.value("apk_first_install_time")}};
     for (const auto name : {"device_id", "install_id"}) {

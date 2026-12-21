@@ -331,6 +331,7 @@ struct TikTokRtmpOutput {
         std::string platform;
         std::string model;
         std::string osVersion;
+        std::string sdkVersion;
     };
 
     void Run(std::string url, std::string startup, DeviceMetadata deviceMeta, uint64_t runGeneration)
@@ -431,8 +432,9 @@ struct TikTokRtmpOutput {
                 AmfProp::String("os_version", deviceMeta.osVersion.empty() ? "14" : deviceMeta.osVersion),
                 AmfProp::String("platform", deviceMeta.platform.empty() ? "android" : deviceMeta.platform),
                 AmfProp::String("push_protocol", "rtmp"),
-                // Lyrax 47.7.3 (Android) / MusicallyCore 46.5.0 (iOS) metadata builders.
-                AmfProp::String("sdk_version", deviceMeta.platform == "ios" ? "7.24.0.84300" : "7.30.0.76300"),
+                // The release's Lyrax (Android) / MusicallyCore 46.5.0 (iOS) metadata builders.
+                AmfProp::String("sdk_version", !deviceMeta.sdkVersion.empty() ? deviceMeta.sdkVersion
+                    : deviceMeta.platform == "ios" ? "7.24.0.84300" : "7.33.0.82300"),
                 AmfProp::String("signResult", startup),
                 AmfProp::Number("start_time", startMs),
             };
@@ -586,6 +588,7 @@ struct TikTokRtmpOutput {
             obs_data_get_string(settings, TikTokMetadataPlatformSetting),
             obs_data_get_string(settings, TikTokMetadataModelSetting),
             obs_data_get_string(settings, TikTokMetadataOsVersionSetting),
+            obs_data_get_string(settings, TikTokMetadataSdkVersionSetting),
         };
         obs_data_release(settings);
         if (!server || !*server || !key || !*key || (!desktopHevc && startup.empty())) return false;
