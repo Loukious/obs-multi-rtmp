@@ -157,12 +157,14 @@ void SdkSessionStoreFixtures()
     QTemporaryDir directory;
     tiktok_set_sdk_session_directory(directory.path());
     Check(tiktok_saved_sdk_session("7000000000000000009").isEmpty(), "A device without a saved SDK session starts empty");
-    tiktok_save_sdk_session("7000000000000000009", QJsonObject{{"seed", "s"}, {"seed_status", 7}, {"token", "t"}, {"report_value", "cg=="}});
+    tiktok_save_sdk_session("7000000000000000009", QJsonObject{{"seed", "s"}, {"seed_status", 7}, {"token", "t"}, {"report_value", "cg=="},
+        {"device_state", QJsonObject{{"battery_level", 61}}}});
     tiktok_set_sdk_session_directory(directory.path());   // a restarted plugin reads the saved state
     const auto saved = tiktok_saved_sdk_session("7000000000000000009");
     Check(saved.value("seed") == "s" && saved.value("seed_status") == 7 && saved.value("token") == "t" &&
-        saved.value("report_value") == "cg==" && saved.value("saved_at").toDouble() > 0,
-        "The SDK session (seed, token, report value) survives a plugin restart");
+        saved.value("report_value") == "cg==" && saved.value("saved_at").toDouble() > 0 &&
+        saved.value("device_state").toObject().value("battery_level") == 61,
+        "The SDK session (seed, token, report value, device state) survives a plugin restart");
     tiktok_set_sdk_session_directory({});
 }
 
@@ -211,7 +213,12 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
                 Check(kind != "get_token" || exchange.value("token").toString().isEmpty(), "The first token request has no previous token");
                 Check(kind != "ri_report" || (exchange.value("token").toString().isEmpty() &&
                     exchange.value("session").toObject().contains("request_index")), "The first device report precedes the token and carries the session counter");
-                const QJsonObject prepared{{"success", true}, {"body_base64", "AQID"},
+                Check(kind == "get_seed" || exchange.value("device_state").toObject().value("uses").toInt() > 0,
+                    "Exchanges send back the device state the signer returned");
+                // Like the signer: the device state comes back moved on.
+                QJsonObject deviceState = exchange.value("device_state").toObject();
+                deviceState.insert("uses", deviceState.value("uses").toInt() + 1);
+                const QJsonObject prepared{{"success", true}, {"body_base64", "AQID"}, {"device_state", deviceState},
                     {"url", kind == "get_seed" ? "https://mssdk-va.tiktokv.com/ms/get_seed?aid=1233" : kind == "ri_report"
                         ? "https://mssdk16-normal-alisg.tiktokv.com/ri/report?aid=1233" : "https://mssdk-va.tiktokv.com/sdi/get_token?aid=1233"},
                     {"headers", QJsonObject{{"content-type", "application/octet-stream"}, {"x-argus", "a"}, {"x-gorgon", "g"},

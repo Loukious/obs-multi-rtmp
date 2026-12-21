@@ -4,9 +4,13 @@
 #pragma once
 
 // The Android security SDK's state per device (seed and its status, token, the
-// device-report value behind Argus field 32), kept between OBS sessions the way
-// the app keeps it in its own storage. Saved as sdk_sessions.json in the
-// plugin's config directory, next to client_versions.json.
+// device-report value behind Argus field 32, and device_state: the memory,
+// storage, battery, boot time, home network and install values the SDK
+// reports), kept between OBS sessions the way the app keeps it in its own
+// storage. Saved as sdk_sessions.json in the plugin's config directory, next
+// to client_versions.json. device_state can be edited by hand while OBS is
+// closed; the signer rejects impossible values, and its reported_root_state
+// only shows what the device report says (edits to it are ignored).
 
 #include <QDateTime>
 #include <QDir>
@@ -61,7 +65,7 @@ inline void tiktok_set_sdk_session_directory(const QString &directory)
 	s.loaded = false;
 }
 
-// {seed, seed_status, token, report_value, saved_at} or empty.
+// {seed, seed_status, token, report_value, device_state, saved_at} or empty.
 inline QJsonObject tiktok_saved_sdk_session(const QString &device_id)
 {
 	auto &s = tiktok_sdk_session_detail::state();

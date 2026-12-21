@@ -433,13 +433,16 @@ struct SignedRequestResult {
 // (/sdi/get_token) when the app starts; every later signature carries them
 // with the session's start time and request counter. The signing API prepares
 // and opens these exchanges; the plugin sends them and keeps the state for the
-// OBS session, like one run of the app.
+// OBS session, like one run of the app. device_state holds the values the SDK
+// reports for the device (memory, storage, battery, boot time, home network,
+// install values): the signer returns it with every exchange and the device keeps it.
 struct MobileSdkSession {
 	qint64 started = 0;
 	qint64 attempted = 0;
 	int index = 0;
 	QString seed, token, report;
 	QJsonValue status;
+	QJsonObject device_state;
 	bool ready = false;
 };
 std::mutex mobile_sdk_mutex;
@@ -456,6 +459,7 @@ MobileSdkSession &mobile_sdk_session(const QString &device_id)
 		session.status = saved.value("seed_status");
 		session.token = saved.value("token").toString();
 		session.report = saved.value("report_value").toString();
+		session.device_state = saved.value("device_state").toObject();
 		it = mobile_sdk_sessions.insert(device_id, session);
 	}
 	return *it;
@@ -464,8 +468,11 @@ MobileSdkSession &mobile_sdk_session(const QString &device_id)
 // Caller holds mobile_sdk_mutex.
 void save_mobile_sdk_session(const QString &device_id, const MobileSdkSession &session)
 {
-	tiktok_save_sdk_session(device_id, QJsonObject{{"seed", session.seed}, {"seed_status", session.status},
-		{"token", session.token}, {"report_value", session.report}});
+	QJsonObject entry{{"seed", session.seed}, {"seed_status", session.status}, {"token", session.token},
+		{"report_value", session.report}};
+	if (!session.device_state.isEmpty())
+		entry.insert("device_state", session.device_state);
+	tiktok_save_sdk_session(device_id, entry);
 }
 
 bool mobile_sdk_applies(const TikTokStudioAccountCredentials &account)
@@ -526,11 +533,24 @@ QJsonObject mobile_sdk_exchange(CurlSession &session, const TikTokStudioAccountC
 	if (exchange == QStringLiteral("ri_report"))
 		request.insert("session", QJsonObject{{"session_start", state.value("session_start")},
 			{"request_index", state.value("request_index")}});
+	{
+		std::lock_guard lock(mobile_sdk_mutex);
+		const QJsonObject saved_state = mobile_sdk_session(account.device_id).device_state;
+		if (!saved_state.isEmpty())
+			request.insert("device_state", saved_state);
+	}
 	input.sdk_exchange = request;
 	const auto prepared = RapidApiRequestSigner::fetch(service, input);
 	if (!prepared.valid())
 		return {};
 	const QJsonObject root = prepared.response;
+	if (root.value("device_state").isObject()) {
+		// The values this exchange reports; the device keeps them from now on.
+		std::lock_guard lock(mobile_sdk_mutex);
+		auto &saved = mobile_sdk_session(account.device_id);
+		saved.device_state = root.value("device_state").toObject();
+		save_mobile_sdk_session(account.device_id, saved);
+	}
 	const QByteArray url = root.value("url").toString().toUtf8();
 	const QByteArray body = QByteArray::fromBase64(root.value("body_base64").toString().toLatin1());
 	Headers headers;
@@ -542,6 +562,7 @@ QJsonObject mobile_sdk_exchange(CurlSession &session, const TikTokStudioAccountC
 		return {};
 	request.remove("token");
 	request.remove("session");
+	request.remove("device_state");
 	request.insert("response_base64", QString::fromLatin1(response.body.toBase64()));
 	input.sdk_exchange = request;
 	const auto parsed = RapidApiRequestSigner::fetch(service, input);
