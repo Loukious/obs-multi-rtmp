@@ -428,6 +428,127 @@ struct SignedRequestResult {
     bool dns_failure = false;
 };
 
+// TikTok 48.2.4's security SDK fetches a seed (/ms/get_seed) and a token
+// (/sdi/get_token) when the app starts; every later signature carries them
+// with the session's start time and request counter. The signing API prepares
+// and opens these exchanges; the plugin sends them and keeps the state for the
+// OBS session, like one run of the app.
+struct MobileSdkSession {
+	qint64 started = 0;
+	qint64 attempted = 0;
+	int index = 0;
+	QString seed, token;
+	QJsonValue status;
+	bool ready = false;
+};
+std::mutex mobile_sdk_mutex;
+QHash<QString, MobileSdkSession> mobile_sdk_sessions;
+
+bool mobile_sdk_applies(const TikTokStudioAccountCredentials &account)
+{
+	return account.mobile && !mobile_is_ios(account.device_profile) && !account.device_id.isEmpty() &&
+		!account.install_id.isEmpty();
+}
+
+// The next request's sdk_state. Without an established session the API's
+// synthetic state stays in use, so signers without session support keep working.
+QJsonObject mobile_sdk_state(const QString &device_id, bool require_session)
+{
+	std::lock_guard lock(mobile_sdk_mutex);
+	auto &session = mobile_sdk_sessions[device_id];
+	if (require_session && session.seed.isEmpty() && session.token.isEmpty())
+		return {};
+	if (!session.started)
+		session.started = QDateTime::currentSecsSinceEpoch();
+	QJsonObject state{{"session_start", session.started}, {"request_index", ++session.index}};
+	if (!session.seed.isEmpty()) {
+		state.insert("seed", session.seed);
+		state.insert("seed_status", session.status);
+	}
+	if (!session.token.isEmpty())
+		state.insert("token", session.token);
+	return state;
+}
+
+QJsonObject mobile_sdk_exchange(CurlSession &session, const TikTokStudioAccountCredentials &account,
+	const QString &exchange, const QString &token)
+{
+	HostedSigningServiceConfig service;
+	service.base_url = HostedSigningServiceConfig::resolve_url(account.signer_api_url);
+	service.api_key = account.rapidapi_key;
+	service.api_key_header = account.signer_api_key_header;
+	const QJsonObject profile = mobile_profile_defaults(account.device_profile);
+	// Only the profile fields the signer reads to build the exchange leave the PC.
+	QJsonObject device;
+	for (const auto key : {"aid", "app_version", "version_code", "identifiers", "fingerprint", "apk_first_install_time"})
+		if (profile.contains(key)) device.insert(key, profile.value(key));
+	device.insert("device_id", account.device_id);
+	device.insert("install_id", account.install_id);
+	TikTokRequestSignatureInput input;
+	input.mobile = true;
+	input.aid = QStringLiteral("1233");
+	input.device_id = account.device_id;
+	input.install_id = account.install_id;
+	input.timestamp_seconds = QDateTime::currentSecsSinceEpoch();
+	input.headers = {{"user-agent", QString::fromUtf8(mobile_user_agent(profile))}};
+	input.sdk_context = mobile_header_context(profile);
+	input.sdk_context.insert("sdk_state", mobile_sdk_state(account.device_id, false));
+	QJsonObject request{{"exchange", exchange}, {"device", device}};
+	if (exchange == QStringLiteral("get_token"))
+		request.insert("token", token);
+	input.sdk_exchange = request;
+	const auto prepared = RapidApiRequestSigner::fetch(service, input);
+	if (!prepared.valid())
+		return {};
+	const QJsonObject root = prepared.response;
+	const QByteArray url = root.value("url").toString().toUtf8();
+	const QByteArray body = QByteArray::fromBase64(root.value("body_base64").toString().toLatin1());
+	Headers headers;
+	const QJsonObject signed_headers = root.value("headers").toObject();
+	for (auto it = signed_headers.begin(); it != signed_headers.end(); ++it)
+		headers.append({it.key().toUtf8(), it.value().toString().toUtf8()});
+	const HttpResult response = session.request("POST", url, headers, body, mobile_user_agent(profile), 15000);
+	if (!response.error.isEmpty() || response.status != 200 || response.body.isEmpty())
+		return {};
+	request.remove("token");
+	request.insert("response_base64", QString::fromLatin1(response.body.toBase64()));
+	input.sdk_exchange = request;
+	const auto parsed = RapidApiRequestSigner::fetch(service, input);
+	return parsed.error.isEmpty() ? parsed.response : QJsonObject{};
+}
+
+void ensure_mobile_sdk_session(CurlSession &session, const TikTokStudioAccountCredentials &account)
+{
+	if (!mobile_sdk_applies(account))
+		return;
+	const qint64 now = QDateTime::currentSecsSinceEpoch();
+	QString token;
+	{
+		std::lock_guard lock(mobile_sdk_mutex);
+		auto &state = mobile_sdk_sessions[account.device_id];
+		// One attempt per quarter hour: a signer without session support keeps the old behavior.
+		if (state.ready || (state.attempted && now - state.attempted < 15 * 60))
+			return;
+		state.attempted = now;
+		token = state.token;
+	}
+	const QJsonObject seed = mobile_sdk_exchange(session, account, QStringLiteral("get_seed"), {});
+	if (seed.value("seed").toString().isEmpty())
+		return;
+	{
+		std::lock_guard lock(mobile_sdk_mutex);
+		auto &state = mobile_sdk_sessions[account.device_id];
+		state.seed = seed.value("seed").toString();
+		state.status = seed.value("seed_status");
+	}
+	const QJsonObject issued = mobile_sdk_exchange(session, account, QStringLiteral("get_token"), token);
+	std::lock_guard lock(mobile_sdk_mutex);
+	auto &state = mobile_sdk_sessions[account.device_id];
+	if (!issued.value("token").toString().isEmpty())
+		state.token = issued.value("token").toString();
+	state.ready = true;
+}
+
 SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCredentials &account,
 	const QByteArray &method, const QString &url, const Params &params, const QByteArray &body = {},
 	const QByteArray &content_type = "application/x-www-form-urlencoded; charset=UTF-8",
@@ -441,7 +562,14 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	input.device_id = account.device_id;
 	input.mobile = account.mobile;
 	input.mobile_implementation = account.mobile && mobile_is_ios(account.device_profile) ? "ios" : "mobile";
-	if (account.mobile) input.sdk_context = mobile_header_context(account.device_profile);
+	if (account.mobile) {
+		ensure_mobile_sdk_session(session, account);
+		input.sdk_context = mobile_header_context(account.device_profile);
+		if (mobile_sdk_applies(account)) {
+			const QJsonObject state = mobile_sdk_state(account.device_id, true);
+			if (!state.isEmpty()) input.sdk_context.insert("sdk_state", state);
+		}
+	}
 	input.aid = account.mobile ? "1233" : "8311";
 	input.install_id = account.install_id;
 	input.url = QString::fromUtf8(request_url(url, query));

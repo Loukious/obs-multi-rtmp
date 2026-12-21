@@ -109,6 +109,12 @@ QByteArray header_value(const QJsonObject &object, const QString &name)
 	return value.toVariant().toString().trimmed().toUtf8();
 }
 
+// An opened SDK response carries the parsed seed/token instead of signatures.
+bool opened_exchange(const TikTokRequestSignatureInput &input)
+{
+	return input.sdk_exchange.contains(QStringLiteral("response_base64"));
+}
+
 } // namespace
 
 TikTokRequestSignatureHeaders RapidApiRequestSigner::fetch(const HostedSigningServiceConfig &service,
@@ -143,6 +149,7 @@ TikTokRequestSignatureHeaders RapidApiRequestSigner::fetch(const HostedSigningSe
 	if (input.mobile) {
 		payload.insert("implementation", input.mobile_implementation);
 		if (!input.sdk_context.isEmpty()) payload.insert("sdk_context", input.sdk_context);
+		if (!input.sdk_exchange.isEmpty()) payload.insert("sdk_exchange", input.sdk_exchange);
 		payload.insert("url", input.url);
 		payload.insert("headers", input.headers);
 		// The signer hashes an explicitly empty body, but a bodyless GET has no body to hash.
@@ -154,13 +161,15 @@ TikTokRequestSignatureHeaders RapidApiRequestSigner::fetch(const HostedSigningSe
 #ifdef TIKTOK_NATIVE_TESTING
 	const auto mock = fixture_request("POST", endpoint, {{service.effective_api_key_header(), service.api_key.trimmed().toUtf8()}}, body);
 	signatures = parse_response(mock.body, mock.status);
+	if (opened_exchange(input) && signatures.error == QStringLiteral("RapidAPI returned incomplete TikTok request signatures."))
+		signatures.error.clear();
 	signatures.quota = RecordRapidApiQuota(service, mock.headers);
 	if (mock.curl_code != CURLE_OK || !mock.error.isEmpty()) {
 		signatures.error = QStringLiteral("The RapidAPI request signer could not be reached: %1")
 			.arg(mock.error.isEmpty() ? QString::fromLatin1(curl_easy_strerror(mock.curl_code)) : mock.error);
 		signatures.transient = tiktok_transient_transport_error(mock.curl_code);
 	}
-	if (input.mobile && signatures.error.isEmpty() && signatures.x_gorgon.isEmpty())
+	if (input.mobile && signatures.error.isEmpty() && signatures.x_gorgon.isEmpty() && !opened_exchange(input))
         signatures.error = "RapidAPI did not return the X-Gorgon signature required for mobile LIVE.";
 	return signatures;
 #endif
@@ -218,7 +227,9 @@ TikTokRequestSignatureHeaders RapidApiRequestSigner::fetch(const HostedSigningSe
 		return signatures;
 	}
 	signatures = parse_response(result.body, result.status);
-	if (input.mobile && signatures.error.isEmpty() && signatures.x_gorgon.isEmpty())
+	if (opened_exchange(input) && signatures.error == QStringLiteral("RapidAPI returned incomplete TikTok request signatures."))
+		signatures.error.clear();
+	if (input.mobile && signatures.error.isEmpty() && signatures.x_gorgon.isEmpty() && !opened_exchange(input))
 		signatures.error = QStringLiteral("RapidAPI did not return the X-Gorgon signature required for mobile LIVE.");
 	signatures.quota = quota;
 	if (!signatures.error.isEmpty() && !service.api_key.trimmed().isEmpty())
@@ -247,6 +258,7 @@ TikTokRequestSignatureHeaders RapidApiRequestSigner::parse_response(const QByteA
 	}
 	// Follow the app release the API signs for (see client_versions.hpp).
 	tiktok_record_client_versions(root.value(QStringLiteral("client_versions")));
+	signatures.response = root;
 	const QJsonObject headers = root.value(QStringLiteral("headers")).isObject()
 		? root.value(QStringLiteral("headers")).toObject() : root;
 	signatures.x_khronos = header_value(headers, QStringLiteral("x-khronos"));

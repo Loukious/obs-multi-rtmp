@@ -148,6 +148,9 @@ void MobileDeviceFixtures()
     Check(!initialize_tiktok_account(account).isEmpty() && requests == 2, "Partial manual Android IDs do not silently rotate the installation");
 }
 
+// The Android SDK session (get_seed/get_token) runs once per device and OBS session.
+bool sdkSessionSeen = false;
+
 void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
     const QString &topic = "5", const QString &broadcast = "video", const QString &orientation = "1",
     const TikTokLiveSettings& settings = {})
@@ -177,7 +180,33 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
         if (path == "/signatures") {
             const auto request = QJsonDocument::fromJson(body).object();
             Check(request.value("aid").toString() == (mobile ? "1233" : "8311"), "signer aid matches selected client");
+            if (request.contains("sdk_exchange")) {
+                const auto exchange = request.value("sdk_exchange").toObject();
+                const auto kind = exchange.value("exchange").toString();
+                Check(mobile && exchange.value("device").toObject().value("install_id") == account.install_id &&
+                    exchange.value("device").toObject().value("device_id") == account.device_id,
+                    "SDK exchanges carry the registered Android device");
+                if (exchange.contains("response_base64")) {
+                    Check(QByteArray::fromBase64(exchange.value("response_base64").toString().toLatin1()) == "mssdk-response",
+                        "The SDK response goes back to the signer unchanged");
+                    return {200, kind == "get_seed" ? R"({"success":true,"exchange":"get_seed","seed":"fixture-seed","seed_status":2})"
+                        : R"({"success":true,"exchange":"get_token","token":"fixture-token","token_code":200})"};
+                }
+                Check(kind == "get_seed" || exchange.value("token").toString().isEmpty(), "The first token request has no previous token");
+                const QJsonObject prepared{{"success", true}, {"body_base64", "AQID"},
+                    {"url", kind == "get_seed" ? "https://mssdk-va.tiktokv.com/ms/get_seed?aid=1233" : "https://mssdk-va.tiktokv.com/sdi/get_token?aid=1233"},
+                    {"headers", QJsonObject{{"content-type", "application/octet-stream"}, {"x-argus", "a"}, {"x-gorgon", "g"},
+                        {"x-khronos", "1"}, {"x-ladon", "l"}}}};
+                return {200, QJsonDocument(prepared).toJson(QJsonDocument::Compact)};
+            }
             if (mobile) {
+                const auto state = request.value("sdk_context").toObject().value("sdk_state").toObject();
+                if (!state.isEmpty()) {
+                    sdkSessionSeen = true;
+                    Check(state.value("seed") == "fixture-seed" && state.value("seed_status") == 2 &&
+                        state.value("token") == "fixture-token" && state.value("request_index").toInt() > 0 &&
+                        state.value("session_start").toDouble() > 0, "Signatures after the SDK exchanges carry the session state");
+                }
                 Check(request.value("implementation") == "mobile" && request.value("install_id") == account.install_id,
                     "Android signer gets implementation and install ID");
                 signedBody = QByteArray::fromBase64(request.value("body_base64").toString().toLatin1());
@@ -186,6 +215,10 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
                     "Android signer receives the full URL and headers without a second query");
             }
             return {200, R"({"headers":{"x-khronos":"1700000000","x-ladon":"ladon","x-argus":"argus","x-gorgon":"gorgon"}})"};
+        }
+        if (path == "/ms/get_seed" || path == "/sdi/get_token") {
+            Check(mobile && method == "POST" && body == QByteArray("\x01\x02\x03", 3), "The prepared SDK request is sent as signed");
+            return {200, "mssdk-response"};
         }
         Check(url.host().endsWith("tiktokv.com"), "requests only target expected TikTok region");
         Check(QUrlQuery(url).allQueryItemValues("webcast_sdk_version") == QStringList{mobile ? "4730" : "1402"},
@@ -1616,6 +1649,7 @@ int main(int argc, char **argv)
         LiveFixtures(true, false, false, "5", "screen_record", "1");
         LiveFixtures(true, false, false, "5", "screen_record", "2");
         LiveFixtures(true, false, false, "6", "screen_record", "2");
+        Check(sdkSessionSeen, "Android LIVE requests run the SDK session and sign with its state");
         GameCatalogueFixtures();
         DiscordGameProgramFixtures();
         AccountFixtures();

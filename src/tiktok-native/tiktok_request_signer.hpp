@@ -15,6 +15,8 @@ struct TikTokRequestSignatureInput {
 	QString mobile_implementation = QStringLiteral("mobile");
 	QString url, install_id;
 	QJsonObject headers, sdk_context;
+	// Security-SDK exchange (get_seed/get_token) handled by the signer through /signatures.
+	QJsonObject sdk_exchange;
 	QByteArray body;
 	qint64 timestamp_seconds = 0;
 	QString aid = QStringLiteral("8311");
@@ -29,6 +31,8 @@ struct TikTokRequestSignatureHeaders {
 	QByteArray x_argus;
 	QByteArray x_gorgon;
 	RapidApiQuota quota;
+	// The complete signer response, for SDK exchanges.
+	QJsonObject response;
 	QString error;
 	bool transient = false;
 
