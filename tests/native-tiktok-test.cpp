@@ -1,5 +1,6 @@
 // Offline protocol fixtures; never contacts RapidAPI or TikTok.
 #include "client_versions.hpp"
+#include "sdk_session_store.hpp"
 #include <QTemporaryDir>
 #include "live_client.hpp"
 #include "live_chat.hpp"
@@ -150,6 +151,20 @@ void MobileDeviceFixtures()
 
 // The Android SDK session (get_seed/get_token) runs once per device and OBS session.
 bool sdkSessionSeen = false;
+
+void SdkSessionStoreFixtures()
+{
+    QTemporaryDir directory;
+    tiktok_set_sdk_session_directory(directory.path());
+    Check(tiktok_saved_sdk_session("7000000000000000009").isEmpty(), "A device without a saved SDK session starts empty");
+    tiktok_save_sdk_session("7000000000000000009", QJsonObject{{"seed", "s"}, {"seed_status", 7}, {"token", "t"}, {"report_value", "cg=="}});
+    tiktok_set_sdk_session_directory(directory.path());   // a restarted plugin reads the saved state
+    const auto saved = tiktok_saved_sdk_session("7000000000000000009");
+    Check(saved.value("seed") == "s" && saved.value("seed_status") == 7 && saved.value("token") == "t" &&
+        saved.value("report_value") == "cg==" && saved.value("saved_at").toDouble() > 0,
+        "The SDK session (seed, token, report value) survives a plugin restart");
+    tiktok_set_sdk_session_directory({});
+}
 
 void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
     const QString &topic = "5", const QString &broadcast = "video", const QString &orientation = "1",
@@ -1649,6 +1664,7 @@ int main(int argc, char **argv)
         SigningFixtures();
         QuotaFixtures();
         LiveSafetyFixtures();
+        SdkSessionStoreFixtures();
         LiveFixtures(false, false, false, "6");
         LiveFixtures(true, false, false, "6");
         LiveFixtures(true, false, false, "5", "screen_record", "1");

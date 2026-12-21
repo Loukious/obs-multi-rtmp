@@ -9,6 +9,7 @@
 #include "tiktok_studio_session.hpp"
 #include "mobile_profile.hpp"
 #include "mobile_device.hpp"
+#include "sdk_session_store.hpp"
 #include "request_cancellation.hpp"
 #include "http_fixture.hpp"
 #include "http_retry.hpp"
@@ -444,6 +445,29 @@ struct MobileSdkSession {
 std::mutex mobile_sdk_mutex;
 QHash<QString, MobileSdkSession> mobile_sdk_sessions;
 
+// A device's session starts from what the last OBS session kept (caller holds mobile_sdk_mutex).
+MobileSdkSession &mobile_sdk_session(const QString &device_id)
+{
+	auto it = mobile_sdk_sessions.find(device_id);
+	if (it == mobile_sdk_sessions.end()) {
+		const QJsonObject saved = tiktok_saved_sdk_session(device_id);
+		MobileSdkSession session;
+		session.seed = saved.value("seed").toString();
+		session.status = saved.value("seed_status");
+		session.token = saved.value("token").toString();
+		session.report = saved.value("report_value").toString();
+		it = mobile_sdk_sessions.insert(device_id, session);
+	}
+	return *it;
+}
+
+// Caller holds mobile_sdk_mutex.
+void save_mobile_sdk_session(const QString &device_id, const MobileSdkSession &session)
+{
+	tiktok_save_sdk_session(device_id, QJsonObject{{"seed", session.seed}, {"seed_status", session.status},
+		{"token", session.token}, {"report_value", session.report}});
+}
+
 bool mobile_sdk_applies(const TikTokStudioAccountCredentials &account)
 {
 	return account.mobile && !mobile_is_ios(account.device_profile) && !account.device_id.isEmpty() &&
@@ -455,7 +479,7 @@ bool mobile_sdk_applies(const TikTokStudioAccountCredentials &account)
 QJsonObject mobile_sdk_state(const QString &device_id, bool require_session)
 {
 	std::lock_guard lock(mobile_sdk_mutex);
-	auto &session = mobile_sdk_sessions[device_id];
+	auto &session = mobile_sdk_session(device_id);
 	if (require_session && session.seed.isEmpty() && session.token.isEmpty())
 		return {};
 	if (!session.started)
@@ -532,7 +556,7 @@ void ensure_mobile_sdk_session(CurlSession &session, const TikTokStudioAccountCr
 	QString token;
 	{
 		std::lock_guard lock(mobile_sdk_mutex);
-		auto &state = mobile_sdk_sessions[account.device_id];
+		auto &state = mobile_sdk_session(account.device_id);
 		// One attempt per quarter hour: a signer without session support keeps the old behavior.
 		if (state.ready || (state.attempted && now - state.attempted < 15 * 60))
 			return;
@@ -544,23 +568,27 @@ void ensure_mobile_sdk_session(CurlSession &session, const TikTokStudioAccountCr
 		return;
 	{
 		std::lock_guard lock(mobile_sdk_mutex);
-		auto &state = mobile_sdk_sessions[account.device_id];
+		auto &state = mobile_sdk_session(account.device_id);
 		state.seed = seed.value("seed").toString();
 		state.status = seed.value("seed_status");
+		save_mobile_sdk_session(account.device_id, state);
 	}
 	// Like the app (get_seed, /ri/report, get_token), report with the previous token first.
 	// The report earns the per-device value TikTok expects in Argus field 32.
 	const QJsonObject report = mobile_sdk_exchange(session, account, QStringLiteral("ri_report"), token);
 	if (!report.value("report_value").toString().isEmpty()) {
 		std::lock_guard lock(mobile_sdk_mutex);
-		mobile_sdk_sessions[account.device_id].report = report.value("report_value").toString();
+		auto &state = mobile_sdk_session(account.device_id);
+		state.report = report.value("report_value").toString();
+		save_mobile_sdk_session(account.device_id, state);
 	}
 	const QJsonObject issued = mobile_sdk_exchange(session, account, QStringLiteral("get_token"), token);
 	std::lock_guard lock(mobile_sdk_mutex);
-	auto &state = mobile_sdk_sessions[account.device_id];
+	auto &state = mobile_sdk_session(account.device_id);
 	if (!issued.value("token").toString().isEmpty())
 		state.token = issued.value("token").toString();
 	state.ready = true;
+	save_mobile_sdk_session(account.device_id, state);
 }
 
 SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCredentials &account,

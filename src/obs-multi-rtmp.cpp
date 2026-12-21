@@ -26,6 +26,7 @@
 #include "tiktok-stats-dock.h"
 #include "tiktok-native/rapidapi_quota.hpp"
 #include "tiktok-native/client_versions.hpp"
+#include "tiktok-native/sdk_session_store.hpp"
 #include "tiktok-safety.h"
 
 #ifdef _WIN32
@@ -936,6 +937,7 @@ bool obs_module_load()
     char* configDirectory = obs_module_config_path("");
     if (configDirectory) {
         tiktok_set_client_versions_directory(QString::fromUtf8(configDirectory));
+        tiktok_set_sdk_session_directory(QString::fromUtf8(configDirectory));
         bfree(configDirectory);
     }
     char* quotaDirectory = obs_module_config_path("rapidapi-quota");
