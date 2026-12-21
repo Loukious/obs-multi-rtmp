@@ -194,8 +194,8 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
                         : R"({"success":true,"exchange":"get_token","token":"fixture-token","token_code":200})"};
                 }
                 Check(kind != "get_token" || exchange.value("token").toString().isEmpty(), "The first token request has no previous token");
-                Check(kind != "ri_report" || (exchange.value("token") == "fixture-token" &&
-                    exchange.value("session").toObject().contains("request_index")), "The device report carries the session token and counter");
+                Check(kind != "ri_report" || (exchange.value("token").toString().isEmpty() &&
+                    exchange.value("session").toObject().contains("request_index")), "The first device report precedes the token and carries the session counter");
                 const QJsonObject prepared{{"success", true}, {"body_base64", "AQID"},
                     {"url", kind == "get_seed" ? "https://mssdk-va.tiktokv.com/ms/get_seed?aid=1233" : kind == "ri_report"
                         ? "https://mssdk16-normal-alisg.tiktokv.com/ri/report?aid=1233" : "https://mssdk-va.tiktokv.com/sdi/get_token?aid=1233"},
