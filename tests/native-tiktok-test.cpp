@@ -189,12 +189,16 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
                 if (exchange.contains("response_base64")) {
                     Check(QByteArray::fromBase64(exchange.value("response_base64").toString().toLatin1()) == "mssdk-response",
                         "The SDK response goes back to the signer unchanged");
+                    if (kind == "ri_report") return {200, R"({"success":true,"exchange":"ri_report","report_code":180,"report_value":"cmVwb3J0"})"};
                     return {200, kind == "get_seed" ? R"({"success":true,"exchange":"get_seed","seed":"fixture-seed","seed_status":2})"
                         : R"({"success":true,"exchange":"get_token","token":"fixture-token","token_code":200})"};
                 }
-                Check(kind == "get_seed" || exchange.value("token").toString().isEmpty(), "The first token request has no previous token");
+                Check(kind != "get_token" || exchange.value("token").toString().isEmpty(), "The first token request has no previous token");
+                Check(kind != "ri_report" || (exchange.value("token") == "fixture-token" &&
+                    exchange.value("session").toObject().contains("request_index")), "The device report carries the session token and counter");
                 const QJsonObject prepared{{"success", true}, {"body_base64", "AQID"},
-                    {"url", kind == "get_seed" ? "https://mssdk-va.tiktokv.com/ms/get_seed?aid=1233" : "https://mssdk-va.tiktokv.com/sdi/get_token?aid=1233"},
+                    {"url", kind == "get_seed" ? "https://mssdk-va.tiktokv.com/ms/get_seed?aid=1233" : kind == "ri_report"
+                        ? "https://mssdk16-normal-alisg.tiktokv.com/ri/report?aid=1233" : "https://mssdk-va.tiktokv.com/sdi/get_token?aid=1233"},
                     {"headers", QJsonObject{{"content-type", "application/octet-stream"}, {"x-argus", "a"}, {"x-gorgon", "g"},
                         {"x-khronos", "1"}, {"x-ladon", "l"}}}};
                 return {200, QJsonDocument(prepared).toJson(QJsonDocument::Compact)};
@@ -204,7 +208,8 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
                 if (!state.isEmpty()) {
                     sdkSessionSeen = true;
                     Check(state.value("seed") == "fixture-seed" && state.value("seed_status") == 2 &&
-                        state.value("token") == "fixture-token" && state.value("request_index").toInt() > 0 &&
+                        state.value("token") == "fixture-token" && state.value("report_value") == "cmVwb3J0" &&
+                        state.value("request_index").toInt() > 0 &&
                         state.value("session_start").toDouble() > 0, "Signatures after the SDK exchanges carry the session state");
                 }
                 Check(request.value("implementation") == "mobile" && request.value("install_id") == account.install_id,
@@ -216,7 +221,7 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
             }
             return {200, R"({"headers":{"x-khronos":"1700000000","x-ladon":"ladon","x-argus":"argus","x-gorgon":"gorgon"}})"};
         }
-        if (path == "/ms/get_seed" || path == "/sdi/get_token") {
+        if (path == "/ms/get_seed" || path == "/sdi/get_token" || path == "/ri/report") {
             Check(mobile && method == "POST" && body == QByteArray("\x01\x02\x03", 3), "The prepared SDK request is sent as signed");
             return {200, "mssdk-response"};
         }

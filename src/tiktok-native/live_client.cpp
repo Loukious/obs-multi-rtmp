@@ -437,7 +437,7 @@ struct MobileSdkSession {
 	qint64 started = 0;
 	qint64 attempted = 0;
 	int index = 0;
-	QString seed, token;
+	QString seed, token, report;
 	QJsonValue status;
 	bool ready = false;
 };
@@ -467,6 +467,8 @@ QJsonObject mobile_sdk_state(const QString &device_id, bool require_session)
 	}
 	if (!session.token.isEmpty())
 		state.insert("token", session.token);
+	if (!session.report.isEmpty())
+		state.insert("report_value", session.report);
 	return state;
 }
 
@@ -492,10 +494,14 @@ QJsonObject mobile_sdk_exchange(CurlSession &session, const TikTokStudioAccountC
 	input.timestamp_seconds = QDateTime::currentSecsSinceEpoch();
 	input.headers = {{"user-agent", QString::fromUtf8(mobile_user_agent(profile))}};
 	input.sdk_context = mobile_header_context(profile);
-	input.sdk_context.insert("sdk_state", mobile_sdk_state(account.device_id, false));
+	const QJsonObject state = mobile_sdk_state(account.device_id, false);
+	input.sdk_context.insert("sdk_state", state);
 	QJsonObject request{{"exchange", exchange}, {"device", device}};
-	if (exchange == QStringLiteral("get_token"))
+	if (exchange == QStringLiteral("get_token") || exchange == QStringLiteral("ri_report"))
 		request.insert("token", token);
+	if (exchange == QStringLiteral("ri_report"))
+		request.insert("session", QJsonObject{{"session_start", state.value("session_start")},
+			{"request_index", state.value("request_index")}});
 	input.sdk_exchange = request;
 	const auto prepared = RapidApiRequestSigner::fetch(service, input);
 	if (!prepared.valid())
@@ -511,6 +517,7 @@ QJsonObject mobile_sdk_exchange(CurlSession &session, const TikTokStudioAccountC
 	if (!response.error.isEmpty() || response.status != 200 || response.body.isEmpty())
 		return {};
 	request.remove("token");
+	request.remove("session");
 	request.insert("response_base64", QString::fromLatin1(response.body.toBase64()));
 	input.sdk_exchange = request;
 	const auto parsed = RapidApiRequestSigner::fetch(service, input);
@@ -542,11 +549,20 @@ void ensure_mobile_sdk_session(CurlSession &session, const TikTokStudioAccountCr
 		state.status = seed.value("seed_status");
 	}
 	const QJsonObject issued = mobile_sdk_exchange(session, account, QStringLiteral("get_token"), token);
-	std::lock_guard lock(mobile_sdk_mutex);
-	auto &state = mobile_sdk_sessions[account.device_id];
-	if (!issued.value("token").toString().isEmpty())
-		state.token = issued.value("token").toString();
-	state.ready = true;
+	{
+		std::lock_guard lock(mobile_sdk_mutex);
+		auto &state = mobile_sdk_sessions[account.device_id];
+		if (!issued.value("token").toString().isEmpty())
+			state.token = issued.value("token").toString();
+		state.ready = true;
+		token = state.token;
+	}
+	// The SDK's device report earns the per-device value TikTok expects in Argus field 32.
+	const QJsonObject report = mobile_sdk_exchange(session, account, QStringLiteral("ri_report"), token);
+	if (!report.value("report_value").toString().isEmpty()) {
+		std::lock_guard lock(mobile_sdk_mutex);
+		mobile_sdk_sessions[account.device_id].report = report.value("report_value").toString();
+	}
 }
 
 SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCredentials &account,
