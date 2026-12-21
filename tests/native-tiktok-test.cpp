@@ -95,9 +95,24 @@ void MobileDeviceFixtures()
         "4cd42c6b1db433a09d3fbe9736acf8525c5859cf3c8210290990079fd18b0a5e", "Android ttEncrypt matches original native vector");
     const auto profile = complete_mobile_device_profile({{"broadcast_type", "screen_record"},
         {"fingerprint", QJsonObject{{"model", "Pixel 7"}}}, {"identifiers", QJsonObject{{"android_id", "abcdef0123456789"}}}});
-    Check(profile.value("fingerprint").toObject().value("os_api") == "33" &&
+    Check(profile.value("fingerprint").toObject().value("os_api") == "37" &&
+        profile.value("fingerprint").toObject().value("build_id") == "CP4A.261205.008.B2" &&
         profile.value("identifiers").toObject().value("openudid") == "abcdef0123456789", "Partial profiles retain matching hardware and Android identity");
     Check(complete_mobile_device_profile(profile) == profile, "Completing an existing profile never rotates its identity");
+    {
+        auto earlier = profile;
+        auto fp = earlier.value("fingerprint").toObject();
+        fp["os_version"] = "13"; fp["os_api"] = "33"; fp.remove("build_id");
+        earlier["fingerprint"] = fp;
+        const auto updated = complete_mobile_device_profile(earlier).value("fingerprint").toObject();
+        Check(updated.value("os_version") == "17" && updated.value("os_api") == "37" &&
+            updated.value("build_id") == "CP4A.261205.008.B2", "Devices from the earlier presets take the OS update");
+        fp["os_version"] = "16"; fp["os_api"] = "36"; fp["build_id"] = "BP3A.251105.015";
+        earlier["fingerprint"] = fp;
+        const auto kept = complete_mobile_device_profile(earlier).value("fingerprint").toObject();
+        Check(kept.value("os_version") == "16" && kept.value("build_id") == "BP3A.251105.015",
+            "Imported or edited OS values are left alone");
+    }
     auto inspect = profile;
     inspect["registration_options"] = QJsonObject{{"encoding", "json"}, {"host", "api-boot.tiktokv.com"}};
     const auto plain = prepare_mobile_registration(inspect, 1700000000000, "00000000-0000-0000-0000-000000000001");

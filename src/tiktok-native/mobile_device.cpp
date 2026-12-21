@@ -117,13 +117,24 @@ QJsonObject complete_mobile_device_profile(QJsonObject profile) {
         return profile;
     }
     profile = mobile_profile_defaults(profile);
+    // Each model's current release (December 2026), from Google's OTA metadata, Samsung's
+    // November firmware (S911BXXSAGZK4) and OnePlus's OxygenOS 17 OTA.
     const QList<QJsonObject> presets{
-        {{"model", "Pixel 8"}, {"brand", "google"}, {"manufacturer", "Google"}, {"os_version", "14"}, {"os_api", "34"}, {"resolution", "2400x1080"}, {"dpi", "420"}},
-        {{"model", "Pixel 7"}, {"brand", "google"}, {"manufacturer", "Google"}, {"os_version", "13"}, {"os_api", "33"}, {"resolution", "2400x1080"}, {"dpi", "420"}},
-        {{"model", "SM-S911B"}, {"brand", "samsung"}, {"manufacturer", "samsung"}, {"os_version", "13"}, {"os_api", "33"}, {"resolution", "2340x1080"}, {"dpi", "420"}},
-        {{"model", "CPH2583"}, {"brand", "OnePlus"}, {"manufacturer", "OnePlus"}, {"os_version", "14"}, {"os_api", "34"}, {"resolution", "3168x1440"}, {"dpi", "560"}}
+        {{"model", "Pixel 8"}, {"brand", "google"}, {"manufacturer", "Google"}, {"os_version", "17"}, {"os_api", "37"}, {"build_id", "CP4A.261205.008.B2"}, {"resolution", "2400x1080"}, {"dpi", "420"}},
+        {{"model", "Pixel 7"}, {"brand", "google"}, {"manufacturer", "Google"}, {"os_version", "17"}, {"os_api", "37"}, {"build_id", "CP4A.261205.008.B2"}, {"resolution", "2400x1080"}, {"dpi", "420"}},
+        {{"model", "SM-S911B"}, {"brand", "samsung"}, {"manufacturer", "samsung"}, {"os_version", "17"}, {"os_api", "37"}, {"build_id", "CP2A.260605.016"}, {"resolution", "2340x1080"}, {"dpi", "420"}},
+        {{"model", "CPH2583"}, {"brand", "OnePlus"}, {"manufacturer", "OnePlus"}, {"os_version", "17"}, {"os_api", "37"}, {"build_id", "CP2A.260605.016"}, {"resolution", "3168x1440"}, {"dpi", "560"}}
     };
     auto saved = object(profile, "fingerprint");
+    // Devices created from the earlier presets (that OS, no build ID) take the update on their
+    // next start, as the phone would; imported or edited OS values stay.
+    static const QHash<QString, QStringList> earlierPresetOs{{"Pixel 8", {"14", "34"}}, {"Pixel 7", {"13", "33"}},
+        {"SM-S911B", {"13", "33"}}, {"CPH2583", {"14", "34"}}};
+    const auto earlier = earlierPresetOs.value(saved.value("model").toString());
+    if (!earlier.isEmpty() && saved.value("build_id").toString().isEmpty() &&
+        saved.value("os_version").toVariant().toString() == earlier.at(0) &&
+        saved.value("os_api").toVariant().toString() == earlier.at(1))
+        for (const auto key : {"os_version", "os_api", "build_id"}) saved.remove(key);
     auto fingerprint = presets.at(QRandomGenerator::system()->bounded(presets.size()));
     for (const auto& preset : presets) if (preset.value("model") == saved.value("model")) fingerprint = preset;
     const int tzOffset = QDateTime::currentDateTime().offsetFromUtc();
