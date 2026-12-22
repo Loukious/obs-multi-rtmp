@@ -1271,6 +1271,49 @@ void StreamlabsErrorFixtures()
     Check(StreamlabsApiError({{"message", "  "}, {"data", QJsonObject{}}}) == "Unknown error occurred", "An absent API explanation has a nonempty fallback");
 }
 
+void DesktopRegistrationFixtures()
+{
+    for (const bool activated : {true, false}) {
+        QStringList paths;
+        QString pcUuid;
+        tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders& headers, const QByteArray& body) -> TikTokHttpFixtureResponse {
+            if (url.path() == "/service/settings/v3/") return {200, R"({"data":{"settings":{"live_studio_upgrade_windows":{"enable":true,"version":"1.40.2"}}}})"};
+            if (url.path() == "/get_domains/v4/") return {200, "{}"};
+            Check(method == "POST" && url.host() == "log.tiktokv.com", "Desktop registration posts to the log host");
+            paths.append(url.path());
+            const QString query = url.query(QUrl::FullyEncoded);
+            const QUrlQuery items(url);
+            const auto version = items.queryItemValue("version_code");
+            const bool stubbed = std::any_of(headers.begin(), headers.end(), [&](const auto& header) {
+                return header.first == "X-SS-Stub" && header.second == QCryptographicHash::hash(body, QCryptographicHash::Md5).toHex(); });
+            Check(stubbed, "Desktop registration requests carry the body hash");
+            const QString common = "&aid=8311&app_name=tiktok_live_studio&device_id=0&install_id=0&channel=studio&version_code=" + version +
+                "&device_platform=windows&timezone_name=";
+            Check(query.contains(common) && query.contains("&browser_version=5.0+(Windows+NT+10.0%3B+Win64%3B+x64)+AppleWebKit%2F537.36+(KHTML,+like+Gecko)+"),
+                "The HTTP client's common parameters follow, encoded as axios does");
+            if (paths.size() == 1) {
+                Check(url.path() == "/service/2/desktop/device_register/", "Registration comes first");
+                pcUuid = query.section("&pc_uuid=", 1).section('&', 0, 0);
+                Check(QRegularExpression("^[0-9a-f-]{36}fake_manufacturerfake_modelGMT[+-][0-9]{4}([0-9a-f]{2}:){5}[0-9a-f]{2}$").match(pcUuid).hasMatch(),
+                    "pc_uuid joins the UUID, maker, model, offset and MAC unescaped");
+                Check(QRegularExpression("^aid=8311&channel=studio&os=Windows&os_version=10\\.0\\.26[12]00&device_type=windows&device_platform=windows&version_code=").match(query).hasMatch() &&
+                    query.contains("&pc_serial=fake_serialNum&aid=8311&"), "Registration sends LIVE Studio's own parameters first");
+                return {200, R"({"device_id":7100000000000000001,"device_id_str":"7100000000000000001","install_id":7100000000000000002})"};
+            }
+            Check(url.path() == "/service/2/app_alert_check/" && body == "{}", "The new installation is activated once");
+            Check(query.startsWith("aid=8311&app_name=tiktok_live_studio&channel=studio&device_id=7100000000000000001&iid=7100000000000000002&os=Windows"
+                "&device_platform=windows&version_code=" + version + "&pc_uuid=" + pcUuid + "&pc_serial=fake_serialNum&aid=8311&"), "Activation names the issued IDs");
+            return activated ? TikTokHttpFixtureResponse{200, R"({"message":"success"})"} : TikTokHttpFixtureResponse{0, {}, "offline"};
+        };
+        TikTokStudioAccountCredentials account;
+        account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n";
+        Check(initialize_tiktok_account(account).isEmpty() && account.device_id == "7100000000000000001" &&
+            account.install_id == "7100000000000000002" && paths.size() == 2, "Issued desktop IDs are kept whether or not activation succeeds");
+        Check(initialize_tiktok_account(account).isEmpty() && paths.size() == 2, "A registered desktop device is not registered again");
+    }
+    tiktok_http_fixture = {};
+}
+
 void LoginFixtures()
 {
     TikTokStudioAccountCredentials account;
@@ -1718,6 +1761,7 @@ int main(int argc, char **argv)
         StreamlabsErrorFixtures();
         RoutingAndErrorFixtures();
         StudioWebcastDnsFixtures();
+        DesktopRegistrationFixtures();
         LoginFixtures();
         QrRecoveryFixtures();
         LiveSettingsFixtures();

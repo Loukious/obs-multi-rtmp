@@ -21,6 +21,7 @@
 #include <QCryptographicHash>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLibrary>
 #include <QLocale>
 #include <QRandomGenerator>
 #include <QTimeZone>
@@ -230,6 +231,24 @@ QString studio_browser_version(const QString &version)
 		"Electron/39.5.1-rc.0 TTElectron/39.5.1-rc.0 Safari/537.36").arg(normalized_version(version));
 }
 
+// The locale Electron's app.getLocale() reports: Chromium ships one locale per language,
+// with regional variants only for these.
+QString studio_locale()
+{
+	const QString name = QLocale::system().name();
+	const QString language = name.section(QLatin1Char('_'), 0, 0).toLower();
+	const QString country = name.section(QLatin1Char('_'), 1, 1).toUpper();
+	if (language == "en") {
+		static const QStringList british{"GB", "AU", "NZ", "IE", "IN", "ZA"};
+		return british.contains(country) ? QStringLiteral("en-GB") : QStringLiteral("en-US");
+	}
+	if (language == "es") return country.isEmpty() || country == "ES" ? QStringLiteral("es") : QStringLiteral("es-419");
+	if (language == "pt") return country == "PT" ? QStringLiteral("pt-PT") : QStringLiteral("pt-BR");
+	if (language == "zh") return country == "TW" || country == "HK" || country == "MO"
+		? QStringLiteral("zh-TW") : QStringLiteral("zh-CN");
+	return language.size() == 2 || language.size() == 3 ? language : QStringLiteral("en-US");
+}
+
 QByteArray studio_user_agent(const QString &version)
 {
 	return QByteArray("Mozilla/") + studio_browser_version(version).toUtf8();
@@ -397,7 +416,7 @@ Params studio_params(const TikTokStudioAccountCredentials &account)
 	if (account.mobile)
 		return mobile_request_params(account, priority);
 	const auto version = normalized_version(account.live_studio_version);
-	const QString locale = QLocale::system().name().replace(QLatin1Char('_'), QLatin1Char('-'));
+	const QString locale = studio_locale();
 	const QString language = QLocale::system().name().section(QLatin1Char('_'), 0, 0).toLower();
 	const QString timezone = QString::fromUtf8(QTimeZone::systemTimeZoneId());
 	return {{QStringLiteral("aid"), QStringLiteral("8311")},
@@ -770,13 +789,53 @@ QString fetch_studio_version(CurlSession &session)
     return normalized_version(version);
 }
 
+// The zone's current English name from Windows' ICU, which Electron's Date also uses
+// ("Central European Standard Time" where Windows itself says "W. Europe Standard Time").
+QString icu_zone_name(const QString &zone_id)
+{
+#ifdef Q_OS_WIN
+	QLibrary icu(QStringLiteral("icu"));
+	const auto open = reinterpret_cast<void *(*)(const char16_t *, int32_t, const char *, int, int *)>(
+		icu.resolve("ucal_open"));
+	const auto close = reinterpret_cast<void (*)(void *)>(icu.resolve("ucal_close"));
+	const auto in_daylight = reinterpret_cast<int8_t (*)(const void *, int *)>(icu.resolve("ucal_inDaylightTime"));
+	const auto display_name = reinterpret_cast<int32_t (*)(const void *, int, const char *, char16_t *, int32_t, int *)>(
+		icu.resolve("ucal_getTimeZoneDisplayName"));
+	if (!open || !close || !in_daylight || !display_name) return {};
+	int status = 0;
+	void *calendar = open(reinterpret_cast<const char16_t *>(zone_id.utf16()), static_cast<int32_t>(zone_id.size()),
+		"en_US", 0, &status);
+	if (!calendar) return {};
+	char16_t name[128]{};
+	int32_t length = 0;
+	if (status <= 0) {
+		// UCalendarDisplayNameType: UCAL_STANDARD = 0, UCAL_DST = 2.
+		const int kind = in_daylight(calendar, &status) ? 2 : 0;
+		length = display_name(calendar, kind, "en_US", name, 128, &status);
+	}
+	close(calendar);
+	return status <= 0 && length > 0 && length < 128 ? QString::fromUtf16(name, length) : QString();
+#else
+	Q_UNUSED(zone_id);
+	return {};
+#endif
+}
+
+// LIVE Studio writes a request's own parameters unescaped (pc_uuid keeps a literal "+"),
+// then its HTTP client (axios) appends the common ones, with "+" for a space.
+QByteArray studio_query(const Params &own, const Params &common)
+{
+	QByteArray query;
+	for (const auto &[name, value] : own)
+		query += (query.isEmpty() ? "" : "&") + name.toUtf8() + '=' + QUrl::toPercentEncoding(value, "+:");
+	for (const auto &[name, value] : common)
+		query += '&' + name.toUtf8() + '=' + QUrl::toPercentEncoding(value, "!'()*:$,").replace("%20", "+");
+	return query;
+}
+
 QString register_device(CurlSession &session, TikTokStudioAccountCredentials *account)
 {
 	refresh_tiktok_studio_version(*account);
-	const QByteArray serial_alphabet("abcdefghijklmnopqrstuvwxyz0123456789");
-	const QString pc_serial = random_text(20, serial_alphabet);
-	const QString pc_uuid = QUuid::createUuid().toString(QUuid::WithoutBraces) + QLatin1Char('-') +
-		random_text(16, serial_alphabet);
 	QByteArray mac;
 	for (int index = 0; index < 6; ++index) {
 		int octet = QRandomGenerator::global()->bounded(256);
@@ -786,28 +845,34 @@ QString register_device(CurlSession &session, TikTokStudioAccountCredentials *ac
 			mac += ':';
 		mac += QByteArray::number(octet, 16).rightJustified(2, '0');
 	}
-	const QStringList models{QStringLiteral("z790 taichi lite"), QStringLiteral("rog strix b760-f"),
-		QStringLiteral("b550 aorus elite"), QStringLiteral("prime z690-p"), QStringLiteral("tomahawk x670e")};
-	const QStringList os_versions{QStringLiteral("10.0.19045"), QStringLiteral("10.0.22621"),
-		QStringLiteral("10.0.22631"), QStringLiteral("10.0.26100"), QStringLiteral("10.0.26200")};
+	// LIVE Studio reads the PC's identity with WMIC, which current Windows 11 (24H2, 25H2)
+	// no longer installs. It then sends these literal values and a random UUID.
+	const QString manufacturer = QStringLiteral("fake_manufacturer");
+	const QString model = QStringLiteral("fake_model");
+	const QString pc_serial = QStringLiteral("fake_serialNum");
+	const QStringList os_versions{QStringLiteral("10.0.26100"), QStringLiteral("10.0.26200")};
 	const QStringList resolutions{QStringLiteral("1920x1080"), QStringLiteral("2560x1440"),
 		QStringLiteral("1600x900"), QStringLiteral("1366x768")};
 	const QString os_version = os_versions.at(QRandomGenerator::global()->bounded(os_versions.size()));
-	const QString model = models.at(QRandomGenerator::global()->bounded(models.size()));
 	const QString resolution = resolutions.at(QRandomGenerator::global()->bounded(resolutions.size()));
 	const QString width = resolution.section(QLatin1Char('x'), 0, 0);
 	const QString height = resolution.section(QLatin1Char('x'), 1, 1);
-	const QString locale = QLocale::system().name().replace(QLatin1Char('_'), QLatin1Char('-'));
+	const QString locale = studio_locale();
 	const QString language = QLocale::system().name().section(QLatin1Char('_'), 0, 0).toLower();
 	const QString timezone = QString::fromUtf8(QTimeZone::systemTimeZoneId());
 	const int timezone_offset = QDateTime::currentDateTime().offsetFromUtc();
 	const int offset_minutes = qAbs(timezone_offset) / 60;
-	const QString timezone_gmt = QStringLiteral("GMT%1%2%3")
-		.arg(timezone_offset < 0 ? QLatin1Char('-') : QLatin1Char('+'))
-		.arg(offset_minutes / 60, 2, 10, QLatin1Char('0'))
-		.arg(offset_minutes % 60, 2, 10, QLatin1Char('0'));
+	const QString offset_sign = timezone_offset < 0 ? QStringLiteral("-") : QStringLiteral("+");
+	const QString offset_hour = QString::number(offset_minutes / 60).rightJustified(2, QLatin1Char('0'));
+	const QString offset_minute = QString::number(offset_minutes % 60).rightJustified(2, QLatin1Char('0'));
+	const QString timezone_gmt = "GMT" + offset_sign + offset_hour + offset_minute;
+	QString timezone_label = icu_zone_name(timezone);
+	if (timezone_label.isEmpty()) // ICU's own form for a zone without a name.
+		timezone_label = timezone_offset ? "GMT" + offset_sign + offset_hour + ':' + offset_minute : QStringLiteral("GMT");
+	const QString pc_uuid = QUuid::createUuid().toString(QUuid::WithoutBraces) + manufacturer + model +
+		timezone_gmt + QString::fromLatin1(mac);
 	const QJsonObject header{{QStringLiteral("device_id"), 0}, {QStringLiteral("install_id"), 0},
-		{QStringLiteral("os"), QStringLiteral("Windows")}, {QStringLiteral("device_platform"), QStringLiteral("PC")},
+		{QStringLiteral("os"), QStringLiteral("Windows")}, {QStringLiteral("device_platform"), QStringLiteral("windows")},
 		{QStringLiteral("sdk_version"), QStringLiteral("1.0.2")}, {QStringLiteral("aid"), QStringLiteral("8311")},
 		{QStringLiteral("mc"), QString::fromLatin1(mac)}, {QStringLiteral("channel"), QStringLiteral("studio")},
 		{QStringLiteral("package"), QStringLiteral("tiktok_live_studio")},
@@ -815,7 +880,7 @@ QString register_device(CurlSession &session, TikTokStudioAccountCredentials *ac
 		{QStringLiteral("app_version"), account->live_studio_version},
 		{QStringLiteral("os_version"), os_version}, {QStringLiteral("device_model"), model},
 		{QStringLiteral("time_zone"), timezone_gmt},
-		{QStringLiteral("tz_name"), timezone},
+		{QStringLiteral("tz_name"), timezone_label},
 		{QStringLiteral("tz_offset"), timezone_offset}, {QStringLiteral("resolution"), resolution},
 		{QStringLiteral("app_region"), QString()}, {QStringLiteral("app_language"), QString()},
 		{QStringLiteral("display_name"), QStringLiteral("tiktok_live_studio")},
@@ -826,33 +891,24 @@ QString register_device(CurlSession &session, TikTokStudioAccountCredentials *ac
 	const QByteArray encrypted = encrypt_tiktok_device_registration_payload(json, QDateTime::currentSecsSinceEpoch());
 	if (encrypted.isEmpty())
 		return QStringLiteral("The TikTok device-registration payload could not be prepared.");
-	const QString browser = studio_browser_version(account->live_studio_version);
-	Params params{{QStringLiteral("aid"), QStringLiteral("8311")}, {QStringLiteral("channel"), QStringLiteral("studio")},
-		{QStringLiteral("os"), QStringLiteral("Windows")}, {QStringLiteral("os_version"), os_version},
-		{QStringLiteral("device_type"), QStringLiteral("PC")}, {QStringLiteral("device_platform"), QStringLiteral("PC")},
-		{QStringLiteral("version_code"), account->live_studio_version}, {QStringLiteral("pc_uuid"), pc_uuid},
-		{QStringLiteral("pc_serial"), pc_serial}, {QStringLiteral("aid"), QStringLiteral("8311")},
-		{QStringLiteral("app_name"), QStringLiteral("tiktok_live_studio")},
-		{QStringLiteral("device_id"), QStringLiteral("0")}, {QStringLiteral("install_id"), QStringLiteral("0")},
-		{QStringLiteral("channel"), QStringLiteral("studio")},
-		{QStringLiteral("version_code"), account->live_studio_version},
-		{QStringLiteral("device_platform"), QStringLiteral("windows")},
-		{QStringLiteral("timezone_name"), timezone},
-		{QStringLiteral("screen_width"), width}, {QStringLiteral("screen_height"), height},
-		{QStringLiteral("browser_language"), locale},
-		{QStringLiteral("browser_platform"), QStringLiteral("Win32")},
-		{QStringLiteral("browser_name"), QStringLiteral("Mozilla")}, {QStringLiteral("browser_version"), browser},
-		{QStringLiteral("language"), language}, {QStringLiteral("app_language"), language},
-		{QStringLiteral("webcast_language"), language},
-		{QStringLiteral("webcast_sdk_version"), StudioWebcastSdkVersion(account->live_studio_version)},
-		{QStringLiteral("live_mode"), QStringLiteral("6")}};
-	const Headers headers{{"Accept", "application/json, text/plain, */*"}, {"Content-Type", "application/json"},
-		{"User-Agent", "TTNetwork PC"}, {"X-SS-DP", ""}, {"sdk_aid", "8311"},
-		{"X-SS-Stub", QCryptographicHash::hash(encrypted, QCryptographicHash::Md5).toHex()}};
-    const auto log_host = tiktok_resolve_host("log.tiktokv.com", discover_domains(*account));
-	const HttpResult response = session.request("POST", request_url(
-		QStringLiteral("https://%1/service/2/desktop/device_register/").arg(log_host), encode_params(params)),
-		headers, encrypted, "TTNetwork PC", 25000);
+	const Params common{{"aid", "8311"}, {"app_name", "tiktok_live_studio"}, {"device_id", "0"}, {"install_id", "0"},
+		{"channel", "studio"}, {"version_code", account->live_studio_version}, {"device_platform", "windows"},
+		{"timezone_name", timezone}, {"screen_width", width}, {"screen_height", height},
+		{"browser_language", locale}, {"browser_platform", "Win32"}, {"browser_name", "Mozilla"},
+		{"browser_version", studio_browser_version(account->live_studio_version)},
+		{"language", language}, {"app_language", language}, {"webcast_language", language},
+		{"webcast_sdk_version", StudioWebcastSdkVersion(account->live_studio_version)}, {"live_mode", "6"}};
+	const auto log_host = tiktok_resolve_host("log.tiktokv.com", discover_domains(*account));
+	const auto post = [&](const char *path, const Params &own, const QByteArray &body) {
+		const Headers headers{{"Accept", "application/json, text/plain, */*"}, {"Content-Type", "application/json"},
+			{"User-Agent", "TTNetwork PC"}, {"X-SS-DP", ""}, {"sdk_aid", "8311"},
+			{"X-SS-Stub", QCryptographicHash::hash(body, QCryptographicHash::Md5).toHex()}};
+		return session.request("POST", request_url(QStringLiteral("https://%1%2").arg(log_host, QLatin1String(path)),
+			studio_query(own, common)), headers, body, "TTNetwork PC", 25000);
+	};
+	const HttpResult response = post("/service/2/desktop/device_register/", {{"aid", "8311"}, {"channel", "studio"},
+		{"os", "Windows"}, {"os_version", os_version}, {"device_type", "windows"}, {"device_platform", "windows"},
+		{"version_code", account->live_studio_version}, {"pc_uuid", pc_uuid}, {"pc_serial", pc_serial}}, encrypted);
 	const QByteArray updated_cookies = session.cookies();
 	if (!updated_cookies.isEmpty())
 		account->cookie_jar = updated_cookies;
@@ -864,10 +920,21 @@ QString register_device(CurlSession &session, TikTokStudioAccountCredentials *ac
     if (!error.isEmpty()) return error;
 	const QJsonObject source = root.value(QStringLiteral("data")).isObject()
 		? root.value(QStringLiteral("data")).toObject() : root;
-	account->device_id = source.value(QStringLiteral("device_id")).toVariant().toString().trimmed();
-	account->install_id = source.value(QStringLiteral("install_id")).toVariant().toString().trimmed();
+	const auto issued = [&](const QString &name) {
+		const QString text = source.value(name + "_str").toString().trimmed();
+		return text.isEmpty() ? source.value(name).toVariant().toString().trimmed() : text;
+	};
+	account->device_id = issued("device_id");
+	account->install_id = issued("install_id");
 	if (!account->has_device())
 		return QStringLiteral("TikTok device registration did not return device and install identifiers.");
+	// LIVE Studio activates the new installation right away. The IDs are already issued,
+	// so a failure here does not lose them.
+	if (!tiktok_cancel_requested())
+		post("/service/2/app_alert_check/", {{"aid", "8311"}, {"app_name", "tiktok_live_studio"}, {"channel", "studio"},
+			{"device_id", account->device_id}, {"iid", account->install_id}, {"os", "Windows"},
+			{"device_platform", "windows"}, {"version_code", account->live_studio_version},
+			{"pc_uuid", pc_uuid}, {"pc_serial", pc_serial}}, "{}");
 	account->cookie_jar = session.cookies();
 	return {};
 }
