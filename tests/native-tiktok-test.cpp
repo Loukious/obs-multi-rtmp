@@ -1,4 +1,19 @@
 // Offline protocol fixtures; never contacts RapidAPI or TikTok.
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#pragma comment(lib, "ws2_32.lib")
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include "client_versions.hpp"
 #include "sdk_session_store.hpp"
 #include <QTemporaryDir>
@@ -1271,6 +1286,121 @@ void StreamlabsErrorFixtures()
     Check(StreamlabsApiError({{"message", "  "}, {"data", QJsonObject{}}}) == "Unknown error occurred", "An absent API explanation has a nonempty fallback");
 }
 
+// Answers the plugin's real libcurl requests on 127.0.0.1 and keeps their header blocks.
+class LoopbackServer final {
+public:
+#ifdef _WIN32
+    using Socket = SOCKET;
+    static void Close(Socket socket) { closesocket(socket); }
+#else
+    using Socket = int;
+    static void Close(Socket socket) { close(socket); }
+#endif
+    explicit LoopbackServer(std::function<QByteArray(const QByteArray&)> answer) : answer_(std::move(answer))
+    {
+#ifdef _WIN32
+        WSADATA data; WSAStartup(MAKEWORD(2, 2), &data);
+#endif
+        listener_ = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in address{}; address.sin_family = AF_INET; address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t size = sizeof(address);
+        Check(bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 && listen(listener_, 8) == 0 &&
+            getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &size) == 0, "Loopback server listens");
+        port = ntohs(address.sin_port);
+        thread_ = std::thread([this] { Serve(); });
+    }
+    ~LoopbackServer()
+    {
+        stop_ = true; thread_.join(); Close(listener_);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+    }
+    QList<QByteArray> Requests() { std::lock_guard lock(mutex_); return requests_; }
+    int port = 0;
+private:
+    void Serve()
+    {
+        while (!stop_) {
+            fd_set ready; FD_ZERO(&ready); FD_SET(listener_, &ready);
+            timeval wait{0, 50000};
+            if (select(int(listener_) + 1, &ready, nullptr, nullptr, &wait) <= 0) continue;
+            const Socket client = accept(listener_, nullptr, nullptr);
+            QByteArray input; char buffer[4096]; qsizetype head = -1, expected = 0;
+            while (head < 0 || input.size() < expected) {
+                const auto count = recv(client, buffer, sizeof(buffer), 0);
+                if (count <= 0) break;
+                input.append(buffer, count);
+                if (head < 0 && (head = input.indexOf("\r\n\r\n")) >= 0) {
+                    const auto length = QRegularExpression("\r\ncontent-length: (\\d+)", QRegularExpression::CaseInsensitiveOption)
+                        .match(QString::fromLatin1(input.left(head)));
+                    expected = head + 4 + length.captured(1).toInt();
+                }
+            }
+            const QByteArray request = input.left(qMax<qsizetype>(head, 0));
+            { std::lock_guard lock(mutex_); requests_.append(request); }
+            const QByteArray output = "HTTP/1.1 200 OK\r\nConnection: close\r\n" + answer_(request);
+            send(client, output.constData(), int(output.size()), 0);
+            Close(client);
+        }
+    }
+    std::function<QByteArray(const QByteArray&)> answer_;
+    Socket listener_{};
+    std::atomic_bool stop_{false};
+    std::mutex mutex_;
+    QList<QByteArray> requests_;
+    std::thread thread_;
+};
+
+void CookieHeaderFixtures()
+{
+    const QByteArray jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\ta\n#HttpOnly_.tiktokv.com\tTRUE\t/\tTRUE\t0\tttreq\tb\n"
+        "log.tiktokv.com\tFALSE\t/\tTRUE\t0\thost-only\tc\n.tiktokv.com\tTRUE\t/passport\tTRUE\t0\tscoped\td\n";
+    const QByteArray all = tiktok_session_cookie_header(jar);
+    Check(tiktok_additional_cookies(all, jar, QUrl("https://log.tiktokv.com/service/2/")) == "scoped=d; sessionid=a",
+        "Only cookies libcurl would not send to the host are added");
+    Check(tiktok_additional_cookies(all, jar, QUrl("https://api.tiktokv.com/passport/web/")) == "host-only=c; sessionid=a",
+        "Host-only and path-scoped cookies follow libcurl's own rules");
+    Check(tiktok_additional_cookies(all, jar, QUrl("https://api.tiktokv.eu/passportal")) == all, "Other TikTok domains still get every session cookie");
+
+    // The real libcurl path: imported login cookies are for .tiktok.com, TikTok then sets its own for .tiktokv.com.
+    LoopbackServer server([](const QByteArray& request) -> QByteArray {
+        QByteArray body = "{}", cookies;
+        if (request.contains("/service/2/desktop/device_register/")) {
+            body = R"({"device_id_str":"7100000000000000001","install_id_str":"7100000000000000002"})";
+            cookies = "Set-Cookie: ttreq=fresh; Domain=.tiktokv.com; Path=/\r\nSet-Cookie: store-idc=alisg; Domain=.tiktokv.com; Path=/\r\n";
+        } else if (request.contains("/service/2/app_alert_check/")) body = R"({"message":"success"})";
+        return cookies + "Content-Type: application/json\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body;
+    });
+    tiktok_http_loopback_port = server.port;
+    TikTokStudioAccountCredentials account;
+    account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n.tiktok.com\tTRUE\t/\tTRUE\t0\tstore-idc\told\n";
+    const auto error = initialize_tiktok_account(account);
+    tiktok_http_loopback_port = 0;
+    Check(error.isEmpty() && account.device_id == "7100000000000000001" && account.cookie_jar.contains("sessionid\tfixture") &&
+        account.cookie_jar.contains("ttreq\tfresh"), "Desktop registration works through libcurl and keeps both cookie sets");
+    int registrations = 0, activations = 0;
+    for (const auto& request : server.Requests()) {
+        QList<QByteArray> headers;
+        for (const auto& line : request.split('\n'))
+            if (line.toLower().startsWith("cookie:")) headers.append(line.mid(7).trimmed());
+        Check(headers.size() <= 1, "A request never carries two Cookie headers");
+        auto cookies = headers.isEmpty() ? QList<QByteArray>{} : headers.first().split(';');
+        for (auto& cookie : cookies) cookie = cookie.trimmed();
+        std::sort(cookies.begin(), cookies.end());
+        if (request.contains("/desktop/device_register/")) {
+            ++registrations;
+            Check(cookies == QList<QByteArray>{"sessionid=fixture", "store-idc=old"}, "Login cookies reach TikTok's API hosts");
+        }
+        if (request.contains("/app_alert_check/")) {
+            ++activations;
+            Check(cookies == QList<QByteArray>{"sessionid=fixture", "store-idc=alisg", "ttreq=fresh"},
+                "Each cookie is sent once, with the value TikTok set for the host");
+        }
+    }
+    Check(registrations == 1 && activations == 1, "Registration and activation were both observed on the wire");
+}
+
 void DesktopRegistrationFixtures()
 {
     for (const bool activated : {true, false}) {
@@ -1763,6 +1893,7 @@ int main(int argc, char **argv)
         RoutingAndErrorFixtures();
         StudioWebcastDnsFixtures();
         DesktopRegistrationFixtures();
+        CookieHeaderFixtures();
         LoginFixtures();
         QrRecoveryFixtures();
         LiveSettingsFixtures();

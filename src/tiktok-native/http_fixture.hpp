@@ -13,6 +13,9 @@ struct TikTokHttpFixtureResponse { long status = 200; QByteArray body; QString e
 using TikTokHttpHeaders = QList<QPair<QByteArray, QByteArray>>;
 inline std::function<TikTokHttpFixtureResponse(const QByteArray &, const QUrl &,
     const TikTokHttpHeaders &, const QByteArray &)> tiktok_http_fixture;
+// When set, CurlSession skips the fixture and sends real requests to 127.0.0.1 on this port over
+// plain HTTP, whatever their host, so a test can check what goes out on the wire.
+inline int tiktok_http_loopback_port = 0;
 inline TikTokHttpFixtureResponse fixture_request(const QByteArray &method, const QUrl &url,
     const TikTokHttpHeaders &headers, const QByteArray &body)
 {

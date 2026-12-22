@@ -5,6 +5,7 @@
 
 #include <QJsonValue>
 #include <QMap>
+#include <QSet>
 
 #include <initializer_list>
 
@@ -102,6 +103,40 @@ QByteArray tiktok_session_cookie_header(const QByteArray &netscape_cookie_jar)
 		header += item;
 	}
 	return header;
+}
+
+QByteArray tiktok_additional_cookies(const QByteArray &header, const QByteArray &netscape_cookie_jar, const QUrl &url)
+{
+	const QString host = url.host().toLower();
+	const QByteArray path = url.path().isEmpty() ? QByteArrayLiteral("/") : url.path(QUrl::FullyEncoded).toUtf8();
+	QSet<QByteArray> sent;
+	for (const QByteArray &raw_line : netscape_cookie_jar.split('\n')) {
+		QByteArray line = raw_line.trimmed();
+		if (line.startsWith("#HttpOnly_"))
+			line = line.mid(10);
+		const QList<QByteArray> fields = line.split('\t');
+		if (line.startsWith('#') || fields.size() < 7)
+			continue;
+		QString domain = QString::fromUtf8(fields.at(0)).toLower();
+		if (domain.startsWith(QLatin1Char('.')))
+			domain = domain.mid(1);
+		const bool subdomains = fields.at(1).trimmed().toUpper() == "TRUE";
+		const QByteArray scope = fields.at(2).trimmed();
+		const bool in_path = path.startsWith(scope) &&
+			(scope.endsWith('/') || path.size() == scope.size() || path.at(scope.size()) == '/');
+		if (in_path && (subdomains ? exact_or_subdomain(host, domain) : host == domain))
+			sent.insert(fields.at(5).trimmed());
+	}
+	QByteArray result;
+	for (const QByteArray &raw_item : header.split(';')) {
+		const QByteArray item = raw_item.trimmed();
+		if (item.isEmpty() || sent.contains(item.left(item.indexOf('=')).trimmed()))
+			continue;
+		if (!result.isEmpty())
+			result += "; ";
+		result += item;
+	}
+	return result;
 }
 
 bool tiktok_studio_session_is_stale_error(const QString &error)

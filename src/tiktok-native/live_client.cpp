@@ -100,7 +100,15 @@ public:
 			return result;
 		}
 
+		QByteArray target = url;
+		curl_slist *connect_to = nullptr;
 #ifdef TIKTOK_NATIVE_TESTING
+		if (tiktok_http_loopback_port) {
+			target.replace(0, 5, "http");
+			connect_to = curl_slist_append(nullptr, ("::127.0.0.1:" + QByteArray::number(tiktok_http_loopback_port)).constData());
+			curl_easy_setopt(handle_, CURLOPT_CONNECT_TO, connect_to);
+			curl_easy_setopt(handle_, CURLOPT_PROXY, "");
+		} else {
 		const auto mock = fixture_request(method, parsed, headers, body);
 		result.status = mock.status;
 		result.body = mock.body;
@@ -111,21 +119,28 @@ public:
         for (const auto& line : mock.cookie_jar.split('\n'))
             if (!line.trimmed().isEmpty()) curl_easy_setopt(handle_, CURLOPT_COOKIELIST, line.constData());
 		return result;
+		}
 #endif
 
 		curl_slist *header_list = nullptr;
+		const QByteArray jar = cookies();
+		QByteArray cookie_header;
 		bool has_cookie_header = false;
 		for (const auto &[name, value] : headers) {
-			has_cookie_header = has_cookie_header || name.compare("Cookie", Qt::CaseInsensitive) == 0;
+			if (name.compare("Cookie", Qt::CaseInsensitive) == 0) {
+				has_cookie_header = true;
+				cookie_header = value;
+				continue;
+			}
 			header_list = curl_slist_append(header_list, (name + ": " + value).constData());
 		}
-		if (!has_cookie_header && is_tiktok_session_host(parsed.host())) {
-			const QByteArray cookie_header = tiktok_session_cookie_header(cookies());
-			if (!cookie_header.isEmpty())
-				header_list = curl_slist_append(header_list,
-					(QByteArrayLiteral("Cookie: ") + cookie_header).constData());
-		}
-		curl_easy_setopt(handle_, CURLOPT_URL, url.constData());
+		if (!has_cookie_header && is_tiktok_session_host(parsed.host()))
+			cookie_header = tiktok_session_cookie_header(jar);
+		// libcurl sends the jar's cookies for this host itself. A "Cookie" entry in the header
+		// list would go out as a second Cookie header; CURLOPT_COOKIE is merged into the first.
+		const QByteArray additional = tiktok_additional_cookies(cookie_header, jar, parsed);
+		curl_easy_setopt(handle_, CURLOPT_COOKIE, additional.isEmpty() ? nullptr : additional.constData());
+		curl_easy_setopt(handle_, CURLOPT_URL, target.constData());
 		curl_easy_setopt(handle_, CURLOPT_HTTPHEADER, header_list);
 		curl_easy_setopt(handle_, CURLOPT_USERAGENT, user_agent.constData());
 		curl_easy_setopt(handle_, CURLOPT_FOLLOWLOCATION, 0L);
@@ -152,6 +167,10 @@ public:
 				: QString::fromLatin1(curl_easy_strerror(code));
 		curl_easy_getinfo(handle_, CURLINFO_RESPONSE_CODE, &result.status);
 		curl_slist_free_all(header_list);
+		if (connect_to) {
+			curl_easy_setopt(handle_, CURLOPT_CONNECT_TO, nullptr);
+			curl_slist_free_all(connect_to);
+		}
 		return result;
 	}
 
