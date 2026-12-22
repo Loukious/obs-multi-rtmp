@@ -1275,7 +1275,7 @@ void DesktopRegistrationFixtures()
 {
     for (const bool activated : {true, false}) {
         QStringList paths;
-        QString pcUuid;
+        QString pcUuid, pcSerial;
         tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders& headers, const QByteArray& body) -> TikTokHttpFixtureResponse {
             if (url.path() == "/service/settings/v3/") return {200, R"({"data":{"settings":{"live_studio_upgrade_windows":{"enable":true,"version":"1.40.2"}}}})"};
             if (url.path() == "/get_domains/v4/") return {200, "{}"};
@@ -1294,15 +1294,16 @@ void DesktopRegistrationFixtures()
             if (paths.size() == 1) {
                 Check(url.path() == "/service/2/desktop/device_register/", "Registration comes first");
                 pcUuid = query.section("&pc_uuid=", 1).section('&', 0, 0);
-                Check(QRegularExpression("^[0-9a-f-]{36}fake_manufacturerfake_modelGMT[+-][0-9]{4}([0-9a-f]{2}:){5}[0-9a-f]{2}$").match(pcUuid).hasMatch(),
-                    "pc_uuid joins the UUID, maker, model, offset and MAC unescaped");
-                Check(QRegularExpression("^aid=8311&channel=studio&os=Windows&os_version=10\\.0\\.26[12]00&device_type=windows&device_platform=windows&version_code=").match(query).hasMatch() &&
-                    query.contains("&pc_serial=fake_serialNum&aid=8311&"), "Registration sends LIVE Studio's own parameters first");
+                pcSerial = query.section("&pc_serial=", 1).section('&', 0, 0);
+                Check(QRegularExpression("^[0-9a-f-]{36}(gigabyte%20technology%20co.,%20ltd\\.b[45]50m?%20aorus%20elite(%20v2)?|micro-star%20international%20co.,%20ltd\\.ms-7c(56|91|95))GMT[+-][0-9]{4}([0-9a-f]{2}:){5}[0-9a-f]{2}$").match(pcUuid).hasMatch(),
+                    "pc_uuid joins the UUID, maker, model, offset and MAC, with only spaces escaped");
+                Check(QRegularExpression("^aid=8311&channel=studio&os=Windows&os_version=10\\.0\\.(19045|22621|22631)&device_type=windows&device_platform=windows&version_code=").match(query).hasMatch() &&
+                    QRegularExpression("&pc_serial=0025_38[0-9a-f]{2}_[0-9a-f]{4}_[0-9a-f]{4}\\.&aid=8311&").match(query).hasMatch() && !query.contains("fake"), "Registration sends LIVE Studio's own parameters first");
                 return {200, R"({"device_id":7100000000000000001,"device_id_str":"7100000000000000001","install_id":7100000000000000002})"};
             }
             Check(url.path() == "/service/2/app_alert_check/" && body == "{}", "The new installation is activated once");
             Check(query.startsWith("aid=8311&app_name=tiktok_live_studio&channel=studio&device_id=7100000000000000001&iid=7100000000000000002&os=Windows"
-                "&device_platform=windows&version_code=" + version + "&pc_uuid=" + pcUuid + "&pc_serial=fake_serialNum&aid=8311&"), "Activation names the issued IDs");
+                "&device_platform=windows&version_code=" + version + "&pc_uuid=" + pcUuid + "&pc_serial=" + pcSerial + "&aid=8311&"), "Activation names the issued IDs");
             return activated ? TikTokHttpFixtureResponse{200, R"({"message":"success"})"} : TikTokHttpFixtureResponse{0, {}, "offline"};
         };
         TikTokStudioAccountCredentials account;

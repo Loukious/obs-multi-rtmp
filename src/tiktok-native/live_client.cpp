@@ -821,13 +821,13 @@ QString icu_zone_name(const QString &zone_id)
 #endif
 }
 
-// LIVE Studio writes a request's own parameters unescaped (pc_uuid keeps a literal "+"),
-// then its HTTP client (axios) appends the common ones, with "+" for a space.
+// LIVE Studio writes a request's own parameters unescaped (pc_uuid keeps a literal "+"; only
+// its spaces become %20), then its HTTP client (axios) appends the common ones, with "+" for a space.
 QByteArray studio_query(const Params &own, const Params &common)
 {
 	QByteArray query;
 	for (const auto &[name, value] : own)
-		query += (query.isEmpty() ? "" : "&") + name.toUtf8() + '=' + QUrl::toPercentEncoding(value, "+:");
+		query += (query.isEmpty() ? "" : "&") + name.toUtf8() + '=' + QUrl::toPercentEncoding(value, "+:,");
 	for (const auto &[name, value] : common)
 		query += '&' + name.toUtf8() + '=' + QUrl::toPercentEncoding(value, "!'()*:$,").replace("%20", "+");
 	return query;
@@ -845,12 +845,19 @@ QString register_device(CurlSession &session, TikTokStudioAccountCredentials *ac
 			mac += ':';
 		mac += QByteArray::number(octet, 16).rightJustified(2, '0');
 	}
-	// LIVE Studio reads the PC's identity with WMIC, which current Windows 11 (24H2, 25H2)
-	// no longer installs. It then sends these literal values and a random UUID.
-	const QString manufacturer = QStringLiteral("fake_manufacturer");
-	const QString model = QStringLiteral("fake_model");
-	const QString pc_serial = QStringLiteral("fake_serialNum");
-	const QStringList os_versions{QStringLiteral("10.0.26100"), QStringLiteral("10.0.26200")};
+	// Random values in the form LIVE Studio gets from WMIC, lowercased; nothing is read from this
+	// PC. System maker and product name as these boards' firmware reports them
+	// (linux-hardware.org DMI probes).
+	const QString gigabyte = QStringLiteral("gigabyte technology co., ltd.");
+	const QString msi = QStringLiteral("micro-star international co., ltd.");
+	const QList<QPair<QString, QString>> systems{{gigabyte, "b450 aorus elite"}, {gigabyte, "b450m aorus elite"},
+		{gigabyte, "b550 aorus elite v2"}, {msi, "ms-7c56"}, {msi, "ms-7c91"}, {msi, "ms-7c95"}};
+	const auto [manufacturer, model] = systems.at(QRandomGenerator::global()->bounded(systems.size()));
+	// Windows reports an NVMe disk's EUI-64; 00-25-38 is Samsung's prefix.
+	const QString eui = "002538" + random_text(10, "0123456789abcdef");
+	const QString pc_serial = eui.mid(0, 4) + '_' + eui.mid(4, 4) + '_' + eui.mid(8, 4) + '_' + eui.mid(12, 4) + '.';
+	// Windows releases that include WMIC (10 22H2, 11 22H2 and 23H2). Later ones do not have it.
+	const QStringList os_versions{QStringLiteral("10.0.19045"), QStringLiteral("10.0.22621"), QStringLiteral("10.0.22631")};
 	const QStringList resolutions{QStringLiteral("1920x1080"), QStringLiteral("2560x1440"),
 		QStringLiteral("1600x900"), QStringLiteral("1366x768")};
 	const QString os_version = os_versions.at(QRandomGenerator::global()->bounded(os_versions.size()));
