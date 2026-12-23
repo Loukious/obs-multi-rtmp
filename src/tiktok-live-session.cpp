@@ -380,11 +380,13 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
     s.heartbeat = std::thread([&s] {
         TikTokRequestCancellation cancel(&s.cancelled);
         int failures = 0;
-        while (!s.Wait(10)) {
+        // LIVE Studio sends a heartbeat every 5 seconds.
+        const bool studio = !s.live.account.mobile;
+        while (!s.Wait(studio ? 5 : 10)) {
             try {
                 auto error = ping_tiktok_live(s.live, s.sending ? 2 : 1);
                 if (error.isEmpty()) failures = 0;
-                else if (++failures >= 3) { s.Fail("TikTok heartbeat failed: " + error); return; }
+                else if (++failures >= (studio ? 6 : 3)) { s.Fail("TikTok heartbeat failed: " + error); return; }
             } catch (...) { s.Fail("TikTok heartbeat failed."); return; }
         }
     });

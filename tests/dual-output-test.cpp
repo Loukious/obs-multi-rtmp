@@ -310,7 +310,7 @@ static void InstallHttpFixture() {
             if (tnsReports.size() == 1) return {503, "{}"};
             return {200, R"({"status_code":0})"};
         }
-        if (path == "/webcast/anchor_tool/threshold/check/") return {200, R"({"status_code":0,"data":{"allowed":true}})"};
+        if (path.startsWith("/webcast/anchor_tool/threshold/check")) return {200, R"({"status_code":0,"data":{"allowed":true}})"};
         QJsonObject room{{"id_str", "9001"}, {"stream_id_str", "9002"}, {"owner_user_id_str", "9003"},
             {"stream_url", QJsonObject{{"rtmp_push_url", "rtmp://fixture/live/portrait"}}}};
         if (!incompatible) room["multi_stream_url"] = QJsonObject{{"rtmp_push_url", "rtmp://fixture/live/landscape"}};
@@ -954,9 +954,9 @@ static void TnsFixture(const OutputTargetConfig& config, const QJsonArray& gameP
             }
         }
         Check(next.value("record_time").toInteger() > sample.value("record_time").toInteger() &&
-            first.value("operation_info").toObject() == QJsonObject{{"is_allow_collect", 1}, {"keyboard_signal", 1},
-                {"mouse_signal", 1}, {"controller_signal", 0}, {"has_stream_deck_app", 0}, {"vad_signal", 1}},
-            "TNS replaces a failed batch with fresh timestamps and preserves configured operation defaults");
+            first.value("operation_info").toObject() == QJsonObject{{"is_allow_collect", 0}, {"keyboard_signal", 0},
+                {"mouse_signal", 0}, {"controller_signal", 0}, {"has_stream_deck_app", 0}, {"vad_signal", 0}},
+            "TNS replaces a failed batch with fresh timestamps and claims no unmeasured activity");
     }
     fastTns = false;
     AssertReleased();
@@ -1035,12 +1035,12 @@ static void RunFixtures(const QString& cookiePath, obs_scene_t* portrait, obs_sc
             Check(!session.Live(), "One reconnecting feed makes pair non-live");
             signal_handler_signal(handler, "reconnect_success", &data);
             Check(session.Live(), "Pair recovers after feed reconnects");
-            Until([] { return heartbeats == 1; }, 12000);
+            Until([] { return heartbeats >= 1; }, 12000);
             Check(batches == beforeBatch + 1, "One heartbeat and signer cache serve both feeds");
         }
         p = nullptr; l = nullptr;
         session.Stop(); session.Stop(); Until([&] { return !session.Running(); });
-        Check(finishes == before + 2, "Exactly one room finish sequence despite duplicate Stop");
+        Check(finishes == before + 1, "Exactly one room finish sequence despite duplicate Stop");
         AssertReleased();
     }
     for (auto failureMode : {Mode::RejectLandscape, Mode::WaitLandscape, Mode::FailLandscape}) {
@@ -1049,7 +1049,7 @@ static void RunFixtures(const QString& cookiePath, obs_scene_t* portrait, obs_sc
         const bool started = session.Start(config, {});
         Check(started == (mode != Mode::RejectLandscape), "OBS start result distinguished from eventual readiness");
         Until([&] { return !session.Running(); });
-        Check(!session.Error().isEmpty() && finishes == before + 2, "Partial failure or timeout stops both and ends owned room once");
+        Check(!session.Error().isEmpty() && finishes == before + 1, "Partial failure or timeout stops both and ends owned room once");
         AssertReleased();
     }
     mode = Mode::Normal;
@@ -1069,7 +1069,7 @@ static void RunFixtures(const QString& cookiePath, obs_scene_t* portrait, obs_sc
         cancel.start(50);
         DualOutputSession session;
         Check(!session.Start(config, {}) && session.Error().contains("Cancelled"), "Preparation cancellation prevents outputs starting");
-        Check(finishes == before + 2, "Cancellation cleans up the newly created room");
+        Check(finishes == before + 1, "Cancellation cleans up the newly created room");
         cancel.stop(); waitForCancel = false; AssertReleased();
     }
     {
@@ -1077,7 +1077,7 @@ static void RunFixtures(const QString& cookiePath, obs_scene_t* portrait, obs_sc
         DualOutputSession session;
         QTimer::singleShot(50, &session, [&] { session.Stop(); });
         Check(!session.Start(config, {}) && !session.Running(), "Stop hotkey during preparation cannot start the pair later");
-        Check(finishes == before + 2, "Stop during preparation ends the owned room once");
+        Check(finishes == before + 1, "Stop during preparation ends the owned room once");
         waitForCancel = false; AssertReleased();
     }
     {
@@ -1320,7 +1320,7 @@ static void PrimaryFixtures(const QString& cookiePath, obs_scene_t* portrait, ob
             }
             Until([] { return !PrimaryTikTokBusy(); });
             Until([&] { return !obs_output_active(output); });
-            Check(finishes == before + 2, "Primary failure/stop closes one shared room");
+            Check(finishes == before + 1, "Primary failure/stop closes one shared room");
         }
         AssertReleased();
         for (auto canvas : canvases) Check(!obs_canvas_removed(canvas), "Native canvases survive streaming stop");
@@ -1367,11 +1367,11 @@ static void PrimaryFixtures(const QString& cookiePath, obs_scene_t* portrait, ob
                 Check(stats[1].audios == 0 && streamlabsStarts == 2 && streamlabsEnds == 1 && finishes == before, "Rejected Streamlabs start never transmits or ends an existing LIVE");
             } else if (nativeSettingsConflict) {
                 Check(QString::fromUtf8(obs_output_get_last_error(output)).contains("gifts and comments"), "OBS displays the server's contradiction of the disabled startup options");
-                Check(stats[1].videos == 0 && stats[1].audios == 0 && finishes == before + 2 && !roomExists, "Conflicting new room is ended before any stream packets are sent");
+                Check(stats[1].videos == 0 && stats[1].audios == 0 && finishes == before + 1 && !roomExists, "Conflicting new room is ended before any stream packets are sent");
             } else if (nativeReject) {
                 Check(QString::fromUtf8(obs_output_get_last_error(output)).contains("LIVE restricted for this account"), "Actual OBS output retains the native desktop/mobile API rejection");
                 Check(stats[1].audios == 0 && finishes == before && !roomExists, "Rejected native start never transmits or sends room cleanup");
-            } else Check(variant == 1 ? streamlabsStarts == 1 && streamlabsEnds == 1 : finishes == before + 2, "Single primary cancellation/stop finishes its owned room");
+            } else Check(variant == 1 ? streamlabsStarts == 1 && streamlabsEnds == 1 : finishes == before + 1, "Single primary cancellation/stop finishes its owned room");
         }
         AssertReleased();
     }

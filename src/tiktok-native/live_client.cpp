@@ -30,6 +30,7 @@
 #include <QFile>
 #include <QHash>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QTemporaryFile>
 #include <algorithm>
 #include <limits>
@@ -208,6 +209,17 @@ QByteArray encode_params(const Params &params)
 	return query;
 }
 
+// As axios, LIVE Studio's HTTP client, encodes a query: "+" for a space, and !'()*:$, as they are.
+QByteArray axios_query(const Params &params)
+{
+	QByteArray query;
+	for (const auto &[name, value] : params) {
+		if (!query.isEmpty()) query += '&';
+		query += QUrl::toPercentEncoding(name) + '=' + QUrl::toPercentEncoding(value, "!'()*:$,").replace("%20", "+");
+	}
+	return query;
+}
+
 QByteArray request_url(const QString &base, const QByteArray &query)
 {
 	QByteArray url = base.toUtf8();
@@ -245,9 +257,13 @@ QString normalized_version(const QString &candidate)
 
 QString studio_browser_version(const QString &version)
 {
+	const QString release = normalized_version(version);
+	// Read from the installed releases: 1.40.2 has rc.0 and 1.42.4 has rc.16.
+	const QString electron = version_parts(release) >= QList<int>{1, 42, 4} ? QStringLiteral("39.5.1-rc.16")
+		: QStringLiteral("39.5.1-rc.0");
 	return QStringLiteral("5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 		"(KHTML, like Gecko) TikTokLIVEStudio/%1 Chrome/142.0.7444.48 "
-		"Electron/39.5.1-rc.0 TTElectron/39.5.1-rc.0 Safari/537.36").arg(normalized_version(version));
+		"Electron/%2 TTElectron/%2 Safari/537.36").arg(release, electron);
 }
 
 // The locale Electron's app.getLocale() reports: Chromium ships one locale per language,
@@ -273,7 +289,8 @@ QByteArray studio_user_agent(const QString &version)
 	return QByteArray("Mozilla/") + studio_browser_version(version).toUtf8();
 }
 
-Headers common_headers(const QString &)
+// What the login page (a TikTok web page inside LIVE Studio) sends.
+Headers login_page_headers()
 {
 	return {{"Accept", "application/json, text/plain, */*"},
 		{"Accept-Language", "en-US"}, {"Sec-CH-UA", "\"Not_A Brand\";v=\"99\", \"Chromium\";v=\"142\""},
@@ -438,9 +455,10 @@ Params studio_params(const TikTokStudioAccountCredentials &account)
 	const QString locale = studio_locale();
 	const QString language = QLocale::system().name().section(QLatin1Char('_'), 0, 0).toLower();
 	const QString timezone = QString::fromUtf8(QTimeZone::systemTimeZoneId());
-	return {{QStringLiteral("aid"), QStringLiteral("8311")},
+	Params params{{QStringLiteral("aid"), QStringLiteral("8311")},
 		{QStringLiteral("app_name"), QStringLiteral("tiktok_live_studio")},
-		{QStringLiteral("device_id"), account.device_id}, {QStringLiteral("install_id"), account.install_id},
+		{QStringLiteral("device_id"), account.device_id.isEmpty() ? QStringLiteral("0") : account.device_id},
+		{QStringLiteral("install_id"), account.install_id.isEmpty() ? QStringLiteral("0") : account.install_id},
 		{QStringLiteral("channel"), QStringLiteral("studio")},
 		{QStringLiteral("version_code"), version},
 		{QStringLiteral("device_platform"), QStringLiteral("windows")},
@@ -456,6 +474,10 @@ Params studio_params(const TikTokStudioAccountCredentials &account)
 		{QStringLiteral("webcast_language"), language},
 		{QStringLiteral("priority_region"), priority},
 		{QStringLiteral("webcast_sdk_version"), StudioWebcastSdkVersion(version)}, {QStringLiteral("live_mode"), QStringLiteral("6")}};
+	// LIVE Studio leaves the region out until it knows it.
+	if (priority.isEmpty())
+		params.removeIf([](const auto &param) { return param.first == QStringLiteral("priority_region"); });
+	return params;
 }
 
 struct SignedRequestResult {
@@ -650,6 +672,74 @@ void ensure_mobile_sdk_session(CurlSession &session, const TikTokStudioAccountCr
 	save_mobile_sdk_session(account.device_id, state);
 }
 
+// LIVE Studio's request headers depend on which part of the app makes the request.
+enum class StudioRequest {
+	App,       // the app's own HTTP client, through TikTok's network library (TTNet)
+	Chat,      // the chat SDK's plain XMLHttpRequest, also through TTNet
+	Account,   // the login check on www.tiktok.com, through Chromium
+	LoginPage, // the QR login web page
+};
+
+StudioRequest studio_request_kind(const QString &url)
+{
+	const QUrl parsed(url);
+	if (parsed.host() == QStringLiteral("www.tiktok.com")) return StudioRequest::Account;
+	if (parsed.path().startsWith(QStringLiteral("/passport/web/"))) return StudioRequest::LoginPage;
+	if (parsed.path() == QStringLiteral("/webcast/im/fetch/")) return StudioRequest::Chat;
+	return StudioRequest::App;
+}
+
+// JavaScript's performance.now(): milliseconds since the app started.
+QByteArray studio_clock()
+{
+	static const QElapsedTimer started = [] { QElapsedTimer timer; timer.start(); return timer; }();
+	QByteArray value = QByteArray::number(static_cast<double>(started.nsecsElapsed()) / 1e6 + 1000.0, 'f', 1);
+	if (value.endsWith(".0")) value.chop(2);
+	return value;
+}
+
+// TTNet's trace ID: time (ms, low 32 bits), "10", device ID, one varying byte and app ID in hex,
+// then the first half again.
+QByteArray studio_trace_id(const QString &device_id)
+{
+	bool valid = false;
+	const qulonglong device = device_id.toULongLong(&valid);
+	if (!valid || !device) return {};
+	const auto hex = [](qulonglong value, int width) { return QByteArray::number(value, 16).rightJustified(width, '0'); };
+	const QByteArray trace = hex(static_cast<quint32>(QDateTime::currentMSecsSinceEpoch()), 8) + "10" + hex(device, 16) +
+		hex(QRandomGenerator::global()->bounded(256), 2) + hex(8311, 4);
+	return "00-" + trace + '-' + trace.left(16) + "-01";
+}
+
+Headers studio_headers(StudioRequest kind, const QByteArray &method, const QByteArray &content_type,
+	const TikTokStudioAccountCredentials &account)
+{
+	if (kind == StudioRequest::LoginPage) {
+		Headers headers = login_page_headers();
+		headers += Headers{{"Content-Type", content_type}, {"Pragma", "no-cache"}, {"Cache-Control", "no-cache"}};
+		return headers;
+	}
+	Headers headers{{"Accept", kind == StudioRequest::Chat ? "*/*" : "application/json, text/plain, */*"},
+		{"Accept-Encoding", "gzip, deflate"}};
+	// The HTTP client drops Content-Type from a request without a body; the chat SDK sets it on its GET.
+	if (method == "POST" || kind == StudioRequest::Chat)
+		headers.push_back({"Content-Type", content_type});
+	if (kind != StudioRequest::Chat)
+		headers += Headers{{"sdk_aid", "8311"}, {"webcast-ntp-t0", studio_clock()}};
+	if (kind == StudioRequest::Account) {
+		headers += Headers{{"Accept-Language", studio_locale().toUtf8()}, {"Sec-Fetch-Dest", "empty"},
+			{"Sec-Fetch-Mode", "no-cors"}, {"Sec-Fetch-Site", "none"}, {"Priority", "u=4, i"}};
+		return headers;
+	}
+	headers += Headers{{"Sec-CH-UA", "\"Not_A Brand\";v=\"99\", \"Chromium\";v=\"142\""}, {"Sec-CH-UA-Mobile", "?0"},
+		{"Sec-CH-UA-Platform", "\"Windows\""}, {"X-SS-DP", "8311"}};
+	if (const QByteArray source = cookie_value(account.cookie_jar, "store-country-code-src"); !source.isEmpty())
+		headers.push_back({"X-TT-Store-Region-Src", source});
+	if (const QByteArray trace = studio_trace_id(account.device_id); !trace.isEmpty())
+		headers.push_back({"X-TT-Trace-Id", trace});
+	return headers;
+}
+
 SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCredentials &account,
 	const QByteArray &method, const QString &url, const Params &params, const QByteArray &body = {},
 	const QByteArray &content_type = "application/x-www-form-urlencoded; charset=UTF-8",
@@ -657,7 +747,9 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 {
 	SignedRequestResult result;
 	if (tiktok_cancel_requested()) { result.error = "TikTok request cancelled."; return result; }
-	const QByteArray query = encode_params(params);
+	const StudioRequest kind = studio_request_kind(url);
+	const bool axios = !account.mobile && (kind == StudioRequest::App || kind == StudioRequest::Account);
+	const QByteArray query = axios ? axios_query(params) : encode_params(params);
 	TikTokRequestSignatureInput input;
 	input.timestamp_seconds = QDateTime::currentSecsSinceEpoch();
 	input.device_id = account.device_id;
@@ -706,9 +798,10 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 		result.transient = signatures.transient;
 		return result;
 	}
-	Headers headers = common_headers(account.live_studio_version);
-	if (account.mobile) {
-		headers.clear();
+	Headers headers;
+	if (!account.mobile) {
+		headers = studio_headers(kind, method, content_type, account);
+	} else {
 		for (auto it = input.headers.begin(); it != input.headers.end(); ++it)
 			headers.append({it.key().toUtf8(), it.value().toString().toUtf8()});
 		headers.push_back({"X-Gorgon", signatures.x_gorgon});
@@ -716,11 +809,6 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	for (const auto& [name, value] : extra_headers) {
 		headers.removeIf([&](const auto& header) { return header.first.compare(name, Qt::CaseInsensitive) == 0; });
 		headers.push_back({name, value});
-	}
-	if (!account.mobile) {
-		headers.push_back({"Content-Type", content_type});
-		headers.push_back({"Pragma", "no-cache"});
-		headers.push_back({"Cache-Control", "no-cache"});
 	}
 	headers.push_back({"X-Khronos", signatures.x_khronos});
 	headers.push_back({"X-Ladon", signatures.x_ladon});
@@ -847,9 +935,7 @@ QByteArray studio_query(const Params &own, const Params &common)
 	QByteArray query;
 	for (const auto &[name, value] : own)
 		query += (query.isEmpty() ? "" : "&") + name.toUtf8() + '=' + QUrl::toPercentEncoding(value, "+:,");
-	for (const auto &[name, value] : common)
-		query += '&' + name.toUtf8() + '=' + QUrl::toPercentEncoding(value, "!'()*:$,").replace("%20", "+");
-	return query;
+	return query + '&' + axios_query(common);
 }
 
 QString register_device(CurlSession &session, TikTokStudioAccountCredentials *account)
@@ -877,10 +963,8 @@ QString register_device(CurlSession &session, TikTokStudioAccountCredentials *ac
 	const QString pc_serial = eui.mid(0, 4) + '_' + eui.mid(4, 4) + '_' + eui.mid(8, 4) + '_' + eui.mid(12, 4) + '.';
 	// Windows releases that include WMIC (10 22H2, 11 22H2 and 23H2). Later ones do not have it.
 	const QStringList os_versions{QStringLiteral("10.0.19045"), QStringLiteral("10.0.22621"), QStringLiteral("10.0.22631")};
-	const QStringList resolutions{QStringLiteral("1920x1080"), QStringLiteral("2560x1440"),
-		QStringLiteral("1600x900"), QStringLiteral("1366x768")};
 	const QString os_version = os_versions.at(QRandomGenerator::global()->bounded(os_versions.size()));
-	const QString resolution = resolutions.at(QRandomGenerator::global()->bounded(resolutions.size()));
+	const QString resolution = QStringLiteral("1920x1080"); // as every later request reports
 	const QString width = resolution.section(QLatin1Char('x'), 0, 0);
 	const QString height = resolution.section(QLatin1Char('x'), 1, 1);
 	const QString locale = studio_locale();
@@ -927,7 +1011,8 @@ QString register_device(CurlSession &session, TikTokStudioAccountCredentials *ac
 	const auto log_host = tiktok_resolve_host("log.tiktokv.com", discover_domains(*account));
 	const auto post = [&](const char *path, const Params &own, const QByteArray &body) {
 		const Headers headers{{"Accept", "application/json, text/plain, */*"}, {"Content-Type", "application/json"},
-			{"User-Agent", "TTNetwork PC"}, {"X-SS-DP", ""}, {"sdk_aid", "8311"},
+			{"Accept-Encoding", "gzip, deflate"}, {"User-Agent", "TTNetwork PC"}, {"X-SS-DP", "8311"},
+			{"sdk_aid", "8311"}, {"webcast-ntp-t0", studio_clock()},
 			{"X-SS-Stub", QCryptographicHash::hash(body, QCryptographicHash::Md5).toHex()}};
 		return session.request("POST", request_url(QStringLiteral("https://%1%2").arg(log_host, QLatin1String(path)),
 			studio_query(own, common)), headers, body, "TTNetwork PC", 25000);
@@ -1045,7 +1130,7 @@ void pre_finish_sync(CurlSession &session, TikTokStudioAccountCredentials *accou
 	// Some accounts reject it even though the finish request succeeds.
 	signed_request(session, *account, "GET",
 		QStringLiteral("https://%1/webcast/room/anchor_pre_finish/").arg(hosts.front()),
-		params, {}, "application/x-www-form-urlencoded; charset=UTF-8", {}, 2500);
+		params, {}, "application/x-www-form-urlencoded; charset=UTF-8", {{"Accept", "application/json"}}, 2500);
 	const QByteArray updated_cookies = session.cookies();
 	if (!updated_cookies.isEmpty())
 		account->cookie_jar = updated_cookies;
@@ -1241,7 +1326,6 @@ LiveSyncResult start_live_sync(TikTokStudioAccountCredentials account, const QSt
 		{QStringLiteral("cover_uri"), QString()}, {QStringLiteral("close_room_when_close_stream"), QStringLiteral("false")},
 		{QStringLiteral("hashtag_id"), hashtag_id.trimmed()},
 		{QStringLiteral("game_tag_id"), game_tag_id.trimmed().isEmpty() ? QStringLiteral("0") : game_tag_id.trimmed()},
-		{QStringLiteral("game_bitrate_type"), QStringLiteral("high")},
 		{QStringLiteral("screenshot_cover_status"), QStringLiteral("1")},
 		{QStringLiteral("multi_stream_scene"), dual_layout ? QStringLiteral("1") : QStringLiteral("0")},
 		{QStringLiteral("chat_l2"), QStringLiteral("1")}, {QStringLiteral("star_comment_switch"), QStringLiteral("true")},
@@ -1250,7 +1334,13 @@ LiveSyncResult start_live_sync(TikTokStudioAccountCredentials account, const QSt
 		{QStringLiteral("rtc_net_enabled"), QStringLiteral("false")}};
 	if (account.mobile)
 		data = mobile_create_form(title, hashtag_id, game_tag_id, account.device_profile, mature, QDateTime::currentMSecsSinceEpoch(), dual_layout, settings);
-    else data += tiktok_live_settings_fields(settings, false);
+    else {
+        // Visible to everyone. LIVE Studio names a bitrate class only for a game.
+        data.append(QPair<QString, QString>{"visible_scope_type", "0"});
+        const auto game = game_tag_id.trimmed();
+        if (!game.isEmpty() && game != "0") data.append(QPair<QString, QString>{"game_bitrate_type", "high"});
+        data += tiktok_live_settings_fields(settings, false);
+    }
     auto prepare_created = [&](const QJsonObject& room, const QString& host) {
         const auto conflict = tiktok_live_settings_conflict(settings, tiktok_studio_room_object(room));
         auto prepared = prepare_live_room_sync(session, account, room, host, conflict.isEmpty(), dual_layout);
@@ -1445,7 +1535,8 @@ TikTokDualAccess lookup_tiktok_dual_access(TikTokStudioAccountCredentials accoun
         const auto multi = flag(d.value("allow_multi_stream"));
         if (!multi) continue;
         if (!*multi) return {false, QStringLiteral("Dual layout is not unlocked for this TikTok account.")};
-        const auto threshold = signed_request(session, account, "GET", "https://" + host + "/webcast/anchor_tool/threshold/check/", studio_params(account));
+        const auto threshold = signed_request(session, account, "GET", "https://" + host + (account.mobile ? "/webcast/anchor_tool/threshold/check/" : "/webcast/anchor_tool/threshold/check"),
+            studio_params(account));
         detail = threshold.error.isEmpty() ? webcast_error(threshold.object, "Dual layout") : threshold.error;
         const bool thresholdSuccess = detail.isEmpty() && threshold.object.value("status_code").toVariant().toString() == "0";
         const auto t = thresholdSuccess ? threshold.object.value("data").toObject() : QJsonObject{};
@@ -1498,7 +1589,7 @@ QVector<TikTokStudioGameTag> fetch_tiktok_game_tags(const QByteArray &cookie_jar
         if (tiktok_cancel_requested()) { *error = "TikTok request cancelled."; return {}; }
         const auto response = session.request("GET",
             request_url(QStringLiteral("https://%1/webcast/room/hashtag/list/").arg(host), query),
-            common_headers(minimum_studio_version), {}, studio_user_agent(minimum_studio_version), 15000);
+            studio_headers(StudioRequest::App, "GET", {}, account), {}, studio_user_agent(minimum_studio_version), 15000);
         error->clear();
         const auto payload = response_object(response, "Load TikTok games", error);
         if (!error->isEmpty()) continue;
@@ -1662,9 +1753,9 @@ bool report_tiktok_tns(TikTokStudioLive& live, const QJsonArray& details)
     if (account.mobile || live.owner_user_id.isEmpty() || live.room_id.isEmpty() || details.isEmpty() ||
         !is_tiktok_session_host(account.live_webcast_host)) return false;
 
-    // Observation and operation activity fields use fixed defaults.
-    const QJsonObject operation{{"is_allow_collect", 1}, {"keyboard_signal", 1}, {"mouse_signal", 1},
-        {"controller_signal", 0}, {"has_stream_deck_app", 0}, {"vad_signal", 1}};
+    // Keyboard, mouse and voice activity are not measured here, so none is claimed.
+    const QJsonObject operation{{"is_allow_collect", 0}, {"keyboard_signal", 0}, {"mouse_signal", 0},
+        {"controller_signal", 0}, {"has_stream_deck_app", 0}, {"vad_signal", 0}};
     const QJsonObject payload{{"user_id", live.owner_user_id}, {"room_id", live.room_id},
         {"details", details}, {"operation_info", operation}};
     CurlSession session(account.cookie_jar);
@@ -1681,6 +1772,11 @@ QString end_tiktok_live(TikTokStudioLive &live)
     CurlSession session(live.account.cookie_jar);
     pre_finish_sync(session, &live.account, live.room_id);
     const QString first = heartbeat_sync(session, &live.account, live.room_id, live.stream_id, 4);
+    // LIVE Studio sends one finish heartbeat, and repeats it only when that failed.
+    if (!live.account.mobile && (first.isEmpty() || tiktok_studio_session_is_stale_error(first))) {
+        live.room_id.clear();
+        return {};
+    }
     const QString second = heartbeat_sync(session, &live.account, live.room_id, live.stream_id, 4);
     if (first.isEmpty() || second.isEmpty() || tiktok_studio_session_is_stale_error(first) ||
         tiktok_studio_session_is_stale_error(second)) {
@@ -1759,11 +1855,16 @@ QJsonObject lookup_tiktok_account_identity(TikTokStudioAccountCredentials& accou
     if (account.mobile)
         params.removeIf([](const auto& param) { return param.first == "webcast_sdk_version"; });
     const Headers headers{{"Referer", "https://www.tiktok.com/ucenter_web/live_studio/login"}};
-    for (const auto &host : api_hosts(account)) {
+    // LIVE Studio checks the login on www.tiktok.com. The API hosts remain as a fallback.
+    auto hosts = api_hosts(account);
+    if (!account.mobile) hosts.prepend(QStringLiteral("www.tiktok.com"));
+    for (const auto &host : hosts) {
         if (tiktok_cancel_requested()) return {};
-        const auto response = signed_request(session, account, "GET",
-            QStringLiteral("https://%1/passport/account/info/v2/").arg(host), params, {},
-            "application/x-www-form-urlencoded", headers, 10000);
+        const bool studio = !account.mobile && host == QStringLiteral("www.tiktok.com");
+        const auto response = signed_request(session, account, studio ? "POST" : "GET",
+            QStringLiteral("https://%1/passport/account/info/v2/").arg(host), studio ? studio_params(account) : params,
+            studio ? encode_params({{"aid", "8311"}, {"language", "en"}, {"need_group_app_id", "1"}}) : QByteArray{},
+            studio ? "application/x-www-form-urlencoded; charset=UTF-8" : "application/x-www-form-urlencoded", headers, 10000);
         if (!response.error.isEmpty()) {
             if (error->isEmpty()) *error = response.error;
             if (!response.retryable) return {};

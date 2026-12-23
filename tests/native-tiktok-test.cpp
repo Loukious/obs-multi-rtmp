@@ -356,8 +356,8 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
     Check(live.account.username == "fixture_host", "Use the room owner's TikTok handle for the chat room label");
     if (incompleteRoom) Check(!error.isEmpty(), "bad RTMP URL fails startup");
     else Check(error.isEmpty() && live.key == "key?fixture=1" && prepares == 1, "create/prepare returns usable RTMP credentials");
-    Check(end_tiktok_live(live).isEmpty() && finishes == 2 && live.room_id.isEmpty(), "end sends finish pings and clears owned room");
-    Check(end_tiktok_live(live).isEmpty() && finishes == 2, "end is idempotent");
+    Check(end_tiktok_live(live).isEmpty() && finishes == (mobile ? 2 : 1) && live.room_id.isEmpty(), "end sends the finish ping and clears owned room");
+    Check(end_tiktok_live(live).isEmpty() && finishes == (mobile ? 2 : 1), "end is idempotent");
 }
 
 void GameCatalogueFixtures()
@@ -904,18 +904,20 @@ void AccountFixtures()
             }
             if (url.path() == "/webcast/game/basic/create_info/")
                 return TikTokHttpFixtureResponse{200, R"({"status_code":0,"data":{"allow_multi_stream":true}})"};
-            if (url.path() == "/webcast/anchor_tool/threshold/check/")
+            if (url.path() == (mobile ? "/webcast/anchor_tool/threshold/check/" : "/webcast/anchor_tool/threshold/check"))
                 return TikTokHttpFixtureResponse{200, R"({"status_code":0,"data":{"allowed":true,"dual_canvas_used":false}})"};
             ++accountReads;
-            Check(method == "GET" && url.path() == "/passport/account/info/v2/" && body.isEmpty(),
+            Check(url.path() == "/passport/account/info/v2/" && (mobile ? method == "GET" && body.isEmpty()
+                : method == "POST" && url.host() == "www.tiktok.com" && body == "aid=8311&language=en&need_group_app_id=1"),
                 "Username lookup never registers a device, starts or ends a room");
             const QUrlQuery query(url);
             Check(query.queryItemValue("aid") == (mobile ? "1233" : "8311"), "Selected client reaches account endpoint");
             if (mobile) Check(query.queryItemValue("iid") == "12" && !query.hasQueryItem("webcast_sdk_version"),
                 "Mobile Passport uses the saved Android identity without the Webcast field");
-            else Check(query.queryItemValue("device_id") == "0" && query.hasQueryItem("sign") &&
+            else Check(query.queryItemValue("device_id") == "0" && query.queryItemValue("install_id") == "0" &&
+                !query.hasQueryItem("sign") && !query.hasQueryItem("priority_region") &&
                 query.allQueryItemValues("webcast_sdk_version") == QStringList{"1402"},
-                "Desktop account lookup signs the Studio SDK version without registering a device");
+                "Desktop account lookup sends LIVE Studio's common parameters without registering a device");
             return TikTokHttpFixtureResponse{200, reject ? QByteArray(R"({"data":{"error_code":7,"username":"wrong"}})")
                 : QByteArray(R"({"data":{"screen_name":"cookie_account"}})")};
         };
@@ -1000,7 +1002,7 @@ void DualFixtures()
             Check(QUrlQuery(url).queryItemValue("scene") == "1", "Eligibility uses scene=1");
             return {200, Json({{"status_code", success}, {"data", QJsonObject{{"allow_multi_stream", multi}}}})};
         }
-        if (path == "/webcast/anchor_tool/threshold/check/")
+        if (path.startsWith("/webcast/anchor_tool/threshold/check"))
             return {200, Json({{"status_code", thresholdStatus}, {"data", QJsonObject{{"allowed", allowed}, {"dual_canvas_used", used}, {"days_to_reach", 3}}}})};
         if (path == "/webcast/game/studio/setting/") {
             ++settingsCalls;
@@ -1139,8 +1141,9 @@ void RoutingAndErrorFixtures()
             }
             if (mobile) Check(signedUrl == url.toString(QUrl::FullyEncoded), "Android signs the resolved URL actually sent");
             if (url.path() == "/passport/account/info/v2/") {
-                if (wrongHost && url.host() == "api16-normal-c-alisg.tiktokv.com") return {421, R"({"message":"Wrong IDC"})"};
-                Check(url.host() == (wrongHost ? "api16-normal-no1a.tiktokv.eu" : "api16-normal-c-alisg.tiktokv.com"), "Account uses dispatch result and can retry wrong-IDC transport failures");
+                if (wrongHost && (url.host() == "api16-normal-c-alisg.tiktokv.com" || url.host() == "www.tiktok.com"))
+                    return {421, R"({"message":"Wrong IDC"})"};
+                Check(url.host() == (wrongHost ? "api16-normal-no1a.tiktokv.eu" : mobile ? "api16-normal-c-alisg.tiktokv.com" : "www.tiktok.com"), "Account uses dispatch result and can retry wrong-IDC transport failures");
                 return {200, rejectAccount ? QByteArray(R"({"data":{"error_code":7,"description":"Cookie login expired"}})") : QByteArray(R"({"data":{"username":"route_account","region":"gb"}})")};
             }
             if (url.host() != "webcast16-normal-c-alisg.tiktokv.com") {
@@ -1399,6 +1402,68 @@ void CookieHeaderFixtures()
         }
     }
     Check(registrations == 1 && activations == 1, "Registration and activation were both observed on the wire");
+}
+
+void StudioWireFixtures()
+{
+    LoopbackServer server([](const QByteArray&) -> QByteArray {
+        return "Content-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"status_code\":0}"; });
+    TikTokStudioLive live;
+    auto& account = live.account;
+    account.live_studio_version = "1.42.4"; account.rapidapi_key = "fixture"; account.region_checked = true;
+    account.device_id = "7100000000000000001"; account.install_id = "7100000000000000002";
+    account.live_webcast_host = "webcast16-normal-c-alisg.tiktokv.com";
+    account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n.tiktok.com\tTRUE\t/\tTRUE\t0\tstore-country-code\ttn\n"
+        ".tiktok.com\tTRUE\t/\tTRUE\t0\tstore-country-code-src\tuid\n";
+    live.room_id = "9001"; live.stream_id = "9002";
+    QStringList signedQueries;
+    tiktok_http_fixture = [&](const QByteArray&, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) -> TikTokHttpFixtureResponse {
+        Check(url.path() == "/signatures", "Only the signer uses the fixture transport");
+        signedQueries.append(QJsonDocument::fromJson(body).object().value("params").toString());
+        return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a"})"};
+    };
+    tiktok_http_loopback_port = server.port;
+    const auto ended = end_tiktok_live(live);
+    TikTokStudioAccountCredentials chat = account;
+    FetchTikTokChat(chat, "9001", {}, {});
+    QString error;
+    lookup_tiktok_username(account, &error);
+    tiktok_http_loopback_port = 0;
+    tiktok_http_fixture = {};
+    auto requests = server.Requests();
+    requests.removeIf([](const QByteArray& request) { return request.contains("/get_domains/"); }); // never signed
+    Check(ended.isEmpty() && requests.size() >= 4 && signedQueries.size() == requests.size(), "Each request is signed and sent once");
+    for (qsizetype index = 0; index < requests.size(); ++index) {
+        QMap<QByteArray, QByteArray> headers;
+        const auto lines = requests.at(index).split('\n');
+        for (qsizetype line = 1; line < lines.size(); ++line) {
+            const auto colon = lines.at(line).indexOf(':');
+            headers.insert(lines.at(line).left(colon).trimmed().toLower(), lines.at(line).mid(colon + 1).trimmed());
+        }
+        const auto target = lines.first().split(' ').value(1);
+        const auto path = target.left(target.indexOf('?')), query = target.mid(target.indexOf('?') + 1);
+        Check(signedQueries.at(index) == QString::fromLatin1(query), "The signature covers the exact query sent");
+        const bool chatRequest = path == "/webcast/im/fetch/", login = headers.value("host") == "www.tiktok.com";
+        const bool post = lines.first().startsWith("POST");
+        Check(!headers.contains("pragma") && !headers.contains("cache-control") && headers.value("accept-encoding") == "gzip, deflate" &&
+            headers.value("user-agent").contains("Electron/39.5.1-rc.16 TTElectron/39.5.1-rc.16") &&
+            headers.value("x-tt-store-region") == "tn", "Desktop requests carry LIVE Studio's headers");
+        Check(headers.contains("content-type") == (post || chatRequest), "Only requests with a body, and chat, name a content type");
+        Check(headers.contains("accept-language") == login && headers.contains("sec-fetch-site") == login, "Only the login check goes through Chromium");
+        Check(headers.contains("sdk_aid") != chatRequest && headers.contains("webcast-ntp-t0") != chatRequest, "The chat SDK bypasses the app's HTTP client");
+        if (login) {
+            Check(post && path == "/passport/account/info/v2/" && !headers.contains("x-ss-dp") && !headers.contains("x-tt-trace-id"), "The login check skips TTNet");
+        } else {
+            const auto trace = QRegularExpression("^00-(([0-9a-f]{8}10[0-9a-f]{6})[0-9a-f]{16})-([0-9a-f]{16})-01$")
+                .match(QString::fromLatin1(headers.value("x-tt-trace-id")));
+            Check(headers.value("x-ss-dp") == "8311" && headers.value("x-tt-store-region-src") == "uid" && trace.hasMatch() &&
+                trace.captured(1).mid(10, 16) == QString::number(7100000000000000001ULL, 16) && trace.captured(1).endsWith("2077") &&
+                trace.captured(2) == trace.captured(3), "TTNet's own headers are present and well formed");
+        }
+        if (!chatRequest) Check(query.startsWith("aid=8311&app_name=tiktok_live_studio&device_id=7100000000000000001&install_id=7100000000000000002&") &&
+            query.contains("&browser_version=5.0+(Windows+NT+10.0%3B+Win64%3B+x64)+AppleWebKit%2F537.36+(KHTML,+like+Gecko)+") &&
+            !query.contains("priority_region"), "The query is encoded as axios does and leaves out an unknown region");
+    }
 }
 
 void DesktopRegistrationFixtures()
@@ -1894,6 +1959,7 @@ int main(int argc, char **argv)
         StudioWebcastDnsFixtures();
         DesktopRegistrationFixtures();
         CookieHeaderFixtures();
+        StudioWireFixtures();
         LoginFixtures();
         QrRecoveryFixtures();
         LiveSettingsFixtures();
