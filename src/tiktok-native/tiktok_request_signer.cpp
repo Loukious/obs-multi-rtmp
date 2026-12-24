@@ -111,10 +111,11 @@ QByteArray header_value(const QJsonObject &object, const QString &name)
 	return value.toVariant().toString().trimmed().toUtf8();
 }
 
-// An opened SDK response carries the parsed seed/token instead of signatures.
+// An opened SDK response carries the parsed seed/token instead of signatures, and dsign returns a body.
 bool opened_exchange(const TikTokRequestSignatureInput &input)
 {
-	return input.sdk_exchange.contains(QStringLiteral("response_base64"));
+	return input.sdk_exchange.contains(QStringLiteral("response_base64")) ||
+		input.sdk_exchange.value(QStringLiteral("exchange")).toString() == QStringLiteral("dsign");
 }
 
 } // namespace
