@@ -786,7 +786,10 @@ HeaderList HandshakeHeaders(const QByteArray& userAgent, const QByteArray& sdkVe
     // A/B-test list and config etag; the logged-in app also sends X-Tt-Token, its passport token, which a
     // cookie-only session has none of.
     HeaderList headers{{"Connection", "Upgrade"}, {"Pragma", "no-cache"}, {"Cache-Control", "no-cache"}, {"x-support-ack", "1"}};
-    if (!abtest.isEmpty()) headers.push_back({"x-tt-abtest", abtest});
+    // TTNet sends TNC's A/B-test list with repeated IDs removed (checked against the app's stored list).
+    QByteArrayList ids;
+    for (const auto& id : abtest.split(',')) if (!id.isEmpty() && !ids.contains(id)) ids << id;
+    if (!ids.isEmpty()) headers.push_back({"x-tt-abtest", ids.join(',')});
     if (!etag.isEmpty()) headers.push_back({"x-tt-ext-info", "etag=" + etag + ";net_type=2;version=" + ttnetVersion});
     headers += HeaderList{{"fallback_timeout_mills", "1000"}, {"sdk-version", sdkVersion}, {"x-bd-kmsv", "0"},
         {"x-tt-request-tag", "wsr-cnt=" + QByteArray::number(reconnects) + ";wsr-nerr=" + QByteArray::number(lastError) + ";s=-1;p=0"},

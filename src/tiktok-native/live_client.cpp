@@ -2003,7 +2003,8 @@ QString send_tiktok_room_uplink(TikTokStudioLive &live, qint64 seq_id, quint32 s
         {"request_time_ms", QByteArray::number(request_time_ms)}, {"trace_enable", "0"}};
     QByteArray body;
     for (const auto &[key, value] : fields)
-        body += (body.isEmpty() ? "" : "&") + key + '=' + QUrl::toPercentEncoding(QString::fromUtf8(value), "*");
+        // TTNet's Retrofit form uses Java's URLEncoder: letters, digits and ".-*_" stay, the rest is escaped.
+        body += (body.isEmpty() ? "" : "&") + key + '=' + QUrl::toPercentEncoding(QString::fromUtf8(value), "*", "~");
     QString last_error;
     for (const QString &host : webcast_hosts(live.account)) {
         const SignedRequestResult response = signed_request(session, live.account, "POST",

@@ -2298,6 +2298,8 @@ void AnchorSocketFixtures()
         values["x-tt-ext-info"] == "etag=e;net_type=2;version=4.2.243.68-tiktok" && values["fallback_timeout_mills"] == "1000",
         "The room socket handshake headers follow the app's wire order");
     Check(HandshakeHeaders("ua", "4740", "v", "", "", "", "", 0, 0, "").size() == 16, "TNC headers are left out without a TNC reply");
+    Check(HandshakeHeaders("ua", "4740", "v", "11111111,22222222,11111111", "e", "", "", 0, 0, "").at(4).second == "11111111,22222222",
+        "The A/B-test list goes out without repeated IDs");
     const auto firstNative = AckSeqId(quint64(1) << 63);
     const auto secondNative = AckSeqId(~quint64(0));
     Check(AckSeqId(555) == 555 && secondNative == firstNative + 1 && firstNative < (1u << 31),
