@@ -1,5 +1,6 @@
 #include "domain_routing.hpp"
 #include "tiktok_studio_session.hpp"
+#include "client_versions.hpp"
 #include <QCryptographicHash>
 #include <QJsonArray>
 #include <QRegularExpression>
@@ -167,6 +168,13 @@ TikTokParams tiktok_dispatch_params(const TikTokStudioAccountCredentials& accoun
     if (account.mobile) {
         for (const auto& entry : mobile_request_params(account, {}))
             if (QStringList{"aid", "device_id", "iid", "device_platform", "version_code", "version_name", "ttnet_version", "cronet_version"}.contains(entry.first)) params.push_back(entry);
+        if (!mobile_is_ios(account.device_profile)) {
+            // TTNet's own config request names its network stack (webcast requests do not).
+            const auto release = tiktok_android_release();
+            const auto profile = mobile_profile_defaults(account.device_profile);
+            for (const auto key : {"ttnet_version", "cronet_version"})
+                params.push_back({QString::fromLatin1(key), profile.value(key).toString(release.value(key).toString())});
+        }
     } else params = {{"aid", "8311"}, {"ttwebview_version", "1130022001"}, {"device_platform", "win"}, {"tnc_src", "6"}, {"version_code", account.live_studio_version}};
     auto device = tiktok_cookie_value(account.cookie_jar, "device_id");
     if (device.isEmpty()) device = tiktok_cookie_value(account.cookie_jar, "ttwid");

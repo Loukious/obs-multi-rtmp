@@ -809,7 +809,7 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	const StudioRequest kind = studio_request_kind(url);
 	const bool axios = !account.mobile && (kind == StudioRequest::App || kind == StudioRequest::Account);
 	const bool android = account.mobile && !mobile_is_ios(account.device_profile);
-	const QByteArray query = axios ? axios_query(params) : android ? android_query(params) : encode_params(params);
+	const QByteArray query = axios ? axios_query(params) : android ? android_query(android_param_order(params)) : encode_params(params);
 	TikTokRequestSignatureInput input;
 	input.timestamp_seconds = QDateTime::currentSecsSinceEpoch();
 	input.device_id = account.device_id;

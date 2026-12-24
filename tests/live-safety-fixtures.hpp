@@ -44,7 +44,7 @@ inline void LiveSafetyFixtures()
             Check(method == "GET" && (query.queryItemValue("violation_list_type") == "0" || query.queryItemValue("violation_list_type") == "1"), "Violation list type sent in signed GET query");
             Check(query.queryItemValue("aid") == (signature.value("implementation") == "mobile" ? "1233" : "8311"), "Violation list uses the selected desktop/mobile request identity");
             Check(query.allQueryItemValues("webcast_sdk_version") ==
-                QStringList{signature.value("implementation") == "mobile" ? "4730" : "1424"},
+                QStringList{signature.value("implementation") == "mobile" ? "4740" : "1424"},
                 "Violation list uses the SDK version for its selected LIVE client");
             if (signature.value("implementation") == "mobile") {
                 Check(signature.value("body_base64").isNull(), "Android signs violation GETs as bodyless requests");

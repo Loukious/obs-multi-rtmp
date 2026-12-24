@@ -132,10 +132,10 @@ void MobileDeviceFixtures()
     inspect["registration_options"] = QJsonObject{{"encoding", "json"}, {"host", "api-boot.tiktokv.com"}};
     const auto plain = prepare_mobile_registration(inspect, 1700000000000, "00000000-0000-0000-0000-000000000001");
     const auto header = QJsonDocument::fromJson(plain.body).object().value("header").toObject();
-    Check(header.value("aid").toInt() == 1233 && header.value("version_code").toInt() == 480204 &&
-        header.value("manifest_version_code").toInteger() == 2024802040 && header.value("sdk_version") == "2.5.14.9" &&
+    Check(header.value("aid").toInt() == 1233 && header.value("version_code").toInt() == 480303 &&
+        header.value("manifest_version_code").toInteger() == 2024803030 && header.value("sdk_version") == "2.5.14.9" &&
         header.value("git_hash") == "2830775" && header.value("sdk_version_code").toInteger() == 205140990,
-        "Android registration app/build/AppLog versions match 48.2.4");
+        "Android registration app/build/AppLog versions match 48.3.3");
     Check(header.value("openudid") == "abcdef0123456789" && !header.contains("device_id") &&
         QUrlQuery(plain.url).queryItemValue("device_platform") == "android", "Bootstrap uses generated fingerprint without invented server IDs");
     Check(plain.headers.contains({"x-ss-stub", QCryptographicHash::hash(plain.body, QCryptographicHash::Md5).toHex()}), "Registration hashes transmitted bytes");
@@ -308,7 +308,7 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
             return {200, R"({"message":"success"})"};
         }
         Check(url.host().endsWith("tiktokv.com"), "requests only target expected TikTok region");
-        Check(QUrlQuery(url).allQueryItemValues("webcast_sdk_version") == QStringList{mobile ? "4730" : "1424"},
+        Check(QUrlQuery(url).allQueryItemValues("webcast_sdk_version") == QStringList{mobile ? "4740" : "1424"},
             "Region discovery and every signed LIVE lifecycle request use the selected client's SDK version");
         if (path == "/webcast/game/basic/region_check/") return {200, R"({"status_code":0,"data":{"priority_region":"gb"}})"};
         if (path == "/webcast/room/create/") {
@@ -530,10 +530,10 @@ void ClientVersionsFixtures()
     Check(directory.isValid(), "Client versions fixture has a writable directory");
     tiktok_set_client_versions_directory(directory.path());
     const auto android = complete_mobile_device_profile({{"device_id", "101"}, {"install_id", "102"}});
-    Check(tiktok_android_release().value("app_version") == "48.2.4" && android.value("app_version") == "48.2.4" &&
-        QString::fromUtf8(mobile_user_agent(android)).startsWith("com.zhiliaoapp.musically/2024802040 (Linux; U; Android ") &&
+    Check(tiktok_android_release().value("app_version") == "48.3.3" && android.value("app_version") == "48.3.3" &&
+        QString::fromUtf8(mobile_user_agent(android)).startsWith("com.zhiliaoapp.musically/2024803030 (Linux; U; Android ") &&
         QString::fromUtf8(mobile_user_agent(android)).endsWith("; Cronet/TTNetVersion:61c46069 2026-11-11 QuicVersion:11b0c8c6 2026-10-27)"),
-        "The built-in release is 48.2.4 with its Cronet user agent");
+        "The built-in release is 48.3.3 with its Cronet user agent");
     const QByteArray response = R"({"success":true,"headers":{"x-khronos":"1","x-ladon":"l","x-argus":"a","x-gorgon":"g"},
         "client_versions":{"schema":1,"android":{"app_version":"49.1.2","version_code":"490102",
         "manifest_version_code":"2024901020","update_version_code":"2024901020","ttnet_version":"4.2.250.1-tiktok",
@@ -553,8 +553,8 @@ void ClientVersionsFixtures()
     QUrlQuery query;
     for (const auto& item : mobile_request_params(login, {})) query.addQueryItem(item.first, item.second);
     Check(query.queryItemValue("version_code") == "490102" && query.queryItemValue("manifest_version_code") == "2024901020" &&
-        query.queryItemValue("webcast_sdk_version") == "4800" && query.queryItemValue("cronet_version") == "abcdef12_2027-01-01",
-        "Request parameters use the published release");
+        query.queryItemValue("webcast_sdk_version") == "4800" && !query.hasQueryItem("cronet_version"),
+        "Request parameters use the published release (webcast requests name no network stack)");
     const auto agent = QString::fromUtf8(mobile_user_agent(moved));
     Check(agent.contains("musically/2024901020 ") && agent.contains("Cronet/TTNetVersion:abcdef12"), "The user agent uses the published release");
     auto registration = complete_mobile_device_profile(moved);
@@ -572,13 +572,13 @@ void ClientVersionsFixtures()
         !tiktok_record_client_versions(QJsonObject{{"schema", 2}, {"android", tiktok_android_release()}}),
         "Malformed published versions are ignored");
     tiktok_set_client_versions_directory({});
-    Check(tiktok_android_release().value("app_version") == "48.2.4", "Without saved versions the built-in release applies");
+    Check(tiktok_android_release().value("app_version") == "48.3.3", "Without saved versions the built-in release applies");
 }
 
 void IOSFixtures()
 {
     const auto android = complete_mobile_device_profile({{"device_id", "101"}, {"install_id", "102"}, {"app_version", "47.1.4"}});
-    Check(android.value("app_version") == "48.2.4" && android.value("device_id") == "101", "Android migration preserves server identity");
+    Check(android.value("app_version") == "48.3.3" && android.value("device_id") == "101", "Android migration preserves server identity");
     auto ios = complete_mobile_device_profile(switch_mobile_platform(android, "iphone"));
     Check(!ios.contains("device_id") && !ios.value("identifiers").toObject().contains("android_id"), "iOS never inherits an Android identity");
     Check(complete_mobile_device_profile(ios) == ios, "iOS completion preserves stable vendor and installation UUIDs");
@@ -610,7 +610,7 @@ void IOSFixtures()
         for (const auto& item : mobile_request_params(login, {})) query.addQueryItem(item.first, item.second);
         return query.allQueryItemValues("webcast_sdk_version");
     };
-    Check(sdkVersion(ipad) == QStringList{"4560"} && sdkVersion(android) == QStringList{"4730"} &&
+    Check(sdkVersion(ipad) == QStringList{"4560"} && sdkVersion(android) == QStringList{"4740"} &&
         sdkVersion({{"app_version", "48.0.4"}}) == QStringList{"4710"} &&
         sdkVersion({{"app_version", "49.0.1"}}).isEmpty(), "Known builds match their SDK versions, including iPad");
     const QJsonObject sdkOverride{{"webcast_sdk_version", 4991}};
@@ -1147,7 +1147,7 @@ void RoutingAndErrorFixtures()
             if (url.path() == "/get_domains/v4/") {
                 ++dispatches; const QUrlQuery query(url);
                 Check(query.queryItemValue("aid") == (mobile ? "1233" : "8311") && query.queryItemValue("device_platform") == (mobile ? "android" : "win"), "TNC gets client-specific app and platform");
-                if (mobile) Check(query.queryItemValue("iid") == "992" && query.queryItemValue("version_code") == "480204", "Android dispatch gets its own install identity and version");
+                if (mobile) Check(query.queryItemValue("iid") == "992" && query.queryItemValue("version_code") == "480303", "Android dispatch gets its own install identity and version");
                 else Check(query.queryItemValue("tnc_src") == "6" && query.queryItemValue("version_code") == "1.42.4", "Desktop dispatch gets LIVE Studio version");
                 return {200, Json(payload)};
             }
@@ -1573,7 +1573,7 @@ void AndroidWireFixtures()
                 "The body hash is written in capitals, as the app does");
         Check(headers.value("x-bd-kmsv") == "0" && headers.value("x-tt-pba-encode") == "4020" && headers.value("sdk-version") == "2" &&
             headers.value("passport-sdk-version") == "1" && headers.value("oec-cs-si-a") == "2" &&
-            headers.value("oec-cs-sdk-version") == "v10.03.06-ov-android_V37" && headers.value("oec-vc-sdk-version") == "3.2.4.i18n" &&
+            headers.value("oec-cs-sdk-version") == "v10.03.08-ov-android_V37" && headers.value("oec-vc-sdk-version") == "3.2.4.i18n" &&
             headers.value("x-vc-bdturing-sdk-version") == "2.4.4.i18n" &&
             headers.value("x-tt-request-tag") == "n=0;nr=011;bg=0;rs=112;s=-1;p=0" &&
             headers.value("rpc-persist-pyxis-policy-v-tnc") == "1" && headers.value("x-ss-dp") == "1233" &&
@@ -1589,6 +1589,17 @@ void AndroidWireFixtures()
         Check(names == expected, "Android headers follow the app's order");
         Check(query.contains("device_type=Pixel%208") && query.contains("resolution=1080*2400"),
             "The query is encoded as Android's Uri.encode does");
+        // TikTok 48.3.3: the request's own parameters, then the common ones in the app's order.
+        QStringList queryNames;
+        for (const auto &part : query.split('&')) queryNames.append(QString::fromLatin1(part.left(part.indexOf('='))));
+        const auto common = QStringList{"device_platform", "os", "ssmix", "_rticket", "channel", "aid", "app_name",
+            "version_code", "version_name", "manifest_version_code", "update_version_code", "ab_version", "resolution"};
+        qsizetype last = -1;
+        bool ordered = true;
+        for (const auto &name : common) { const qsizetype found = queryNames.indexOf(name); ordered = ordered && found > last; last = found; }
+        Check(ordered && queryNames.endsWith("current_network_quality_info") && !queryNames.contains("ttnet_version") &&
+            !queryNames.contains("android_id") && !queryNames.contains("clientudid") && queryNames.contains("webcast_locale") &&
+            queryNames.contains("timezone_offset"), "Android queries carry 48.3.3's common parameters in its order");
     }
     Check(posted, "An Android POST was observed on the wire");
 }
@@ -1893,7 +1904,7 @@ void LiveStatsFixture()
     account.mobile = true;
     wrongRoom = false;
     for (const auto* platform : {"android", "iphone", "ipad"}) {
-        expectedSdk = QString::fromLatin1(platform) == "android" ? "4730" : "4560";
+        expectedSdk = QString::fromLatin1(platform) == "android" ? "4740" : "4560";
         account.device_profile = {{"mobile_platform", platform}};
         Check(fetch_tiktok_live_stats(account, "123").watching == 3, "Mobile LIVE stats include the platform's SDK version");
     }

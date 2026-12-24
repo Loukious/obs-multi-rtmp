@@ -1,6 +1,11 @@
 #include "mobile_profile.hpp"
 #include "client_versions.hpp"
+#include "sdk_session_store.hpp"
+#include <QHash>
 #include <QMap>
+#include <QMutex>
+#include <QRandomGenerator>
+#include <QTimeZone>
 #include <stdexcept>
 
 namespace {
@@ -69,8 +74,11 @@ QJsonObject mobile_profile_defaults(QJsonObject profile)
             }
             // Old captured header state cannot be promoted into a new SDK session.
             const auto headerSdk = profile.value("header_sdk").toObject().value("sdk_version").toString();
+            // (An earlier release can ship the current SDK: 48.2.4 and 48.3.3 share v05.03.05.)
             for (const auto &entry : earlier)
-                if (!headerSdk.isEmpty() && entry.value("header_sdk_version").toString() == headerSdk) profile.remove("header_sdk");
+                if (!headerSdk.isEmpty() && entry.value("header_sdk_version").toString() == headerSdk &&
+                    headerSdk != release.value("header_sdk_version").toString())
+                    profile.remove("header_sdk");
         }
         if (!profile.contains("version_code")) profile["version_code"] = build;
     }
@@ -119,59 +127,97 @@ TikTokParams mobile_request_params(const TikTokStudioAccountCredentials &account
         for (auto it = values.begin(); it != values.end(); ++it) result.append({it.key(), it.value()});
         return result;
     }
-    const auto extras = profile.value("request_params").toObject();
-    for (auto it = extras.begin(); it != extras.end(); ++it)
-        values[it.key()] = it.value().toVariant().toString();
+    // TikTok 48.3.3's common webcast parameters, in the order the app appends them (after a request's
+    // own ones, see android_param_order). It sends no cdid, openudid, android_id, clientudid,
+    // ttnet_version or cronet_version on these requests.
     const auto fingerprint = profile.value("fingerprint").toObject();
-    const auto identifiers = profile.value("identifiers").toObject();
-    const QList<QPair<QString, QString>> names{{"model", "device_type"}, {"brand", "device_brand"},
-        {"os_version", "os_version"}, {"os_api", "os_api"}, {"resolution", "resolution"},
-        {"dpi", "dpi"}, {"timezone_name", "timezone_name"}, {"region", "region"},
-        {"android_id", "android_id"}, {"clientudid", "clientudid"}};
-    for (const auto &[source, dest] : names) {
-        auto value = fingerprint.value(source).toVariant().toString();
-        if (value.isEmpty()) value = identifiers.value(source).toVariant().toString();
-        if (!value.isEmpty()) values[dest] = value;
-    }
-    if (values.contains("resolution"))
-        values["resolution"] = ttnet_resolution(values.value("resolution"));   // the app sends width*height
-    for (const auto key : {"install_id", "live_studio", "live_mode", "browser_name", "browser_version",
-        "browser_platform", "browser_language", "screen_width", "screen_height", "multi_stream_scene", "multi_stream_source"})
-        values.remove(key);
     const auto release = tiktok_android_release();
     const QString version = profile.value("app_version").toString(release.value("app_version").toString());
     int code = 0;
     for (const auto &part : version.split('.')) code = code * 100 + part.toInt();
-    values["aid"] = "1233";
-    values["device_id"] = account.device_id;
-    values["iid"] = account.install_id;
-    values["device_platform"] = "android";
-    values["app_name"] = "musical_ly";
-    values["channel"] = "googleplay";
-    values["version_name"] = version;
-    values["version_code"] = QString::number(code);
-    values["manifest_version_code"] = profile.value("manifest_version_code").toString(
+    const QString manifest = profile.value("manifest_version_code").toString(
         profile.value("version_code").toString(release.value("manifest_version_code").toString()));
-    values["update_version_code"] = profile.value("update_version_code").toString(values["manifest_version_code"]);
-    values["ttnet_version"] = profile.value("ttnet_version").toString(release.value("ttnet_version").toString());
-    values["cronet_version"] = profile.value("cronet_version").toString(release.value("cronet_version").toString());
-    values["ac"] = "wifi";
-    values["is_pad"] = "0";
-    values["app_type"] = "normal";
-    values["ssmix"] = "a";
-    values["abi"] = fingerprint.value("cpu_abi").toString("arm64-v8a");
-    values["locale"] = "en";
-    const QString regionVal = values.value("region", QStringLiteral("US"));
-    if (!values.contains("sys_region")) values["sys_region"] = regionVal;
-    if (!values.contains("carrier_region")) values["carrier_region"] = regionVal;
-    if (!values.contains("op_region")) values["op_region"] = regionVal;
-    values.remove("webcast_sdk_version");
-    if (!webcastSdk.isEmpty()) values["webcast_sdk_version"] = webcastSdk;
-    values["language"] = values["app_language"] = values["webcast_language"] = "en";
-    if (!country.isEmpty()) values["priority_region"] = country;
-    else values.remove("priority_region");
+    const QString region = fingerprint.value("region").toString().toUpper();
+    const QString sim = tiktok_saved_sdk_session(account.device_id).value("device_state").toObject().value("sim_operator").toString();
+    const auto now = QDateTime::currentDateTimeUtc();
+    const QTimeZone zone(fingerprint.value("timezone_name").toString().toUtf8());
+    const auto installMs = profile.value("apk_first_install_time").toVariant().toLongLong();
+    const QList<QPair<QString, QString>> common{
+        {"device_platform", "android"}, {"os", "android"}, {"ssmix", "a"},
+        {"_rticket", QString::number(now.toMSecsSinceEpoch())}, {"channel", "googleplay"}, {"aid", "1233"},
+        {"app_name", "musical_ly"}, {"version_code", QString::number(code)}, {"version_name", version},
+        {"manifest_version_code", manifest},
+        {"update_version_code", profile.value("update_version_code").toString(manifest)}, {"ab_version", version},
+        {"resolution", ttnet_resolution(fingerprint.value("resolution").toVariant().toString())},
+        {"dpi", fingerprint.value("dpi").toVariant().toString()}, {"device_type", fingerprint.value("model").toString()},
+        {"device_brand", fingerprint.value("brand").toString()}, {"language", "en"},
+        {"os_api", fingerprint.value("os_api").toVariant().toString()},
+        {"os_version", fingerprint.value("os_version").toVariant().toString()}, {"ac", "wifi"}, {"is_pad", "0"},
+        {"current_region", region}, {"app_type", "normal"}, {"sys_region", region},
+        {"last_install_time", installMs > 0 ? QString::number(installMs / 1000) : QString()}, {"mcc_mnc", sim},
+        {"timezone_name", fingerprint.value("timezone_name").toString()}, {"carrier_region_v2", sim.left(3)},
+        {"residence", region}, {"app_language", "en"}, {"carrier_region", sim.isEmpty() ? QString() : region},
+        {"timezone_offset", QString::number(zone.isValid() ? zone.offsetFromUtc(now) : fingerprint.value("tz_offset").toVariant().toInt())},
+        {"host_abi", fingerprint.value("cpu_abi").toString("arm64-v8a")}, {"locale", "en"}, {"content_language", "en,"},
+        {"ac2", "wifi5g"}, {"uoo", "0"}, {"op_region", region}, {"build_number", version}, {"region", region},
+        {"ts", QString::number(now.toSecsSinceEpoch())}, {"iid", account.install_id}, {"device_id", account.device_id},
+        {"webcast_sdk_version", webcastSdk}, {"webcast_language", "en"},
+        {"webcast_locale", region.isEmpty() ? QStringLiteral("en") : "en_" + region},
+        {"effect_sdk_version", release.value("effect_sdk_version").toString()},
+        {"current_network_quality_info", android_network_quality(account.device_id)}};
     TikTokParams result;
-    for (auto it = values.begin(); it != values.end(); ++it) result.append({it.key(), it.value()});
+    for (const auto &[name, value] : common)
+        if (!value.isEmpty()) result.append({name, value});
+    // Saved capture extras, and the region the user chose, keep their place or follow the common ones.
+    const auto put = [&](const QString &name, const QString &value) {
+        for (auto &entry : result) if (entry.first == name) { entry.second = value; return; }
+        result.append({name, value});
+    };
+    const auto extras = profile.value("request_params").toObject();
+    for (auto it = extras.begin(); it != extras.end(); ++it)
+        if (!QStringList{"install_id", "live_studio", "live_mode", "browser_name", "browser_version", "browser_platform",
+                "browser_language", "screen_width", "screen_height", "multi_stream_scene", "multi_stream_source",
+                "webcast_sdk_version", "priority_region"}.contains(it.key()))
+            put(it.key(), it.value().toVariant().toString());
+    if (!country.isEmpty()) put("priority_region", country);
+    return result;
+}
+
+// current_network_quality_info: TTNet's estimate of the network, good home Wi-Fi, steady within a run.
+QString android_network_quality(const QString &device_id)
+{
+    static QMutex mutex;
+    static QHash<QString, QString> values;
+    QMutexLocker lock(&mutex);
+    auto &value = values[device_id];
+    if (value.isEmpty()) {
+        auto *random = QRandomGenerator::global();
+        const int rtt = random->bounded(18, 46);
+        value = QStringLiteral("{\"tcp_rtt\":%1,\"quic_rtt\":%1,\"http_rtt\":%2,\"downstream_throughput_kbps\":%3,"
+            "\"quic_send_loss_rate\":-1,\"quic_receive_loss_rate\":-1,\"net_effective_connection_type\":8,"
+            "\"video_download_speed\":%4}").arg(rtt).arg(rtt + random->bounded(0, 4))
+            .arg(random->bounded(9000, 24001)).arg(random->bounded(2500, 7501));
+    }
+    return value;
+}
+
+// A request's own parameters first, then the common ones in the order TikTok 48.3.3 appends them.
+TikTokParams android_param_order(const TikTokParams &params)
+{
+    static const QStringList order{"device_platform", "os", "ssmix", "_rticket", "channel", "aid", "app_name",
+        "version_code", "version_name", "manifest_version_code", "update_version_code", "ab_version", "resolution", "dpi",
+        "device_type", "device_brand", "language", "os_api", "os_version", "ac", "is_pad", "current_region", "app_type",
+        "sys_region", "last_install_time", "mcc_mnc", "timezone_name", "carrier_region_v2", "residence", "app_language",
+        "carrier_region", "timezone_offset", "host_abi", "locale", "content_language", "ac2", "uoo", "op_region",
+        "build_number", "region", "ts", "iid", "device_id", "webcast_sdk_version", "webcast_language", "webcast_locale",
+        "effect_sdk_version", "current_network_quality_info"};
+    // Only requests carrying the common set (AppLog's activation builds its own short query).
+    if (std::none_of(params.begin(), params.end(), [](const auto &entry) { return entry.first == "device_platform"; }))
+        return params;
+    TikTokParams result;
+    for (const auto &entry : params) if (!order.contains(entry.first)) result.append(entry);
+    for (const auto &name : order)
+        for (const auto &entry : params) if (entry.first == name) { result.append(entry); break; }
     return result;
 }
 
