@@ -239,12 +239,16 @@ QJsonObject mobile_frame_context(const QJsonObject &profile)
     // The live app's registry holds the "*" rule 229 (version 1008), which matches
     // /live/ms/framesign: collection succeeds (field 7 = 3) with one evidence record.
     // field 7 = 4 with no evidence is only the empty-registry fixture state.
-    // Profiles saved by older builds (or the GUI) carry that fixture default verbatim; it was
-    // never a user choice, so it is upgraded like an empty context.
-    const QJsonObject fixtureDefault{{"sdk_version", "v05.03.01-ov-android"}, {"rk_k", 0},
-        {"metadata_field6", 270088}, {"metadata_field7", 4}, {"captured_rule_1008", false}};
-    return saved.isEmpty() || saved == fixtureDefault ? QJsonObject{{"sdk_version", "v05.03.01-ov-android"}, {"rk_k", 0},
-        {"metadata_field6", 270088}, {"metadata_field7", 3}, {"captured_rule_1008", true}} : saved;
+    // Profiles saved by older builds (or the GUI) carry that fixture default, or the 47.1.4
+    // version, verbatim; neither was a user choice, so both are upgraded like an empty context.
+    const QJsonObject current{{"sdk_version", "v05.03.05-ov-android"}, {"rk_k", 0},
+        {"metadata_field6", 270088}, {"metadata_field7", 3}, {"captured_rule_1008", true}};
+    QJsonObject previous = current;
+    previous["sdk_version"] = "v05.03.01-ov-android";
+    QJsonObject fixtureDefault = previous;
+    fixtureDefault["metadata_field7"] = 4;
+    fixtureDefault["captured_rule_1008"] = false;
+    return saved.isEmpty() || saved == previous || saved == fixtureDefault ? current : saved;
 }
 
 QByteArray mobile_user_agent(const QJsonObject &profile)

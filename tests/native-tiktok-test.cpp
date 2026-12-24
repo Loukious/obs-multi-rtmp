@@ -729,6 +729,11 @@ void MobileFrameInputFixtures()
             {"metadata_field6", 270088}, {"metadata_field7", 4}, {"captured_rule_1008", false}}}};
         Check(mobile_frame_context(stale).value("metadata_field7").toInt() == 3,
             "A saved copy of the old fixture default is upgraded to the live registry state");
+        QJsonObject previous = mobile_frame_context({});
+        Check(previous.value("sdk_version").toString() == "v05.03.05-ov-android", "Android frames use 48.2.4's SDK");
+        previous["sdk_version"] = "v05.03.01-ov-android";
+        Check(mobile_frame_context({{"frame_sdk", previous}}) == mobile_frame_context({}),
+            "A saved copy of the 47.1.4 frame context follows the current SDK");
     }
     Check(pc.signed_index->load() == 1, "Desktop signing does not consume a mobile counter");
     {
