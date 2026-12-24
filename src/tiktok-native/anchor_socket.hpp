@@ -47,7 +47,7 @@ TikTokParams SocketParams(const TikTokParams& common, const QString& roomId, con
 // The app's handshake headers in order (Host first, and Sec-WebSocket-Key/-Extensions/-Protocol last, are added on send).
 HeaderList HandshakeHeaders(const QByteArray& userAgent, const QByteArray& sdkVersion, const QByteArray& ttnetVersion,
     const QByteArray& abtest, const QByteArray& etag, const QByteArray& cookie, const QByteArray& traceId, int reconnects,
-    int lastError, const QByteArray& cylons);
+    int lastError, const QByteArray& cylons, const QByteArray& ttToken = {});
 
 QByteArray EncodeFrame(quint64 seqid, quint64 logid, quint32 service, quint32 method, const HeaderList& headers,
     const QByteArray& encoding, const QByteArray& type, const QByteArray& payload);

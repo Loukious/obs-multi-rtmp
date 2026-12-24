@@ -4,6 +4,7 @@
 #include "anchor_socket.hpp"
 
 #include "domain_routing.hpp"
+#include "passport_token.hpp"
 #include "request_cancellation.hpp"
 #include "tiktok_request_signer.hpp"
 #include "tiktok_studio_session.hpp"
@@ -578,7 +579,8 @@ private:
         const auto headers = HandshakeHeaders(mobile_user_agent(account.device_profile), sdkVersion,
             tiktok_android_release().value("ttnet_version").toString().toUtf8(), tnc.abtest, tnc.etag,
             tiktok_session_cookie_header(account.cookie_jar), TraceId(account.device_id), reconnects, lastError,
-            handshake.value("handshake"));
+            handshake.value("handshake"),
+            tiktok_passport_token(account.device_id, tiktok_cookie_value(account.cookie_jar, "sessionid")));
         Socket socket(stop_);
         int openError = ErrFailed;
         if (!socket.Open(target, headers, &openError)) return openError;
@@ -780,17 +782,17 @@ TikTokParams SocketParams(const TikTokParams& common, const QString& roomId, con
 
 HeaderList HandshakeHeaders(const QByteArray& userAgent, const QByteArray& sdkVersion, const QByteArray& ttnetVersion,
     const QByteArray& abtest, const QByteArray& etag, const QByteArray& cookie, const QByteArray& traceId, int reconnects,
-    int lastError, const QByteArray& cylons)
+    int lastError, const QByteArray& cylons, const QByteArray& ttToken)
 {
     // TikTok 48.3.3's room socket handshake, in its wire order. x-tt-abtest and x-tt-ext-info repeat TNC's
-    // A/B-test list and config etag; the logged-in app also sends X-Tt-Token, its passport token, which a
-    // cookie-only session has none of.
+    // A/B-test list and config etag; X-Tt-Token is the passport token (passport_token.hpp) when one is held.
     HeaderList headers{{"Connection", "Upgrade"}, {"Pragma", "no-cache"}, {"Cache-Control", "no-cache"}, {"x-support-ack", "1"}};
     // TTNet sends TNC's A/B-test list with repeated IDs removed (checked against the app's stored list).
     QByteArrayList ids;
     for (const auto& id : abtest.split(',')) if (!id.isEmpty() && !ids.contains(id)) ids << id;
     if (!ids.isEmpty()) headers.push_back({"x-tt-abtest", ids.join(',')});
     if (!etag.isEmpty()) headers.push_back({"x-tt-ext-info", "etag=" + etag + ";net_type=2;version=" + ttnetVersion});
+    if (!ttToken.isEmpty()) headers.push_back({"X-Tt-Token", ttToken});
     headers += HeaderList{{"fallback_timeout_mills", "1000"}, {"sdk-version", sdkVersion}, {"x-bd-kmsv", "0"},
         {"x-tt-request-tag", "wsr-cnt=" + QByteArray::number(reconnects) + ";wsr-nerr=" + QByteArray::number(lastError) + ";s=-1;p=0"},
         {"Upgrade", "websocket"}, {"Origin", QByteArray("wss://") + SocketHost}, {"Sec-WebSocket-Version", "13"},

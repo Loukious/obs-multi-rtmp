@@ -59,6 +59,17 @@ target_compile_definitions(tiktok-zstd-dec PRIVATE ZSTD_DISABLE_ASM ZSTD_LEGACY_
 set_target_properties(tiktok-zstd-dec PROPERTIES POSITION_INDEPENDENT_CODE ON)
 set(TIKTOK_ZSTD_TARGET tiktok-zstd-dec)
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ${TIKTOK_ZSTD_TARGET})
+# micro-ecc (vendored, src/third_party/micro-ecc): the ECDSA P-256 key TikTok's Android ticket guard uses.
+add_library(tiktok-micro-ecc STATIC src/third_party/micro-ecc/uECC.c)
+target_include_directories(tiktok-micro-ecc PUBLIC src/third_party/micro-ecc)
+target_compile_definitions(tiktok-micro-ecc PRIVATE uECC_SUPPORTS_secp160r1=0 uECC_SUPPORTS_secp192r1=0
+  uECC_SUPPORTS_secp224r1=0 uECC_SUPPORTS_secp256k1=0)
+set_target_properties(tiktok-micro-ecc PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(MSVC)
+  # Upstream code: deliberate narrowing of word-sized values.
+  target_compile_options(tiktok-micro-ecc PRIVATE /wd4244)
+endif()
+target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE tiktok-micro-ecc)
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE qrcodegencpp::qrcodegencpp)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE NOMINMAX)
 
@@ -145,6 +156,7 @@ set(TIKTOK_NATIVE_SOURCES
   src/tiktok-native/live_chat_socket.cpp
   src/tiktok-native/anchor_socket.cpp
   src/tiktok-native/zstd_dict.cpp
+  src/tiktok-native/passport_token.cpp
   src/tiktok-native/live_safety.cpp
   src/tiktok-native/rapidapi_quota.cpp
   src/tiktok-native/tiktok_studio_qr.cpp
@@ -213,7 +225,7 @@ if(ENABLE_CONNECTION_TESTS)
   add_executable(native-tiktok-test tests/native-tiktok-test.cpp src/account-info.cpp src/streamlabs-info.cpp src/streamlabs-desktop.cpp src/tiktok-game-info.cpp ${TIKTOK_NATIVE_SOURCES})
   target_include_directories(native-tiktok-test PRIVATE src src/tiktok-native dep/nlohmann-json)
   target_compile_definitions(native-tiktok-test PRIVATE NOMINMAX TIKTOK_NATIVE_TESTING)
-  target_link_libraries(native-tiktok-test PRIVATE Qt6::Gui qrcodegencpp::qrcodegencpp CURL::libcurl ZLIB::ZLIB tiktok-brotli-dec tiktok-zstd-enc ${TIKTOK_CRYPTO_LIBRARY})
+  target_link_libraries(native-tiktok-test PRIVATE Qt6::Gui qrcodegencpp::qrcodegencpp CURL::libcurl ZLIB::ZLIB tiktok-brotli-dec tiktok-zstd-enc tiktok-micro-ecc ${TIKTOK_CRYPTO_LIBRARY})
   add_test(NAME native-tiktok COMMAND native-tiktok-test)
   if(WIN32)
     add_executable(mobile-output-test tests/mobile-output-test.cpp src/tiktok-mobile-output.cpp)
@@ -226,13 +238,13 @@ if(ENABLE_CONNECTION_TESTS)
     add_executable(qr-login-test tests/qr-login-test.cpp src/streamlabs-desktop.cpp ${TIKTOK_NATIVE_SOURCES})
     target_include_directories(qr-login-test PRIVATE src src/tiktok-native dep/nlohmann-json)
     target_compile_definitions(qr-login-test PRIVATE NOMINMAX TIKTOK_NATIVE_TESTING)
-    target_link_libraries(qr-login-test PRIVATE Qt6::Widgets qrcodegencpp::qrcodegencpp CURL::libcurl ZLIB::ZLIB tiktok-brotli-dec ${TIKTOK_ZSTD_TARGET} OBS::libobs ${TIKTOK_CRYPTO_LIBRARY})
+    target_link_libraries(qr-login-test PRIVATE Qt6::Widgets qrcodegencpp::qrcodegencpp CURL::libcurl ZLIB::ZLIB tiktok-brotli-dec ${TIKTOK_ZSTD_TARGET} tiktok-micro-ecc OBS::libobs ${TIKTOK_CRYPTO_LIBRARY})
     add_test(NAME qr-login COMMAND qr-login-test)
     set_tests_properties(qr-login PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=minimal" TIMEOUT 30)
     add_executable(safety-test tests/safety-test.cpp src/tiktok-safety.cpp ${TIKTOK_NATIVE_SOURCES})
     target_include_directories(safety-test PRIVATE src src/tiktok-native dep/nlohmann-json)
     target_compile_definitions(safety-test PRIVATE NOMINMAX TIKTOK_NATIVE_TESTING)
-    target_link_libraries(safety-test PRIVATE Qt6::Widgets qrcodegencpp::qrcodegencpp CURL::libcurl ZLIB::ZLIB tiktok-brotli-dec ${TIKTOK_ZSTD_TARGET} OBS::libobs OBS::obs-frontend-api ${TIKTOK_CRYPTO_LIBRARY})
+    target_link_libraries(safety-test PRIVATE Qt6::Widgets qrcodegencpp::qrcodegencpp CURL::libcurl ZLIB::ZLIB tiktok-brotli-dec ${TIKTOK_ZSTD_TARGET} tiktok-micro-ecc OBS::libobs OBS::obs-frontend-api ${TIKTOK_CRYPTO_LIBRARY})
     add_test(NAME live-safety COMMAND safety-test)
     set_tests_properties(live-safety PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=minimal" TIMEOUT 30)
     # Loaded only by an isolated portable OBS smoke-test installation.
@@ -255,7 +267,7 @@ if(ENABLE_CONNECTION_TESTS)
     target_compile_features(dual-output-test PRIVATE cxx_std_20)
     set_target_properties(dual-output-test PROPERTIES AUTOMOC ON)
     target_compile_definitions(dual-output-test PRIVATE NOMINMAX TIKTOK_NATIVE_TESTING)
-    target_link_libraries(dual-output-test PRIVATE Qt6::Widgets qrcodegencpp::qrcodegencpp CURL::libcurl ZLIB::ZLIB tiktok-brotli-dec ${TIKTOK_ZSTD_TARGET} OBS::libobs OBS::obs-frontend-api
+    target_link_libraries(dual-output-test PRIVATE Qt6::Widgets qrcodegencpp::qrcodegencpp CURL::libcurl ZLIB::ZLIB tiktok-brotli-dec ${TIKTOK_ZSTD_TARGET} tiktok-micro-ecc OBS::libobs OBS::obs-frontend-api
       ${TIKTOK_CRYPTO_LIBRARY} ${TIKTOK_avformat_LIBRARY} ${TIKTOK_avcodec_LIBRARY} ${TIKTOK_avutil_LIBRARY} winmm ws2_32)
     add_test(NAME dual-output COMMAND dual-output-test "${CMAKE_CURRENT_SOURCE_DIR}/.deps/obs-studio-32.2.1/libobs/data")
     set_tests_properties(dual-output PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=minimal:enable_fonts" TIMEOUT 150)

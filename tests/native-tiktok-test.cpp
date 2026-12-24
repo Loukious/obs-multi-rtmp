@@ -20,6 +20,10 @@
 #include "live_client.hpp"
 #include "anchor_socket.hpp"
 #include "zstd_dict.hpp"
+#include "passport_token.hpp"
+extern "C" {
+#include "uECC.h"
+}
 #include <zlib.h>
 #include <zstd.h>
 #include "live_chat.hpp"
@@ -46,6 +50,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QFile>
+#include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -1570,19 +1575,22 @@ void AndroidWireFixtures()
         return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a","x-gorgon":"g"})"};
     };
     tiktok_http_loopback_port = server.port;
+    tiktok_passport_store_token(account.device_id, "fixture", "wire-token");
     end_tiktok_live(live);
     QString error;
     lookup_tiktok_username(account, &error);
+    tiktok_passport_reset();
     tiktok_http_loopback_port = 0;
     tiktok_http_fixture = {};
     auto requests = server.Requests();
     requests.removeIf([](const QByteArray& request) { return request.contains("/get_domains/"); }); // never signed
     Check(requests.size() >= 2 && signedQueries.size() == requests.size(), "Each Android request is signed and sent once");
-    const QList<QByteArray> order{"x-bd-kmsv", "x-ss-req-ticket", "x-tt-pba-encode", "sdk-version", "passport-sdk-version",
-        "oec-cs-si-a", "oec-cs-sdk-version", "oec-vc-sdk-version", "x-vc-bdturing-sdk-version", "x-tt-request-tag",
+    const QList<QByteArray> order{"x-bd-kmsv", "x-ss-req-ticket", "x-tt-pba-encode", "tt-ticket-guard-public-key", "sdk-version",
+        "tt-ticket-guard-iteration-version", "tt-ticket-guard-client-data", "x-tt-token", "tt-ticket-guard-version",
+        "passport-sdk-settings", "passport-sdk-sign", "passport-sdk-version", "oec-cs-si-a", "oec-cs-sdk-version", "oec-vc-sdk-version", "x-vc-bdturing-sdk-version", "x-tt-request-tag",
         "content-type", "x-ss-stub", "x-tt-store-region", "x-tt-store-region-src", "rpc-persist-pyxis-policy-v-tnc", "x-ss-dp",
         "x-tt-trace-id", "user-agent", "accept-encoding", "x-argus", "x-gorgon", "x-khronos", "x-ladon"};
-    bool posted = false;
+    bool posted = false, passport = false;
     for (qsizetype index = 0; index < requests.size(); ++index) {
         const auto lines = requests.at(index).split('\n');   // the server keeps the head only
         const auto body = signedBodies.at(index);
@@ -1598,6 +1606,14 @@ void AndroidWireFixtures()
         const auto query = target.mid(target.indexOf('?') + 1);
         const bool post = lines.first().startsWith("POST");
         posted = posted || post;
+        const bool webcast = target.startsWith("/webcast/");
+        Check(headers.value("x-tt-token") == "wire-token", "Android requests carry the held passport token");
+        if (target.startsWith("/passport/")) {
+            passport = true;
+            Check(headers.value("passport-sdk-settings") == "x-tt-token" && headers.contains("tt-ticket-guard-public-key") &&
+                headers.contains("tt-ticket-guard-client-data") && !headers.contains("referer"),
+                "The account SDK's request asks for a token, signs with the ticket guard and sends no Referer");
+        }
         Check(signedQueries.at(index) == QString::fromLatin1(query), "The Android signature covers the exact query sent");
         Check(!headers.contains("accept") && !headers.contains("accept-language") && !headers.contains("sdk_aid") &&
             !headers.contains("webcast-ntp-t0"), "Android requests carry no browser or LIVE Studio headers");
@@ -1631,11 +1647,108 @@ void AndroidWireFixtures()
         qsizetype last = -1;
         bool ordered = true;
         for (const auto &name : common) { const qsizetype found = queryNames.indexOf(name); ordered = ordered && found > last; last = found; }
-        Check(ordered && queryNames.endsWith("current_network_quality_info") && !queryNames.contains("ttnet_version") &&
-            !queryNames.contains("android_id") && !queryNames.contains("clientudid") && queryNames.contains("webcast_locale") &&
-            queryNames.contains("timezone_offset"), "Android queries carry 48.3.3's common parameters in its order");
+        Check(ordered && !queryNames.contains("ttnet_version") && !queryNames.contains("android_id") &&
+            !queryNames.contains("clientudid") && queryNames.contains("timezone_offset"),
+            "Android queries carry 48.3.3's common parameters in its order");
+        // The LIVE module's network stack adds its own parameters to webcast requests only.
+        Check(webcast ? queryNames.endsWith("current_network_quality_info") && queryNames.contains("webcast_locale")
+                      : !queryNames.contains("webcast_locale") && !queryNames.contains("webcast_sdk_version") &&
+                        !queryNames.contains("current_network_quality_info"),
+            "Only webcast requests carry the LIVE module's parameters");
     }
-    Check(posted, "An Android POST was observed on the wire");
+    Check(posted && passport, "An Android POST and an account-SDK request were observed on the wire");
+}
+
+QList<QByteArray> HeaderNames(const TikTokPassportHeaders& headers)
+{
+    QList<QByteArray> names;
+    for (const auto& header : headers) names << header.first;
+    return names;
+}
+
+QByteArray HeaderValue(const TikTokPassportHeaders& headers, const QByteArray& name)
+{
+    for (const auto& header : headers) if (header.first == name) return header.second;
+    return {};
+}
+
+void PassportTokenFixtures()
+{
+    tiktok_passport_reset();
+    const QString device = QStringLiteral("7100000000000000009");
+    Check(tiktok_passport_request_headers(device, "s", "https://example.com/webcast/room/create/", 1).isEmpty() &&
+        tiktok_passport_request_headers(device, "s", "https://nottiktokv.com/x/", 1).isEmpty(),
+        "TokenFactory serves only the app's cookie hosts");
+    for (const char* host : {"api16-normal-useast5.tiktokv.us", "tiktokv.com", "www.tiktok.com", "api.ttapis.com"})
+        Check(tiktok_passport_request_headers(device, "s", QStringLiteral("https://%1/webcast/room/ping/anchor/").arg(host), 1) ==
+            TikTokPassportHeaders{{"sdk-version", "2"}, {"passport-sdk-version", "1"}}, "Without a token only the SDK versions go out");
+    const auto beat = tiktok_passport_request_headers(device, "s", "https://api-va.tiktokv.com/passport/token/beat/v2/", 1);
+    Check(HeaderNames(beat) == QList<QByteArray>{"tt-ticket-guard-public-key", "sdk-version", "tt-ticket-guard-iteration-version",
+        "tt-ticket-guard-version", "passport-sdk-settings", "passport-sdk-sign", "passport-sdk-version"},
+        "Passport paths ask for a token with the ticket-guard key, in TTNet's (Java HashMap's) order");
+    Check(HeaderValue(beat, "passport-sdk-settings") == "x-tt-token" && HeaderValue(beat, "passport-sdk-sign") == "x-tt-token" &&
+        HeaderValue(beat, "tt-ticket-guard-version") == "3" && HeaderValue(beat, "tt-ticket-guard-iteration-version") == "0",
+        "The token request carries the app's values");
+    const QByteArray point = QByteArray::fromBase64(HeaderValue(beat, "tt-ticket-guard-public-key"));
+    Check(point.size() == 65 && point.at(0) == '\x04' && tiktok_passport_public_key(device) == point.toBase64() &&
+        tiktok_passport_public_key(QStringLiteral("7100000000000000010")) != point.toBase64(), "Each device keeps one P-256 key");
+
+    tiktok_passport_store_token(device, "session-a", "token-value");
+    Check(tiktok_passport_request_headers(device, "session-a", "https://webcast16-normal-useast5.tiktokv.us/webcast/room/ping/anchor/", 1) ==
+        TikTokPassportHeaders{{"sdk-version", "2"}, {"X-Tt-Token", "token-value"}, {"passport-sdk-version", "1"}},
+        "A held token goes out between the SDK versions");
+    const auto create = tiktok_passport_request_headers(device, "session-a",
+        "https://webcast16-normal-useast5.tiktokv.us/webcast/room/create/?a=1", 1766600000);
+    Check(HeaderNames(create) == QList<QByteArray>{"tt-ticket-guard-public-key", "sdk-version", "tt-ticket-guard-iteration-version",
+        "tt-ticket-guard-client-data", "X-Tt-Token", "tt-ticket-guard-version", "passport-sdk-version"},
+        "A guarded path carries the ticket guard's client data");
+    const QByteArray raw = QByteArray::fromBase64(HeaderValue(create, "tt-ticket-guard-client-data"));
+    Check(raw.startsWith("{\"req_content\":\"ticket,path,timestamp\",\"req_sign\":\"") &&
+        raw.endsWith("\",\"timestamp\":1766600000,\"ts_sign\":\"\"}"), "ClientData is written in Gson's field order");
+    const QByteArray der = QByteArray::fromBase64(QJsonDocument::fromJson(raw).object().value("req_sign").toString().toLatin1());
+    QByteArray rs;
+    Check(der.size() > 8 && der.at(0) == '\x30' && der.at(1) == der.size() - 2 && der.at(2) == '\x02', "req_sign is DER");
+    for (qsizetype at = 2; at < der.size();) {
+        Check(der.at(at) == '\x02', "req_sign holds two integers");
+        const QByteArray value = der.mid(at + 2, der.at(at + 1));
+        const QByteArray trimmed = value.size() > 32 ? value.right(32) : value;
+        rs += QByteArray(32 - trimmed.size(), '\0') + trimmed;
+        at += 2 + der.at(at + 1);
+    }
+    const QByteArray digest = QCryptographicHash::hash("ticket=token-value&path=/webcast/room/create/&timestamp=1766600000",
+        QCryptographicHash::Sha256);
+    Check(rs.size() == 64 && uECC_verify(reinterpret_cast<const uint8_t*>(point.constData() + 1), reinterpret_cast<const uint8_t*>(digest.constData()),
+        32, reinterpret_cast<const uint8_t*>(rs.constData()), uECC_secp256r1()), "The client data is signed with the device key");
+    Check(tiktok_passport_token(device, "session-b").isEmpty() &&
+        !tiktok_passport_request_headers(device, "session-b", "https://tiktokv.com/webcast/room/create/", 1).contains({"X-Tt-Token", "token-value"}),
+        "A token belongs to its login session");
+    tiktok_passport_observe(device, "session-a", "https://evil.example/passport/token/beat/v2/", "bad");
+    Check(tiktok_passport_token(device, "session-a") == "token-value", "Tokens from other hosts are ignored");
+    tiktok_passport_observe(device, "session-a", "https://api16-normal-useast5.tiktokv.us/passport/token/beat/v2/", "renewed");
+    Check(tiktok_passport_token(device, "session-a") == "renewed", "A token the app's hosts send replaces the held one");
+
+    // The beat: at the start of a run, then not again within 10 minutes; first_beat only until the first.
+    QTemporaryDir directory;
+    tiktok_set_sdk_session_directory(directory.path());
+    tiktok_passport_reset();
+    tiktok_passport_set_beats_enabled(true);
+    const QString key = QString::fromLatin1(tiktok_passport_public_key(device));
+    Check(tiktok_passport_beat_due(device, {}).isEmpty(), "No login, no beat");
+    Check(tiktok_passport_beat_due(device, "s") == QList<QPair<QString, QString>>{{"scene", "boot"}, {"first_beat", "true"}} &&
+        tiktok_passport_beat_due(device, "s").isEmpty(), "The first beat of a run is the boot beat");
+    tiktok_passport_beat_done(device, "s", QJsonObject{{"message", "success"}, {"data", QJsonObject{}}});
+    tiktok_passport_store_token(device, "s", "kept");
+    tiktok_passport_reset();   // a restarted plugin reads the saved state
+    Check(tiktok_passport_beat_due(device, "s") == QList<QPair<QString, QString>>{{"scene", "boot"}, {"first_beat", "false"}} &&
+        QString::fromLatin1(tiktok_passport_public_key(device)) == key && tiktok_passport_token(device, "s") == "kept",
+        "The key, the token and the first beat are kept between runs");
+    QFile saved(QDir(directory.path()).filePath("passport_tokens.json"));
+    Check(saved.open(QIODevice::ReadOnly) && !saved.readAll().contains("\"s\""), "The session itself is not stored");
+    tiktok_passport_beat_done(device, "s", QJsonObject{{"message", "error"}, {"data", QJsonObject{{"name", "session_expired"}}}});
+    Check(tiktok_passport_token(device, "s").isEmpty(), "An expired session drops its token");
+    tiktok_passport_set_beats_enabled(false);
+    tiktok_set_sdk_session_directory({});
+    tiktok_passport_reset();
 }
 
 void DesktopRegistrationFixtures()
@@ -2298,6 +2411,9 @@ void AnchorSocketFixtures()
         values["x-tt-ext-info"] == "etag=e;net_type=2;version=4.2.243.68-tiktok" && values["fallback_timeout_mills"] == "1000",
         "The room socket handshake headers follow the app's wire order");
     Check(HandshakeHeaders("ua", "4740", "v", "", "", "", "", 0, 0, "").size() == 16, "TNC headers are left out without a TNC reply");
+    const auto withToken = HandshakeHeaders("ua", "4740", "v", "1", "e", "", "", 0, 0, "", "token");
+    Check(withToken.at(6) == qMakePair(QByteArray("X-Tt-Token"), QByteArray("token")) && withToken.at(7).first == "fallback_timeout_mills",
+        "The handshake carries a held passport token after x-tt-ext-info");
     Check(HandshakeHeaders("ua", "4740", "v", "11111111,22222222,11111111", "e", "", "", 0, 0, "").at(4).second == "11111111,22222222",
         "The A/B-test list goes out without repeated IDs");
     const auto firstNative = AckSeqId(quint64(1) << 63);
@@ -2550,7 +2666,10 @@ int main(int argc, char **argv)
         }
         std::cout << "PASS: cookie file imports with a login session; no network request made\n"; return 0;
     }
+    // No test sends the token beat (PassportTokenFixtures switches it on against no network).
+    tiktok_passport_set_beats_enabled(false);
     try {
+        PassportTokenFixtures();
         CookieAndDeviceFixtures();
         StudioVersionFixtures();
         MobileDeviceFixtures();

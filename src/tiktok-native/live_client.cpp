@@ -15,6 +15,7 @@
 #include "http_fixture.hpp"
 #include "http_retry.hpp"
 #include "domain_routing.hpp"
+#include "passport_token.hpp"
 #include "api_error.hpp"
 #include "qr_login.hpp"
 #include "tiktok_studio_qr.hpp"
@@ -55,6 +56,8 @@ struct HttpResult {
 	QByteArray content_encoding;
 	// TNC's config etag and A/B-test list, which TTNet sends again on websocket handshakes.
 	QByteArray ss_etag, tnc_abtest;
+	// A passport token the server issued (the app's TokenFactory keeps it).
+	QByteArray tt_token;
 };
 
 size_t record_content_encoding(char *data, size_t size, size_t count, void *user_data)
@@ -68,6 +71,8 @@ size_t record_content_encoding(char *data, size_t size, size_t count, void *user
 		result->ss_etag = line.mid(10).trimmed().left(256);
 	else if (lower.startsWith("x-tt-tnc-abtest:"))
 		result->tnc_abtest = line.mid(16).trimmed().left(4096);
+	else if (lower.startsWith("x-tt-token:"))
+		result->tt_token = line.mid(11).trimmed().left(4096);
 	return size * count;
 }
 
@@ -189,6 +194,7 @@ public:
 		result.curl_code = mock.curl_code;
 		result.ss_etag = mock.headers.value("x-ss-etag");
 		result.tnc_abtest = mock.headers.value("x-tt-tnc-abtest");
+		result.tt_token = mock.headers.value("x-tt-token");
 		if (result.error.isEmpty() && mock.curl_code != CURLE_OK)
 			result.error = QString::fromLatin1(curl_easy_strerror(mock.curl_code));
         for (const auto& line : mock.cookie_jar.split('\n'))
@@ -843,18 +849,22 @@ Headers studio_headers(StudioRequest kind, const QByteArray &method, const QByte
 
 // What TikTok 48.2.4's network stack (TTNet) sends with a foreground app request, in its order, read
 // from the app's own request header lists. libcurl places the Cookie header itself. The app's PNS
-// region headers carry the phone's location and its token/ticket-guard headers need the app's own
-// login, so neither is sent. This libcurl cannot decode the app's "br"; CurlSession does that itself.
+// region headers carry the phone's location, so they are not sent. passport: TokenFactory's headers
+// (passport_token.hpp) in their place. This libcurl cannot decode the app's "br"; CurlSession does that.
 Headers android_request_headers(const TikTokStudioAccountCredentials &account, const QByteArray &content_type,
-	const QByteArray &body_stub, const Headers &extra_headers, const TikTokRequestSignatureHeaders &signatures)
+	const QByteArray &body_stub, const Headers &extra_headers, const TikTokRequestSignatureHeaders &signatures,
+	const TikTokPassportHeaders &passport)
 {
 	const QJsonObject release = tiktok_android_release();
 	const auto version = [&](const char *key) { return release.value(key).toString().toUtf8(); };
 	Headers headers{{"x-bd-kmsv", "0"}, {"X-SS-REQ-TICKET", QByteArray::number(QDateTime::currentMSecsSinceEpoch())},
-		{"x-tt-pba-encode", "4020"}, {"sdk-version", "2"}, {"passport-sdk-version", "1"}, {"oec-cs-si-a", "2"},
+		{"x-tt-pba-encode", "4020"}};
+	headers += passport;
+	headers += Headers{{"oec-cs-si-a", "2"},
 		{"oec-cs-sdk-version", version("oec_cs_sdk_version")}, {"oec-vc-sdk-version", version("oec_vc_sdk_version")},
 		{"x-vc-bdturing-sdk-version", version("bdturing_sdk_version")},
 		{"x-tt-request-tag", "n=0;nr=011;bg=0;rs=112;s=-1;p=0"}};
+	qsizetype at = headers.size();   // a request's own unknown headers follow x-tt-request-tag
 	if (!content_type.isEmpty()) {
 		headers.push_back({"Content-Type", content_type});
 		if (!body_stub.isEmpty())
@@ -874,7 +884,6 @@ Headers android_request_headers(const TikTokStudioAccountCredentials &account, c
 		{"X-Ladon", signatures.x_ladon},
 		{"Accept", ""}};   // no value: libcurl leaves out its own "Accept: */*"
 	// A request's own headers keep the app's place for a known name, else follow x-tt-request-tag.
-	qsizetype at = 10;
 	for (const auto &[name, value] : extra_headers) {
 		const auto known = std::find_if(headers.begin(), headers.end(),
 			[&](const auto &header) { return header.first.compare(name, Qt::CaseInsensitive) == 0; });
@@ -885,6 +894,15 @@ Headers android_request_headers(const TikTokStudioAccountCredentials &account, c
 }
 
 void activate_android_device(CurlSession &session, TikTokStudioAccountCredentials &account);
+void passport_beat(CurlSession &session, TikTokStudioAccountCredentials &account);
+
+// Added by the LIVE module's own network stack (ResponseInterceptorV2) to its webcast requests only; the
+// account SDK's /passport/ requests and Gecko's go out without them.
+bool android_webcast_only(const QString &name)
+{
+	return name == "webcast_sdk_version" || name == "webcast_language" || name == "webcast_locale" ||
+		name == "effect_sdk_version" || name == "current_network_quality_info";
+}
 
 SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCredentials &account,
 	const QByteArray &method, const QString &url, const Params &params, const QByteArray &body = {},
@@ -896,7 +914,10 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	const StudioRequest kind = studio_request_kind(url);
 	const bool axios = !account.mobile && (kind == StudioRequest::App || kind == StudioRequest::Account);
 	const bool android = account.mobile && !mobile_is_ios(account.device_profile);
-	const QByteArray query = axios ? axios_query(params) : android ? android_query(android_param_order(params)) : encode_params(params);
+	Params own = params;
+	if (android && !QUrl(url).path().startsWith(QLatin1String("/webcast/")))
+		own.removeIf([](const auto &param) { return android_webcast_only(param.first); });
+	const QByteArray query = axios ? axios_query(own) : android ? android_query(android_param_order(own)) : encode_params(own);
 	TikTokRequestSignatureInput input;
 	input.timestamp_seconds = QDateTime::currentSecsSinceEpoch();
 	input.device_id = account.device_id;
@@ -904,7 +925,10 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	input.mobile_implementation = account.mobile && mobile_is_ios(account.device_profile) ? "ios" : "mobile";
 	if (account.mobile) {
 		ensure_mobile_sdk_session(session, account);
-		if (android) activate_android_device(session, account);
+		if (android) {
+			activate_android_device(session, account);
+			passport_beat(session, account);
+		}
 		input.sdk_context = mobile_header_context(account.device_profile);
 		if (mobile_sdk_applies(account)) {
 			const QJsonObject state = mobile_sdk_state(account.device_id, true);
@@ -952,10 +976,12 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 		return result;
 	}
 	Headers headers;
+	const QByteArray session_id = android ? cookie_value(account.cookie_jar, "sessionid") : QByteArray();
 	if (android) {
 		// TTNet sends a Content-Type only with a body.
 		headers = android_request_headers(account, method == "POST" || !body.isEmpty() ? content_type : QByteArray(),
-			input.body_stub, extra_headers, signatures);
+			input.body_stub, extra_headers, signatures,
+			tiktok_passport_request_headers(account.device_id, session_id, input.url, input.timestamp_seconds));
 	} else if (!account.mobile) {
 		headers = studio_headers(kind, method, content_type, account);
 	} else {
@@ -980,6 +1006,7 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	HttpResult response = session.request(method, request_url(url, query), headers, body,
 		account.mobile ? mobile_user_agent(account.device_profile) : studio_user_agent(account.live_studio_version), timeout_ms);
     result.dns_failure = response.curl_code == CURLE_COULDNT_RESOLVE_HOST;
+	if (android) tiktok_passport_observe(account.device_id, session_id, input.url, response.tt_token);
 	if (expect_binary) {
 		if (response.error.isEmpty() && response.status == 200)
 			result.binary = std::move(response.body);
@@ -1041,6 +1068,21 @@ void activate_android_device(CurlSession &session, TikTokStudioAccountCredential
 		std::lock_guard lock(android_activation_mutex);
 		android_activations[account.device_id].done = true;
 	}
+}
+
+// The app's token beat (passport_token.hpp): at the start of a run, then every 10 minutes while requests
+// go out. A failure only waits for the next one.
+void passport_beat(CurlSession &session, TikTokStudioAccountCredentials &account)
+{
+	const QByteArray session_id = cookie_value(account.cookie_jar, "sessionid");
+	if (account.device_id.isEmpty()) return;
+	Params params = tiktok_passport_beat_due(account.device_id, session_id);
+	if (params.isEmpty()) return;
+	params += studio_params(account);
+	const QString host = tiktok_tnc_host(account, QString::fromLatin1(TikTokBeatHost));
+	const auto result = signed_request(session, account, "GET", QStringLiteral("https://%1%2").arg(host, QLatin1String(TikTokBeatPath)),
+		params, {}, {}, {}, 12000);
+	if (result.error.isEmpty()) tiktok_passport_beat_done(account.device_id, session_id, result.object);
 }
 
 void ensure_region_context(CurlSession& session, TikTokStudioAccountCredentials& account)
@@ -2245,7 +2287,8 @@ QJsonObject lookup_tiktok_account_identity(TikTokStudioAccountCredentials& accou
         {"webcast_sdk_version", StudioWebcastSdkVersion(account.live_studio_version)}});
     if (account.mobile)
         params.removeIf([](const auto& param) { return param.first == "webcast_sdk_version"; });
-    const Headers headers{{"Referer", "https://www.tiktok.com/ucenter_web/live_studio/login"}};
+    // LIVE Studio's page sends a Referer; the Android app sends none.
+    const Headers headers = account.mobile ? Headers{} : Headers{{"Referer", "https://www.tiktok.com/ucenter_web/live_studio/login"}};
     // LIVE Studio checks the login on www.tiktok.com. The API hosts remain as a fallback.
     auto hosts = api_hosts(account);
     if (!account.mobile) hosts.prepend(QStringLiteral("www.tiktok.com"));
