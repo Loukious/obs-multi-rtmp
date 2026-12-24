@@ -53,13 +53,21 @@ struct HttpResult {
 	CURLcode curl_code = CURLE_OK;
 	bool overflow = false;
 	QByteArray content_encoding;
+	// TNC's config etag and A/B-test list, which TTNet sends again on websocket handshakes.
+	QByteArray ss_etag, tnc_abtest;
 };
 
 size_t record_content_encoding(char *data, size_t size, size_t count, void *user_data)
 {
 	const QByteArray line(data, static_cast<qsizetype>(size * count));
-	if (line.toLower().startsWith("content-encoding:"))
-		static_cast<HttpResult *>(user_data)->content_encoding = line.mid(17).trimmed().toLower();
+	const QByteArray lower = line.toLower();
+	auto *result = static_cast<HttpResult *>(user_data);
+	if (lower.startsWith("content-encoding:"))
+		result->content_encoding = line.mid(17).trimmed().toLower();
+	else if (lower.startsWith("x-ss-etag:"))
+		result->ss_etag = line.mid(10).trimmed().left(256);
+	else if (lower.startsWith("x-tt-tnc-abtest:"))
+		result->tnc_abtest = line.mid(16).trimmed().left(4096);
 	return size * count;
 }
 
@@ -179,6 +187,8 @@ public:
 		result.body = mock.body;
 		result.error = mock.error;
 		result.curl_code = mock.curl_code;
+		result.ss_etag = mock.headers.value("x-ss-etag");
+		result.tnc_abtest = mock.headers.value("x-tt-tnc-abtest");
 		if (result.error.isEmpty() && mock.curl_code != CURLE_OK)
 			result.error = QString::fromLatin1(curl_easy_strerror(mock.curl_code));
         for (const auto& line : mock.cookie_jar.split('\n'))
@@ -433,7 +443,7 @@ QString webcast_error(const QJsonObject &payload, const QString &action)
 
 QByteArray cookie_value(const QByteArray& jar, const QByteArray& name) { return tiktok_cookie_value(jar, name); }
 
-struct DispatchEntry { TikTokDispatchMaps maps; qint64 expires = 0; };
+struct DispatchEntry { TikTokDispatchMaps maps; qint64 expires = 0; QByteArray etag, abtest; };
 struct RegionEntry { QString priority, store; qint64 expires = 0; };
 std::mutex routing_mutex;
 QHash<QByteArray, DispatchEntry> dispatch_cache;
@@ -455,19 +465,20 @@ TikTokDispatchMaps discover_domains(const TikTokStudioAccountCredentials& accoun
     if (!routing_cookies.isEmpty()) headers.push_back({"Cookie", routing_cookies});
     CurlSession discovery;
     TikTokDispatchMaps maps;
+    QByteArray etag, abtest;
     for (const auto& endpoint : tiktok_dispatch_endpoints(account)) {
         if (tiktok_cancel_requested()) return {};
         const auto response = discovery.request("GET", request_url(endpoint, query), headers, {}, agent, 12000);
         if (!response.error.isEmpty() || response.status < 200 || response.status >= 300) continue;
         maps = tiktok_dispatch_maps(QJsonDocument::fromJson(response.body).object());
-        if (!maps.isEmpty()) break;
+        if (!maps.isEmpty()) { etag = response.ss_etag; abtest = response.tnc_abtest; break; }
     }
     {
         std::lock_guard lock(routing_mutex);
         if (dispatch_cache.size() >= 128) dispatch_cache.clear();
         // Cache a failed discovery briefly so each fallback/heartbeat does not
         // immediately repeat all three requests. Successful routes live 5 min.
-        dispatch_cache.insert(key, {maps, now + (maps.isEmpty() ? 30 : 300)});
+        dispatch_cache.insert(key, {maps, now + (maps.isEmpty() ? 30 : 300), etag, abtest});
     }
     return maps;
 }
@@ -1926,6 +1937,52 @@ QString update_tiktok_live_category(TikTokStudioAccountCredentials account, cons
         if (firstError.isEmpty()) firstError = detail;
     }
     return firstError.isEmpty() ? QStringLiteral("Could not update TikTok LIVE category.") : firstError;
+}
+
+TikTokTncState tiktok_tnc_state(const TikTokStudioAccountCredentials &account)
+{
+    const auto maps = discover_domains(account);
+    TikTokTncState state;
+    std::lock_guard lock(routing_mutex);
+    const auto found = dispatch_cache.constFind(tiktok_routing_cache_key(account));
+    if (found != dispatch_cache.cend()) { state.etag = found->etag; state.abtest = found->abtest; }
+    state.maps = maps;
+    return state;
+}
+
+QString tiktok_tnc_host(const TikTokStudioAccountCredentials &account, const QString &host)
+{
+    const auto resolved = tiktok_resolve_host(host, discover_domains(account));
+    return resolved.isEmpty() ? host : resolved;
+}
+
+// Gecko's v7 package check (POST /gecko/server/v7/package, routed by TNC), signed like the app's other
+// Android requests. Gecko's URLs carry the common parameters without the webcast-only ones.
+QJsonObject tiktok_gecko_check(TikTokStudioAccountCredentials &account, const QByteArray &body, QString *error)
+{
+    CurlSession session(account.cookie_jar);
+    Params params;
+    for (const auto &param : studio_params(account))
+        if (!QStringList{"webcast_sdk_version", "webcast_language", "webcast_locale", "effect_sdk_version",
+                "current_network_quality_info", "priority_region"}.contains(param.first)) params.push_back(param);
+    const QString host = tiktok_tnc_host(account, QStringLiteral("gecko-va.tiktokv.com"));
+    const auto response = signed_request(session, account, "POST", QStringLiteral("https://%1/gecko/server/v7/package").arg(host),
+        params, body, "application/json", {}, 15000);
+    if (!response.error.isEmpty() && error) *error = response.error;
+    return response.object;
+}
+
+// A public Gecko package from TikTok's CDN.
+QByteArray tiktok_cdn_download(const TikTokStudioAccountCredentials &account, const QString &url, QString *error)
+{
+    CurlSession session;
+    const auto response = session.request("GET", url.toUtf8(), {{"Accept-Encoding", "gzip, deflate, br"}, {"Accept", ""}}, {},
+        mobile_user_agent(account.device_profile), 30000);
+    if (!response.error.isEmpty() || response.status != 200) {
+        if (error) *error = response.error.isEmpty() ? QStringLiteral("HTTP %1").arg(response.status) : response.error;
+        return {};
+    }
+    return response.body;
 }
 
 QString ping_tiktok_live(TikTokStudioLive &live, int status)

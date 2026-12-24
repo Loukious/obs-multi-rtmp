@@ -7,6 +7,8 @@
 #include "request_cancellation.hpp"
 #include "tiktok_request_signer.hpp"
 #include "tiktok_studio_session.hpp"
+#include "client_versions.hpp"
+#include "zstd_dict.hpp"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -145,7 +147,7 @@ QByteArray RandomBytes(qsizetype count)
     return result;
 }
 
-// A WebSocket client with Chromium's handshake tail and permessage-deflate offer.
+// A WebSocket client with Chromium's handshake tail, permessage-deflate offer and pbbp2 subprotocol.
 class Socket {
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle_{curl_easy_init(), curl_easy_cleanup};
     const std::atomic_bool& stop_;
@@ -154,6 +156,7 @@ class Socket {
     bool fragmentCompressed_ = false;
     bool deflate_ = false, serverNoContext_ = false, clientNoContext_ = false;
     int clientBits_ = 15;
+    int pingInterval_ = 0;   // the server's Handshake-Options ping-interval, seconds
     z_stream inflater_{}, deflater_{};
     bool inflaterReady_ = false, deflaterReady_ = false;
 
@@ -258,7 +261,12 @@ class Socket {
             if (key == "connection")
                 for (const auto& token : value.toLower().split(',')) connection |= token.trimmed() == "upgrade";
             if (key == "sec-websocket-accept") accepted = value == expected;
-            if (key == "sec-websocket-protocol") return false;
+            if (key == "sec-websocket-protocol" && value != "pbbp2") return false;
+            if (key == "handshake-options")
+                for (const auto& option : value.split(';')) {
+                    const auto parts = option.split('=');
+                    if (parts.size() == 2 && parts[0].trimmed() == "ping-interval") pingInterval_ = parts[1].trimmed().toInt();
+                }
             if (key == "sec-websocket-extensions") {
                 const auto parts = value.split(';');
                 if (parts.value(0).trimmed().toLower() != "permessage-deflate" || deflate_) return false;
@@ -320,7 +328,8 @@ public:
         if (endpoint.port() != -1) host += ':' + QByteArray::number(endpoint.port());
         QByteArray request = "GET " + target + " HTTP/1.1\r\nHost: " + host + "\r\n";
         for (const auto& [name, value] : headers) request += name + ": " + value + "\r\n";
-        request += "Sec-WebSocket-Key: " + nonce + "\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n";
+        request += "Sec-WebSocket-Key: " + nonce + "\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits"
+            "\r\nSec-WebSocket-Protocol: pbbp2\r\n\r\n";
         if (!Write(request)) return false;
         const auto deadline = std::chrono::steady_clock::now() + 10s;
         while (!stop_ && std::chrono::steady_clock::now() < deadline) {
@@ -338,6 +347,8 @@ public:
         *error = ErrTimedOut;
         return false;
     }
+    [[nodiscard]] int PingInterval() const { return pingInterval_; }
+    bool Ping() { return SendFrame(9, {}, false); }
     bool Send(const QByteArray& message)
     {
         if (!deflate_) return SendFrame(2, message, false);
@@ -543,18 +554,29 @@ private:
     {
         const auto& account = live_.account;
         const auto ids = account.device_profile.value("identifiers").toObject();
-        const auto params = SocketParams(mobile_request_params(account, {}), live_.room_id,
+        const auto common = mobile_request_params(account, {});
+        // The app asks for zstd_dict once its Gecko dictionary is on the device, gzip until then.
+        dictionary_ = hooks_.dictionary ? hooks_.dictionary() : tiktok_zstd_dictionary(account);
+        const auto params = SocketParams(common, live_.room_id,
             QString::fromUtf8(tiktok_cookie_value(account.cookie_jar, "sessionid")),
-            ids.value("cdid").toString(), ids.value("openudid").toString());
+            ids.value("cdid").toString(), ids.value("openudid").toString(),
+            dictionary_ ? QStringLiteral("zstd_dict") : QStringLiteral("gzip"), dictionary_ ? dictionary_->version() : QString());
+        // TTNet sends the socket to TNC's host for webcast-ws.tiktokv.com, keeping it as Origin.
+        const auto tnc = hooks_.tnc ? hooks_.tnc() : tiktok_tnc_state(account);
+        QString host = tiktok_resolve_host(SocketHost, tnc.maps);
+        if (host.isEmpty()) host = SocketHost;
         const QString query = QString::fromLatin1(AndroidQuery(params));
         const QString frameUrl = QStringLiteral("wss://%1%2").arg(SocketHost, SocketPath);
-        const QString url = frameUrl + '?' + query;
+        const QString url = QStringLiteral("wss://%1%2?").arg(host, SocketPath) + query;
+        QByteArray sdkVersion;
+        for (const auto& [key, value] : common) if (key == "webcast_sdk_version") sdkVersion = value.toUtf8();
         QUrl target = hooks_.socketUrlOverride.isEmpty() ? QUrl(url, QUrl::StrictMode) : hooks_.socketUrlOverride;
         if (!hooks_.socketUrlOverride.isEmpty()) target.setQuery(query, QUrl::StrictMode);
         QString error;
         const auto handshake = hooks_.sign({{QStringLiteral("handshake"), url, Now() / 1000, {}, false}}, &error);
         if (!handshake.contains("handshake")) return ErrFailed;
-        const auto headers = HandshakeHeaders(SocketHost, mobile_user_agent(account.device_profile),
+        const auto headers = HandshakeHeaders(mobile_user_agent(account.device_profile), sdkVersion,
+            tiktok_android_release().value("ttnet_version").toString().toUtf8(), tnc.abtest, tnc.etag,
             tiktok_session_cookie_header(account.cookie_jar), TraceId(account.device_id), reconnects, lastError,
             handshake.value("handshake"));
         Socket socket(stop_);
@@ -582,9 +604,11 @@ private:
         qint64 hbLastDue = started, hbInterval = heartbeatSeconds_ * 1000;
         double exp = 0;
         QList<Planned> planned;
-        struct Ack { quint64 logid; QByteArray ext; qint64 at; };
+        struct Ack { quint64 logid; QByteArray ext; qint64 handleMs; };
         QList<Ack> acks;
         qint64 planAfter = started + 3000;
+        const qint64 pingMs = qint64(socket.PingInterval()) * 1000;
+        qint64 nextPing = pingMs > 0 ? started + pingMs : 0;
         int result = ErrClosed;
         while (!stop_) {
             const qint64 now = Now();
@@ -619,13 +643,17 @@ private:
                     fresh.push_back(entry);
                 }
             }
+            if (nextPing && now >= nextPing) {
+                if (!socket.Ping()) goto done;
+                nextPing = now + pingMs;
+            }
             QList<Frame> ackFrames;
             if (!acks.isEmpty()) {
-                const qint64 handled = Now();
+                // client_handle_ms is the app's own handling time (decode to ack), not the network.
                 for (const auto& ack : acks)
-                    ackFrames.push_back({QStringLiteral("ack%1").arg(ack.logid), ack.logid, ack.logid, ImService,
-                        {{"queue_length", "0"}, {"client_handle_ms", QByteArray::number(std::max<qint64>(1, handled - ack.at))}},
-                        "none", "ack", ack.ext, handled / 1000});
+                    ackFrames.push_back({QStringLiteral("ack%1").arg(ack.logid), AckSeqId(ack.logid), ack.logid, ImService,
+                        {{"queue_length", "0"}, {"client_handle_ms", QByteArray::number(std::max<qint64>(1, ack.handleMs))}},
+                        "none", "ack", ack.ext, Now() / 1000});
                 acks.clear();
             }
             if (!fresh.isEmpty() || !ackFrames.isEmpty()) {
@@ -648,7 +676,8 @@ private:
             if (read < 0) goto done;
             if (!read) { Pause(); continue; }
             {
-                const auto downlink = DecodeDownlink(packet);
+                const auto received = std::chrono::steady_clock::now();
+                const auto downlink = DecodeDownlink(packet, dictionary_.get());
                 if (!downlink.valid) continue;
                 if (downlink.type == "close") goto done;
                 if (downlink.heartbeatDuration) {
@@ -660,7 +689,8 @@ private:
                 if (!downlink.cursor.isEmpty()) cursor_ = downlink.cursor;
                 if (downlink.needAck && !downlink.internalExt.isEmpty() &&
                     (downlink.type == "msg" || downlink.type == "im_enter_room_resp"))
-                    acks.push_back({downlink.logid, downlink.internalExt, Now()});
+                    acks.push_back({downlink.logid, downlink.internalExt, std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - received).count()});
             }
         }
     done:
@@ -669,6 +699,7 @@ private:
     }
 
     TikTokStudioLive live_;
+    std::shared_ptr<const TikTokZstdDictionary> dictionary_;
     const std::atomic_bool& stop_;
     Hooks hooks_;
     StatusTelemetry telemetry_;
@@ -677,6 +708,14 @@ private:
     QByteArray cursor_ = "0";
 };
 } // namespace
+
+// Acks repeat the message's logid as seqid. Logids of 2^63 and above are negative as the app's Java long,
+// and TTNet then numbers the frame from its own process-wide uplink counter instead.
+quint64 AckSeqId(quint64 logid)
+{
+    static std::atomic<quint64> counter{0};
+    return logid < (quint64(1) << 63) ? logid : ++counter;
+}
 
 QString AccessKey(const QString& deviceId)
 {
@@ -739,18 +778,23 @@ TikTokParams SocketParams(const TikTokParams& common, const QString& roomId, con
     return result;
 }
 
-HeaderList HandshakeHeaders(const QByteArray& host, const QByteArray& userAgent, const QByteArray& cookie,
-    const QByteArray& traceId, int reconnects, int lastError, const QByteArray& cylons)
+HeaderList HandshakeHeaders(const QByteArray& userAgent, const QByteArray& sdkVersion, const QByteArray& ttnetVersion,
+    const QByteArray& abtest, const QByteArray& etag, const QByteArray& cookie, const QByteArray& traceId, int reconnects,
+    int lastError, const QByteArray& cylons)
 {
-    // The logged-in app also sends x-tt-abtest, x-tt-ext-info and X-Tt-Token from its own state.
-    HeaderList headers{{"x-support-ack", "1"}, {"passport-sdk-version", "1"}, {"sdk-version", "2"}, {"x-accept-ack", "1"},
-        {"x-bd-kmsv", "0"}, {"x-tt-request-tag", "wsr-cnt=" + QByteArray::number(reconnects) + ";wsr-nerr=" +
-            QByteArray::number(lastError) + ";s=-1;p=0"},
-        {"Upgrade", "websocket"}, {"Connection", "Upgrade"}, {"Origin", "wss://" + host}, {"Sec-WebSocket-Version", "13"},
+    // TikTok 48.3.3's room socket handshake, in its wire order. x-tt-abtest and x-tt-ext-info repeat TNC's
+    // A/B-test list and config etag; the logged-in app also sends X-Tt-Token, its passport token, which a
+    // cookie-only session has none of.
+    HeaderList headers{{"Connection", "Upgrade"}, {"Pragma", "no-cache"}, {"Cache-Control", "no-cache"}, {"x-support-ack", "1"}};
+    if (!abtest.isEmpty()) headers.push_back({"x-tt-abtest", abtest});
+    if (!etag.isEmpty()) headers.push_back({"x-tt-ext-info", "etag=" + etag + ";net_type=2;version=" + ttnetVersion});
+    headers += HeaderList{{"fallback_timeout_mills", "1000"}, {"sdk-version", sdkVersion}, {"x-bd-kmsv", "0"},
+        {"x-tt-request-tag", "wsr-cnt=" + QByteArray::number(reconnects) + ";wsr-nerr=" + QByteArray::number(lastError) + ";s=-1;p=0"},
+        {"Upgrade", "websocket"}, {"Origin", QByteArray("wss://") + SocketHost}, {"Sec-WebSocket-Version", "13"},
         {"rpc-persist-pyxis-policy-v-tnc", "1"}, {"X-SS-DP", "1233"}};
     if (!traceId.isEmpty()) headers.push_back({"x-tt-trace-id", traceId});
     if (!cookie.isEmpty()) headers.push_back({"Cookie", cookie});
-    headers += HeaderList{{"User-Agent", userAgent}, {"Accept-Encoding", "gzip, deflate, br"}, {"x-tt-pba-encode", "41C0"}};
+    headers += HeaderList{{"User-Agent", userAgent}, {"Accept-Encoding", "gzip, deflate, br"}, {"x-tt-pba-encode", "4040"}};
     if (!cylons.isEmpty()) headers.push_back({"X-Cylons", cylons});
     return headers;
 }
@@ -865,7 +909,7 @@ StatusValues StatusTelemetry::Values(int reportMode, quint64 roomId, quint64 str
     return values;
 }
 
-Downlink DecodeDownlink(const QByteArray& data)
+Downlink DecodeDownlink(const QByteArray& data, const TikTokZstdDictionary* dictionary)
 {
     Downlink result;
     QList<Field> frame;
@@ -892,8 +936,12 @@ Downlink DecodeDownlink(const QByteArray& data)
         bool ok = false;
         body = Gunzip(body, &ok);
         if (!ok) { result.valid = false; return result; }
+    } else if (compress == "zstd_dict" && dictionary) {
+        bool ok = false;
+        body = dictionary->Decompress(body, PacketLimit, &ok);
+        if (!ok) { result.valid = false; return result; }
     } else if (!compress.isEmpty() && compress != "none") {
-        return result;   // zstd_dict needs the app's dictionary; this client asks for gzip
+        return result;
     }
     QList<Field> response;
     if (!Fields(body, response)) return result;

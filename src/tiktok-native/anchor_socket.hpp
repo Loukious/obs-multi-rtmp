@@ -5,6 +5,7 @@
 
 #include "live_client.hpp"
 #include "mobile_profile.hpp"
+#include "zstd_dict.hpp"
 
 #include <QByteArray>
 #include <QHash>
@@ -15,6 +16,7 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 
 // TikTok 48.3.3's LIVE room socket for an Android anchor (LiveHostNetwork.registerWsChannel, the room
 // message client and LiveHostWsManager), checked against the app's frames on a real LIVE. It carries the
@@ -33,6 +35,7 @@ inline constexpr char SocketHost[] = "webcast-ws.tiktokv.com";
 inline constexpr char SocketPath[] = "/webcast/im/ws_proxy/";
 
 QString AccessKey(const QString& deviceId);
+quint64 AckSeqId(quint64 logid);
 TikTokParams JavaHashMapOrder(const TikTokParams& fields);
 QByteArray AndroidQuery(const TikTokParams& params);
 // The socket's query in the app's order: one HashMap of common parameters (with cdid and openudid, without
@@ -41,9 +44,10 @@ QByteArray AndroidQuery(const TikTokParams& params);
 TikTokParams SocketParams(const TikTokParams& common, const QString& roomId, const QString& sessionId,
     const QString& cdid, const QString& openudid, const QString& compress = QStringLiteral("gzip"),
     const QString& zstdDictVersion = {});
-// TTNet's handshake headers in order (Host first and Sec-WebSocket-Key/-Extensions last are added on send).
-HeaderList HandshakeHeaders(const QByteArray& host, const QByteArray& userAgent, const QByteArray& cookie,
-    const QByteArray& traceId, int reconnects, int lastError, const QByteArray& cylons);
+// The app's handshake headers in order (Host first, and Sec-WebSocket-Key/-Extensions/-Protocol last, are added on send).
+HeaderList HandshakeHeaders(const QByteArray& userAgent, const QByteArray& sdkVersion, const QByteArray& ttnetVersion,
+    const QByteArray& abtest, const QByteArray& etag, const QByteArray& cookie, const QByteArray& traceId, int reconnects,
+    int lastError, const QByteArray& cylons);
 
 QByteArray EncodeFrame(quint64 seqid, quint64 logid, quint32 service, quint32 method, const HeaderList& headers,
     const QByteArray& encoding, const QByteArray& type, const QByteArray& payload);
@@ -77,7 +81,7 @@ struct Downlink {
     bool needAck = false;
     bool valid = false;
 };
-Downlink DecodeDownlink(const QByteArray& frame);
+Downlink DecodeDownlink(const QByteArray& frame, const TikTokZstdDictionary* dictionary = nullptr);
 
 struct SignItem {
     QString id;
@@ -96,6 +100,8 @@ struct Hooks {
     std::function<int()> status;            // 2 living, 3 paused
     QUrl socketUrlOverride;                 // tests: a loopback ws:// URL
     std::function<qint64()> nowMs;          // tests: a fake clock
+    std::function<TikTokTncState()> tnc;    // tests: TNC's reply
+    std::function<std::shared_ptr<const TikTokZstdDictionary>()> dictionary;   // tests: the Gecko dictionary
 };
 
 // Runs until stop: connect, converse, reconnect with backoff; status keeps going over HTTP while down.

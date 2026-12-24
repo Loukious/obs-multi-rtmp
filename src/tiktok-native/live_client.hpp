@@ -3,6 +3,7 @@
 #pragma once
 #include <optional>
 #include "tiktok_studio_account.hpp"
+#include "domain_routing.hpp"
 #include "tiktok_studio_game_tags.hpp"
 #include "../tiktok-live-settings.h"
 #include <QJsonArray>
@@ -31,6 +32,12 @@ QVector<TikTokStudioGameTag> fetch_tiktok_game_tags(const QByteArray &cookie_jar
 QString update_tiktok_live_category(TikTokStudioAccountCredentials account, const QString &room_id,
     const QString &anchor_id, const QString &topic_id, const QString &game_id);
 QString ping_tiktok_live(TikTokStudioLive &live, int status);
+// TNC's reply for this account's Android client: its host maps, config etag and A/B-test list.
+struct TikTokTncState { QByteArray etag, abtest; TikTokDispatchMaps maps; };
+TikTokTncState tiktok_tnc_state(const TikTokStudioAccountCredentials &account);
+QString tiktok_tnc_host(const TikTokStudioAccountCredentials &account, const QString &host);
+QJsonObject tiktok_gecko_check(TikTokStudioAccountCredentials &account, const QByteArray &body, QString *error);
+QByteArray tiktok_cdn_download(const TikTokStudioAccountCredentials &account, const QString &url, QString *error);
 // The Android app's HTTP fallback for room-socket messages (the anchor status) while the socket is down.
 QString send_tiktok_room_uplink(TikTokStudioLive &live, qint64 seq_id, quint32 service, const QByteArray &payload,
     const QString &msg_id, qint64 request_time_ms);

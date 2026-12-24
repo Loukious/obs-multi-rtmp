@@ -19,7 +19,9 @@
 #include <QTemporaryDir>
 #include "live_client.hpp"
 #include "anchor_socket.hpp"
+#include "zstd_dict.hpp"
 #include <zlib.h>
+#include <zstd.h>
 #include "live_chat.hpp"
 #include "mobile_profile.hpp"
 #include "mobile_device.hpp"
@@ -2126,6 +2128,7 @@ public:
     }
     QByteArray Handshake() { std::lock_guard lock(mutex_); return handshake_; }
     QList<QByteArray> Messages() { std::lock_guard lock(mutex_); return messages_; }
+    int Pings() { std::lock_guard lock(mutex_); return pings_; }
     int port = 0;
 private:
     bool Readable(Socket socket, long usec)
@@ -2164,7 +2167,8 @@ private:
         for (const auto& line : request.split('\n'))
             if (line.toLower().startsWith("sec-websocket-key:")) key = line.mid(line.indexOf(':') + 1).trimmed();
         const auto accept = QCryptographicHash::hash(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", QCryptographicHash::Sha1).toBase64();
-        const QByteArray response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        const QByteArray response = "HTTP/1.1 101 Switching Protocols\r\nHandshake-Msg: OK\r\nHandshake-Options: ping-interval=23\r\n"
+            "Handshake-Status: 0\r\nSec-Websocket-Protocol: pbbp2\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
             "Sec-WebSocket-Accept: " + accept + "\r\nSec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n\r\n";
         send(client, response.constData(), int(response.size()), 0);
         for (const auto& message : downlink_) SendFrame(client, message);
@@ -2199,6 +2203,7 @@ private:
                 QByteArray payload = input.mid(offset + 4, size);
                 for (qsizetype i = 0; i < payload.size(); ++i) payload[i] = char(payload[i] ^ mask[i % 4]);
                 input.remove(0, offset + 4 + size);
+                if ((first & 0x0f) == 9) { std::lock_guard lock(mutex_); ++pings_; }
                 if ((first & 0x0f) != 2) continue;
                 bool ok = true;
                 if (first & 0x40) payload = inflateMessage(payload, &ok);
@@ -2216,6 +2221,7 @@ private:
     std::mutex mutex_;
     QByteArray handshake_;
     QList<QByteArray> messages_;
+    int pings_ = 0;
 };
 
 struct Parsed { quint64 seqid = 0, logid = 0, service = 0; QList<QPair<QByteArray, QByteArray>> headers; QByteArray type, payload; };
@@ -2280,14 +2286,22 @@ void AnchorSocketFixtures()
         std::any_of(gzipParams.begin(), gzipParams.end(), [](const auto& e) { return e.first == "compress" && e.second == "gzip"; }),
         "The room socket asks for gzip, as the app does before its zstd dictionary downloads");
 
-    const auto headers = HandshakeHeaders(SocketHost, "ua", "sessionid=x", "t", 1, -7, "C");
+    const auto headers = HandshakeHeaders("ua", "4740", "4.2.243.68-tiktok", "12345678,23456789", "e", "sessionid=x", "t", 1, -7, "C");
     QStringList names;
-    for (const auto& header : headers) names << QString::fromLatin1(header.first);
-    Check(names == QStringList{"x-support-ack", "passport-sdk-version", "sdk-version", "x-accept-ack", "x-bd-kmsv",
-        "x-tt-request-tag", "Upgrade", "Connection", "Origin", "Sec-WebSocket-Version", "rpc-persist-pyxis-policy-v-tnc",
-        "X-SS-DP", "x-tt-trace-id", "Cookie", "User-Agent", "Accept-Encoding", "x-tt-pba-encode", "X-Cylons"} &&
-        headers.at(5).second == "wsr-cnt=1;wsr-nerr=-7;s=-1;p=0" && headers.at(8).second == "wss://webcast-ws.tiktokv.com",
-        "The room socket handshake headers follow TTNet's order");
+    QHash<QByteArray, QByteArray> values;
+    for (const auto& header : headers) { names << QString::fromLatin1(header.first); values.insert(header.first, header.second); }
+    Check(names == QStringList{"Connection", "Pragma", "Cache-Control", "x-support-ack", "x-tt-abtest", "x-tt-ext-info",
+        "fallback_timeout_mills", "sdk-version", "x-bd-kmsv", "x-tt-request-tag", "Upgrade", "Origin", "Sec-WebSocket-Version",
+        "rpc-persist-pyxis-policy-v-tnc", "X-SS-DP", "x-tt-trace-id", "Cookie", "User-Agent", "Accept-Encoding", "x-tt-pba-encode",
+        "X-Cylons"} && values["x-tt-request-tag"] == "wsr-cnt=1;wsr-nerr=-7;s=-1;p=0" &&
+        values["Origin"] == "wss://webcast-ws.tiktokv.com" && values["sdk-version"] == "4740" && values["x-tt-pba-encode"] == "4040" &&
+        values["x-tt-ext-info"] == "etag=e;net_type=2;version=4.2.243.68-tiktok" && values["fallback_timeout_mills"] == "1000",
+        "The room socket handshake headers follow the app's wire order");
+    Check(HandshakeHeaders("ua", "4740", "v", "", "", "", "", 0, 0, "").size() == 16, "TNC headers are left out without a TNC reply");
+    const auto firstNative = AckSeqId(quint64(1) << 63);
+    const auto secondNative = AckSeqId(~quint64(0));
+    Check(AckSeqId(555) == 555 && secondNative == firstNative + 1 && firstNative < (1u << 31),
+        "Acks of logids above 2^63 take TTNet's own counter");
 
     const quint64 room = 7400000000000000001ull;
     Check(HeartbeatPayload(room, 1).size() == 12 &&
@@ -2352,6 +2366,8 @@ void AnchorSocketFixtures()
     };
     hooks.uplink = [&](qint64 seq, const QByteArray&, const QString&, qint64) { std::lock_guard lock(signMutex); uplinks.push_back(seq); };
     hooks.socketUrlOverride = QUrl(QStringLiteral("ws://127.0.0.1:%1/webcast/im/ws_proxy/").arg(server.port));
+    hooks.tnc = [] { TikTokTncState state; state.etag = "E"; state.abtest = "12345678"; return state; };
+    hooks.dictionary = [] { return std::shared_ptr<const TikTokZstdDictionary>(); };
     std::thread runner([&] { tiktok_anchor::RunTikTokAnchorSocket(live, stop, hooks); });
     std::this_thread::sleep_for(std::chrono::milliseconds(720));   // ~72 s of socket time
     stop = true;
@@ -2360,14 +2376,17 @@ void AnchorSocketFixtures()
     QStringList sentNames;
     for (const auto& line : handshake.split('\n').mid(1)) if (line.contains(':')) sentNames << QString::fromLatin1(line.left(line.indexOf(':')));
     QStringList expectedNames{"Host"};
-    for (const auto& header : HandshakeHeaders(SocketHost, "ua", "", "", 0, 0, "C")) expectedNames << QString::fromLatin1(header.first);
-    expectedNames << "Sec-WebSocket-Key" << "Sec-WebSocket-Extensions";
+    for (const auto& header : HandshakeHeaders("ua", "4740", "v", "12345678", "E", "", "", 0, 0, "C")) expectedNames << QString::fromLatin1(header.first);
+    expectedNames << "Sec-WebSocket-Key" << "Sec-WebSocket-Extensions" << "Sec-WebSocket-Protocol";
     expectedNames.removeAll("Cookie"); expectedNames.removeAll("x-tt-trace-id");
     sentNames.removeAll("Cookie"); sentNames.removeAll("x-tt-trace-id");
     Check(sentNames == expectedNames && handshake.contains("X-Cylons: Chandshake") &&
         handshake.contains("x-tt-request-tag: wsr-cnt=0;wsr-nerr=0;s=-1;p=0") &&
         handshake.contains("Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits") &&
-        handshake.contains("identity=anchor"), "The room socket handshake has the app's header order and signature");
+        handshake.contains("identity=anchor") && handshake.contains("Sec-WebSocket-Protocol: pbbp2") &&
+        handshake.contains("x-tt-abtest: 12345678") && handshake.contains("x-tt-ext-info: etag=E;net_type=2;version=") &&
+        handshake.contains("compress=gzip"), "The room socket handshake has the app's header order and signature");
+    Check(server.Pings() >= 2 && server.Pings() <= 4, "The room socket pings at the server's Handshake-Options interval");
     const auto messages = server.Messages();
     QList<anchor_fixture::Parsed> frames;
     for (const auto& message : messages) frames.push_back(anchor_fixture::Parse(message));
@@ -2392,6 +2411,8 @@ void AnchorSocketFixtures()
         }
     }
     Check(cylonsLast && acked, "Every room socket frame carries X-Cylons last, and room messages are acked");
+    for (const auto& frame : frames)
+        if (frame.type == "ack") Check(frame.headers[1].second.toInt() < 50, "Ack client_handle_ms is the local handling time");
     Check(heartbeats >= 5 && heartbeats <= 7 && statuses == 2, "Heartbeats follow the server's 15 s interval; status every 30 s");
     {
         std::lock_guard lock(signMutex);
@@ -2427,7 +2448,83 @@ void AnchorSocketFixtures()
         Check(downPayloads && downUplinks.size() >= 2 && downUplinks[0] == 1 && downUplinks[1] == 2,
             "Status goes to /webcast/room/uplink/ while the room socket is down");
     }
-    std::cout << "PASS: Android LIVE room socket handshake, frames, acks, batched signing and HTTP fallback\n";
+    // The Gecko check body and the dictionary package, then a session decoding a zstd_dict message.
+    {
+        const QJsonObject profile{{"aid", "1233"}, {"fingerprint", QJsonObject{{"model", "Pixel 8"}, {"os_version", "16"}, {"region", "us"}}}};
+        const QByteArray key = tiktok_zstd::AccessKey, channel = tiktok_zstd::Channel;
+        Check(tiktok_zstd::CheckBody(profile, "7100000000000000009", "48.3.3", 0) ==
+            "{\"common\":{\"aid\":1233,\"app_name\":\"TikTok\",\"app_version\":\"48.3.3\",\"device_id\":\"7100000000000000009\","
+            "\"device_model\":\"Pixel 8\",\"device_platform\":\"android\",\"os\":0,\"os_version\":\"16\",\"region\":\"US\","
+            "\"sdk_version\":\"1.0.0\"},\"custom\":{\"" + key + "\":{\"business_version\":\"48.3.3\",\"live_resource_opt\":5,"
+            "\"enable_deployment_bytecode\":1}},\"deployments\":{\"" + key + "\":{\"group_name\":[],\"target_channels\":[{\"c\":\"" +
+            channel + "\"}]}},\"local\":{},\"req_meta\":{\"req_type\":1,\"sync_task_id\":0}}" &&
+            tiktok_zstd::CheckBody(profile, "1", "48.3.3", 475584401).contains(",\"local\":{\"" + key + "\":{\"" + channel + "\":{\"l_v\":475584401}}}"),
+            "The Gecko check body matches the app's");
+        QByteArray model;
+        for (int i = 0; i < 400; ++i) model += "{\"common\":{\"room\":\"message " + QByteArray::number(i % 9) + "\"}} ";
+        const auto md5 = [](const QByteArray& data) { return QCryptographicHash::hash(data, QCryptographicHash::Md5).toHex(); };
+        const QByteArray conf = "{\"zstd_dict_version\":250330,\"zstd_dict_md5\":\"" + md5(model) + "\"}";
+        // A stored zip, like Gecko's.
+        QByteArray zip, central;
+        const auto le = [](QByteArray& out, quint32 value, int bytes) { for (int i = 0; i < bytes; ++i) out.append(char(value >> (8 * i))); };
+        int count = 0;
+        for (const auto& [name, data] : QList<QPair<QByteArray, QByteArray>>{{channel + "/zstd_dict_model.zstd", model},
+                 {channel + "/zstd_dict_model_conf.json", conf}}) {
+            const quint32 offset = quint32(zip.size()), crc = quint32(crc32(0, reinterpret_cast<const Bytef*>(data.data()), uInt(data.size())));
+            le(zip, 0x04034b50, 4); le(zip, 10, 2); le(zip, 0, 2); le(zip, 0, 2); le(zip, 0, 4); le(zip, crc, 4);
+            le(zip, quint32(data.size()), 4); le(zip, quint32(data.size()), 4); le(zip, quint32(name.size()), 2); le(zip, 0, 2);
+            zip += name + data;
+            le(central, 0x02014b50, 4); le(central, 20, 2); le(central, 10, 2); le(central, 0, 2); le(central, 0, 2); le(central, 0, 4);
+            le(central, crc, 4); le(central, quint32(data.size()), 4); le(central, quint32(data.size()), 4); le(central, quint32(name.size()), 2);
+            le(central, 0, 2); le(central, 0, 2); le(central, 0, 2); le(central, 0, 2); le(central, 0, 4); le(central, offset, 4);
+            central += name; ++count;
+        }
+        const quint32 centralOffset = quint32(zip.size());
+        zip += central;
+        le(zip, 0x06054b50, 4); le(zip, 0, 2); le(zip, 0, 2); le(zip, quint32(count), 2); le(zip, quint32(count), 2);
+        le(zip, quint32(central.size()), 4); le(zip, centralOffset, 4); le(zip, 0, 2);
+        QByteArray packed(qsizetype(ZSTD_compressBound(size_t(zip.size()))), '\0');
+        packed.resize(qsizetype(ZSTD_compress(packed.data(), size_t(packed.size()), zip.constData(), size_t(zip.size()), 3)));
+        const QJsonObject reply{{"status", 0}, {"data", QJsonObject{{"packages", QJsonArray{QJsonObject{{"access_key", QString(key)},
+            {"channel", QString(channel)}, {"package_version", 475584401}, {"is_zstd", 1}, {"content", QJsonObject{{"package", QJsonObject{
+            {"obj_path", "/obj/x/y_zstd"}, {"domains", QJsonArray{"cdn.example"}}, {"md5", QString(md5(packed))},
+            {"decompress_md5", QString(md5(zip))}}}}}}}}}}};
+        QString error;
+        const auto package = tiktok_zstd::PackageFromReply(reply, &error);
+        QByteArray found, foundMd5; QString version;
+        Check(package && package->urls == QStringList{"https://cdn.example/obj/x/y_zstd"} && package->version == 475584401 &&
+            tiktok_zstd::Unpack(*package, packed, &found, &version, &foundMd5) && found == model && version == "250330" &&
+            !tiktok_zstd::Unpack(*package, packed + "x", &found, &version, &foundMd5) &&
+            !tiktok_zstd::PackageFromReply(QJsonObject{{"status", 0}, {"data", QJsonObject{}}}, &error),
+            "Gecko dictionary packages are verified and unpacked");
+        auto dictionary = std::make_shared<const TikTokZstdDictionary>("250330", model, 475584401);
+        QByteArray zstdResponse(512, '\0');
+        ZSTD_CCtx* context = ZSTD_createCCtx();
+        zstdResponse.resize(qsizetype(ZSTD_compress_usingDict(context, zstdResponse.data(), size_t(zstdResponse.size()),
+            plainResponse.constData(), size_t(plainResponse.size()), model.constData(), size_t(model.size()), 3)));
+        ZSTD_freeCCtx(context);
+        const auto decoded = DecodeDownlink(EncodeFrame(6, 556, 8888, 8, {{"compress_type", "zstd_dict"}}, "pb", "msg", zstdResponse),
+            dictionary.get());
+        Check(decoded.valid && decoded.internalExt == "ext" && decoded.needAck, "zstd_dict room messages decode with the dictionary");
+        anchor_fixture::Server zstdServer({EncodeFrame(6, 556, 8888, 8, {{"compress_type", "zstd_dict"}}, "pb", "msg", zstdResponse)});
+        std::atomic_bool stopZstd{false};
+        tiktok_anchor::Hooks zstdHooks = hooks;
+        zstdHooks.dictionary = [dictionary] { return dictionary; };
+        zstdHooks.socketUrlOverride = QUrl(QStringLiteral("ws://127.0.0.1:%1/webcast/im/ws_proxy/").arg(zstdServer.port));
+        std::thread zstdRunner([&] { tiktok_anchor::RunTikTokAnchorSocket(live, stopZstd, zstdHooks); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        stopZstd = true;
+        zstdRunner.join();
+        const auto zstdHandshake = zstdServer.Handshake();
+        bool zstdAcked = false;
+        for (const auto& message : zstdServer.Messages()) {
+            const auto frame = anchor_fixture::Parse(message);
+            zstdAcked |= frame.type == "ack" && frame.logid == 556 && frame.payload == "ext";
+        }
+        Check(zstdHandshake.contains("compress=zstd_dict") && zstdHandshake.contains("zstd_dict_version=250330") && zstdAcked,
+            "With the dictionary cached the socket asks for zstd_dict and decodes the room's messages");
+    }
+    std::cout << "PASS: Android LIVE room socket handshake, frames, acks, batched signing, HTTP fallback and zstd dictionary\n";
 }
 
 int main(int argc, char **argv)

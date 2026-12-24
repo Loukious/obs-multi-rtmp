@@ -65,6 +65,14 @@ inline void tiktok_set_sdk_session_directory(const QString &directory)
 	s.loaded = false;
 }
 
+// The plugin's config directory (empty until OBS loads the module).
+inline QString tiktok_sdk_session_directory()
+{
+	auto &s = tiktok_sdk_session_detail::state();
+	QMutexLocker lock(&s.mutex);
+	return s.directory;
+}
+
 // {seed, seed_status, token, report_value, device_state, saved_at} or empty.
 inline QJsonObject tiktok_saved_sdk_session(const QString &device_id)
 {
