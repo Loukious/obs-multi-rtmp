@@ -40,7 +40,8 @@ namespace {
 using Params = QList<QPair<QString, QString>>;
 using Headers = QList<QPair<QByteArray, QByteArray>>;
 constexpr qsizetype http_response_limit = 16 * 1024 * 1024;
-constexpr auto minimum_studio_version = "1.40.2";
+// The release whose security SDK the signing API reproduces.
+constexpr auto minimum_studio_version = "1.42.4";
 struct HttpResult {
 	long status = 0;
 	QByteArray body;
@@ -765,6 +766,7 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	}
 	input.aid = account.mobile ? "1233" : "8311";
 	input.install_id = account.install_id;
+	if (!account.mobile) input.app_version = normalized_version(account.live_studio_version);
 	input.url = QString::fromUtf8(request_url(url, query));
 	input.body = body;
 	if (account.mobile) {

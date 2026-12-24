@@ -11,6 +11,7 @@
 #include "rapidapi_quota.hpp"
 #include "api_error.hpp"
 
+#include <atomic>
 #include <curl/curl.h>
 
 #include <QDateTime>
@@ -146,6 +147,12 @@ TikTokRequestSignatureHeaders RapidApiRequestSigner::fetch(const HostedSigningSe
 		{QStringLiteral("params"), input.mobile ? QStringLiteral("") : QString::fromUtf8(input.encoded_query)},
 		{QStringLiteral("stub"), QString::fromLatin1(input.body_stub)},
 	};
+	if (!input.mobile) {
+		// LIVE Studio's security SDK numbers the requests it signs from 1 at each start.
+		static std::atomic<quint32> request_count{0};
+		payload.insert("request_count", static_cast<qint64>(++request_count));
+		if (!input.app_version.isEmpty()) payload.insert("app_version", input.app_version);
+	}
 	if (input.mobile) {
 		payload.insert("implementation", input.mobile_implementation);
 		if (!input.sdk_context.isEmpty()) payload.insert("sdk_context", input.sdk_context);

@@ -39,7 +39,7 @@ struct TikTokStudioAccountCredentials {
 	QString signer_api_key_header;
 	QString device_id;
 	QString install_id;
-	QString live_studio_version = QStringLiteral("1.40.2");
+	QString live_studio_version = QStringLiteral("1.42.4");
 	QString username;
 	QString user_id;
 	QByteArray cookie_jar;

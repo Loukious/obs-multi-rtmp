@@ -254,7 +254,7 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
     account.device_profile = QJsonDocument::fromJson(QByteArray::fromStdString(profile.dump())).object();
     account.device_id = account.device_profile.value("device_id").toString();
     account.install_id = account.device_profile.value("install_id").toString();
-    account.live_studio_version = account.device_profile.value("live_studio_version").toString("1.40.2");
+    account.live_studio_version = account.device_profile.value("live_studio_version").toString("1.42.4");
     QString cookieError;
     account.cookie_jar = read_tiktok_cookie_file(QString::fromStdString(config.cookieFilePath), &cookieError);
     if (!cookieError.isEmpty()) { s.Fail(cookieError); return false; }
@@ -342,7 +342,7 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
         s.chatAccount.device_profile = QJsonDocument::fromJson(QByteArray::fromStdString(pc.dump())).object();
         s.chatAccount.device_id = s.chatAccount.device_profile.value("device_id").toString();
         s.chatAccount.install_id = s.chatAccount.device_profile.value("install_id").toString();
-        s.chatAccount.live_studio_version = s.chatAccount.device_profile.value("live_studio_version").toString("1.40.2");
+        s.chatAccount.live_studio_version = s.chatAccount.device_profile.value("live_studio_version").toString("1.42.4");
         s.chatAccount.live_webcast_host.clear();
     }
     for (const auto &feed : s.feeds) {

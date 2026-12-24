@@ -21,6 +21,8 @@ struct TikTokRequestSignatureInput {
 	qint64 timestamp_seconds = 0;
 	QString aid = QStringLiteral("8311");
 	QString device_id;
+	// Desktop: the SDK signs with the installed release, whatever the query says.
+	QString app_version;
 	QByteArray encoded_query;
 	QByteArray body_stub;
 };

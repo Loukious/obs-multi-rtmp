@@ -240,7 +240,7 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
         if (path == "/service/settings/v3/" || path == "/get_domains/v4/") {
             Check(!QUrlQuery(url).hasQueryItem("webcast_sdk_version"), "Client discovery excludes the LIVE SDK version");
             return {200, path == "/get_domains/v4/" ? "{}" :
-                R"({"data":{"settings":{"live_studio_upgrade_windows":{"enable":true,"version":"1.40.2"}}}})"};
+                R"({"data":{"settings":{"live_studio_upgrade_windows":{"enable":true,"version":"1.42.4"}}}})"};
         }
         if (path == "/signatures") {
             const auto request = QJsonDocument::fromJson(body).object();
@@ -296,7 +296,7 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
             return {200, "mssdk-response"};
         }
         Check(url.host().endsWith("tiktokv.com"), "requests only target expected TikTok region");
-        Check(QUrlQuery(url).allQueryItemValues("webcast_sdk_version") == QStringList{mobile ? "4730" : "1402"},
+        Check(QUrlQuery(url).allQueryItemValues("webcast_sdk_version") == QStringList{mobile ? "4730" : "1424"},
             "Region discovery and every signed LIVE lifecycle request use the selected client's SDK version");
         if (path == "/webcast/game/basic/region_check/") return {200, R"({"status_code":0,"data":{"priority_region":"gb"}})"};
         if (path == "/webcast/room/create/") {
@@ -374,7 +374,7 @@ void GameCatalogueFixtures()
             return TikTokHttpFixtureResponse{200, R"({"data":{"ttnet_dispatch_actions":[{"param":{"strategy_info":{"webcast-normal.tiktokv.com":"webcast16-normal-c-alisg.tiktokv.com"}}}]}})"};
         ++calls;
         Check(method == "GET" && url.path() == "/webcast/room/hashtag/list/" && body.isEmpty() &&
-            url.query() == "webcast_sdk_version=1402",
+            url.query() == "webcast_sdk_version=1424",
             "Game catalogue uses unsigned Studio GET with its LIVE SDK version");
         if (!fail) Check(url.host() == (calls == 1 ? "webcast16-normal-c-alisg.tiktokv.com" : "webcast16-normal-no1a.tiktokv.eu"),
             "Game catalogue uses the dispatched host before the regional fallback");
@@ -502,14 +502,14 @@ void StudioVersionFixtures()
         ++calls;
         Check(method == "GET" && url.host() == "webcast.tiktokv.com" && url.path() == "/service/settings/v3/", "Studio versions are discovered from TikTok's update API");
         Check(QUrlQuery(url).queryItemValue("from_aid") == "8311", "Version discovery uses the Studio application ID");
-        return TikTokHttpFixtureResponse{200, R"({"data":{"settings":{"live_studio_upgrade_windows":{"enable":true,"version":"1.40.2"}}}})"};
+        return TikTokHttpFixtureResponse{200, R"({"data":{"settings":{"live_studio_upgrade_windows":{"enable":true,"version":"1.42.4"}}}})"};
     };
     TikTokStudioAccountCredentials account; account.live_studio_version = "1.27.0";
     refresh_tiktok_studio_version(account);
-    Check(account.live_studio_version == "1.40.2", "Old saved Studio profiles are upgraded without replacing device IDs");
-    account.live_studio_version = "1.40.3";
+    Check(account.live_studio_version == "1.42.4", "Old saved Studio profiles are upgraded without replacing device IDs");
+    account.live_studio_version = "1.42.5";
     refresh_tiktok_studio_version(account);
-    Check(calls == 1 && account.live_studio_version == "1.40.3", "Version discovery is cached and preserves a newer saved API version");
+    Check(calls == 1 && account.live_studio_version == "1.42.5", "Version discovery is cached and preserves a newer saved API version");
 }
 
 void ClientVersionsFixtures()
@@ -916,7 +916,7 @@ void AccountFixtures()
                 "Mobile Passport uses the saved Android identity without the Webcast field");
             else Check(query.queryItemValue("device_id") == "0" && query.queryItemValue("install_id") == "0" &&
                 !query.hasQueryItem("sign") && !query.hasQueryItem("priority_region") &&
-                query.allQueryItemValues("webcast_sdk_version") == QStringList{"1402"},
+                query.allQueryItemValues("webcast_sdk_version") == QStringList{"1424"},
                 "Desktop account lookup sends LIVE Studio's common parameters without registering a device");
             return TikTokHttpFixtureResponse{200, reject ? QByteArray(R"({"data":{"error_code":7,"username":"wrong"}})")
                 : QByteArray(R"({"data":{"screen_name":"cookie_account"}})")};
@@ -994,7 +994,7 @@ void DualFixtures()
         {"multi_stream_url", QJsonObject{{"rtmp_push_url", "rtmp://fixture/live/landscape"}}}};
     tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) -> TikTokHttpFixtureResponse {
         const auto path = url.path();
-        if (path == "/service/settings/v3/") return {200, R"({"data":{"settings":{"live_studio_upgrade_windows":{"enable":true,"version":"1.40.2"}}}})"};
+        if (path == "/service/settings/v3/") return {200, R"({"data":{"settings":{"live_studio_upgrade_windows":{"enable":true,"version":"1.42.4"}}}})"};
         if (path == "/get_domains/v4/") return {200, "{}"};
         if (path == "/webcast/game/basic/region_check/") return {200, R"({"status_code":0,"data":{"priority_region":"gb"}})"};
         if (path == "/signatures") return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a","x-gorgon":"g"})"};
@@ -1131,7 +1131,7 @@ void RoutingAndErrorFixtures()
                 ++dispatches; const QUrlQuery query(url);
                 Check(query.queryItemValue("aid") == (mobile ? "1233" : "8311") && query.queryItemValue("device_platform") == (mobile ? "android" : "win"), "TNC gets client-specific app and platform");
                 if (mobile) Check(query.queryItemValue("iid") == "992" && query.queryItemValue("version_code") == "480204", "Android dispatch gets its own install identity and version");
-                else Check(query.queryItemValue("tnc_src") == "6" && query.queryItemValue("version_code") == "1.40.2", "Desktop dispatch gets LIVE Studio version");
+                else Check(query.queryItemValue("tnc_src") == "6" && query.queryItemValue("version_code") == "1.42.4", "Desktop dispatch gets LIVE Studio version");
                 return {200, Json(payload)};
             }
             if (url.path() == "/signatures") {
@@ -1417,9 +1417,15 @@ void StudioWireFixtures()
         ".tiktok.com\tTRUE\t/\tTRUE\t0\tstore-country-code-src\tuid\n";
     live.room_id = "9001"; live.stream_id = "9002";
     QStringList signedQueries;
+    qint64 lastCount = 0;
     tiktok_http_fixture = [&](const QByteArray&, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) -> TikTokHttpFixtureResponse {
         Check(url.path() == "/signatures", "Only the signer uses the fixture transport");
-        signedQueries.append(QJsonDocument::fromJson(body).object().value("params").toString());
+        const auto request = QJsonDocument::fromJson(body).object();
+        signedQueries.append(request.value("params").toString());
+        const auto count = request.value("request_count").toInteger();
+        Check(request.value("app_version") == "1.42.4" && count > 0 && (!lastCount || count == lastCount + 1),
+            "Desktop signatures use the app version and count this run's requests");
+        lastCount = count;
         return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a"})"};
     };
     tiktok_http_loopback_port = server.port;
@@ -1472,7 +1478,7 @@ void DesktopRegistrationFixtures()
         QStringList paths;
         QString pcUuid, pcSerial;
         tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders& headers, const QByteArray& body) -> TikTokHttpFixtureResponse {
-            if (url.path() == "/service/settings/v3/") return {200, R"({"data":{"settings":{"live_studio_upgrade_windows":{"enable":true,"version":"1.40.2"}}}})"};
+            if (url.path() == "/service/settings/v3/") return {200, R"({"data":{"settings":{"live_studio_upgrade_windows":{"enable":true,"version":"1.42.4"}}}})"};
             if (url.path() == "/get_domains/v4/") return {200, "{}"};
             Check(method == "POST" && url.host() == "log.tiktokv.com", "Desktop registration posts to the log host");
             paths.append(url.path());
@@ -1741,7 +1747,7 @@ void LiveStatsFixture()
     account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n";
     bool wrongRoom = false;
     int reads = 0;
-    QString expectedSdk = "1402";
+    QString expectedSdk = "1424";
     tiktok_http_fixture = [&](const QByteArray& method, const QUrl& url, const TikTokHttpHeaders& headers,
         const QByteArray& body) -> TikTokHttpFixtureResponse {
         if (url.path() == "/signatures")
