@@ -19,6 +19,8 @@
 #include "qr_login.hpp"
 #include "tiktok_studio_qr.hpp"
 #include <curl/curl.h>
+#include <brotli/decode.h>
+#include <zlib.h>
 #include <QCryptographicHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -50,7 +52,66 @@ struct HttpResult {
 	QString error;
 	CURLcode curl_code = CURLE_OK;
 	bool overflow = false;
+	QByteArray content_encoding;
 };
+
+size_t record_content_encoding(char *data, size_t size, size_t count, void *user_data)
+{
+	const QByteArray line(data, static_cast<qsizetype>(size * count));
+	if (line.toLower().startsWith("content-encoding:"))
+		static_cast<HttpResult *>(user_data)->content_encoding = line.mid(17).trimmed().toLower();
+	return size * count;
+}
+
+// A response body in the content encoding the server named: gzip and deflate through zlib, br through
+// the vendored Brotli decoder. Empty with *ok false when it cannot be decoded within the response limit.
+QByteArray decode_content(const QByteArray &body, const QByteArray &encoding, bool *ok)
+{
+	*ok = true;
+	if (encoding.isEmpty() || encoding == "identity" || body.isEmpty())
+		return body;
+	QByteArray out;
+	if (encoding == "br") {
+		BrotliDecoderState *state = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+		if (!state) { *ok = false; return {}; }
+		size_t available_in = static_cast<size_t>(body.size());
+		const auto *next_in = reinterpret_cast<const uint8_t *>(body.constData());
+		BrotliDecoderResult result = BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT;
+		while (result == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) {
+			uint8_t chunk[16384];
+			size_t available_out = sizeof(chunk);
+			uint8_t *next_out = chunk;
+			result = BrotliDecoderDecompressStream(state, &available_in, &next_in, &available_out, &next_out, nullptr);
+			out.append(reinterpret_cast<const char *>(chunk), static_cast<qsizetype>(sizeof(chunk) - available_out));
+			if (out.size() > http_response_limit) { result = BROTLI_DECODER_RESULT_ERROR; break; }
+		}
+		BrotliDecoderDestroyInstance(state);
+		*ok = result == BROTLI_DECODER_RESULT_SUCCESS;
+		return *ok ? out : QByteArray();
+	}
+	if (encoding != "gzip" && encoding != "x-gzip" && encoding != "deflate") { *ok = false; return {}; }
+	// gzip: zlib's gzip wrapper; deflate: the zlib wrapper, or raw deflate as some servers send it.
+	for (const int window : encoding == "deflate" ? QList<int>{MAX_WBITS, -MAX_WBITS} : QList<int>{16 + MAX_WBITS}) {
+		z_stream stream{};
+		if (inflateInit2(&stream, window) != Z_OK) continue;
+		stream.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(body.constData()));
+		stream.avail_in = static_cast<uInt>(body.size());
+		out.clear();
+		int status = Z_OK;
+		while (status == Z_OK) {
+			char chunk[16384];
+			stream.next_out = reinterpret_cast<Bytef *>(chunk);
+			stream.avail_out = sizeof(chunk);
+			status = inflate(&stream, Z_NO_FLUSH);
+			out.append(chunk, static_cast<qsizetype>(sizeof(chunk) - stream.avail_out));
+			if (out.size() > http_response_limit) { status = Z_MEM_ERROR; break; }
+		}
+		inflateEnd(&stream);
+		if (status == Z_STREAM_END) return out;
+	}
+	*ok = false;
+	return {};
+}
 
 size_t append_response(char *data, size_t size, size_t count, void *user_data)
 {
@@ -153,6 +214,12 @@ public:
 		curl_easy_setopt(handle_, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
 		curl_easy_setopt(handle_, CURLOPT_TIMEOUT_MS, timeout_ms);
 		curl_easy_setopt(handle_, CURLOPT_ACCEPT_ENCODING, "");
+		// A request that accepts br (TikTok's Android app) is decoded here: this libcurl knows no Brotli.
+		const bool decode_here = std::any_of(headers.begin(), headers.end(), [](const auto &header) {
+			return header.first.compare("Accept-Encoding", Qt::CaseInsensitive) == 0 && header.second.contains("br"); });
+		curl_easy_setopt(handle_, CURLOPT_HTTP_CONTENT_DECODING, decode_here ? 0L : 1L);
+		curl_easy_setopt(handle_, CURLOPT_HEADERFUNCTION, record_content_encoding);
+		curl_easy_setopt(handle_, CURLOPT_HEADERDATA, &result);
 		curl_easy_setopt(handle_, CURLOPT_WRITEFUNCTION, append_response);
 		curl_easy_setopt(handle_, CURLOPT_WRITEDATA, &result);
 		curl_easy_setopt(handle_, CURLOPT_NOSIGNAL, 1L);
@@ -169,6 +236,14 @@ public:
 		if (code != CURLE_OK)
 			result.error = result.overflow ? QStringLiteral("TikTok returned an oversized response.")
 				: QString::fromLatin1(curl_easy_strerror(code));
+		if (code == CURLE_OK && decode_here) {
+			bool decoded = false;
+			result.body = decode_content(result.body, result.content_encoding, &decoded);
+			if (!decoded) {
+				result.curl_code = CURLE_BAD_CONTENT_ENCODING;
+				result.error = QStringLiteral("TikTok returned a response that could not be decoded.");
+			}
+		}
 		curl_easy_getinfo(handle_, CURLINFO_RESPONSE_CODE, &result.status);
 		curl_slist_free_all(header_list);
 		if (connect_to) {
@@ -758,7 +833,7 @@ Headers studio_headers(StudioRequest kind, const QByteArray &method, const QByte
 // What TikTok 48.2.4's network stack (TTNet) sends with a foreground app request, in its order, read
 // from the app's own request header lists. libcurl places the Cookie header itself. The app's PNS
 // region headers carry the phone's location and its token/ticket-guard headers need the app's own
-// login, so neither is sent. Accept-Encoding leaves out the app's "br": this libcurl cannot decode it.
+// login, so neither is sent. This libcurl cannot decode the app's "br"; CurlSession does that itself.
 Headers android_request_headers(const TikTokStudioAccountCredentials &account, const QByteArray &content_type,
 	const QByteArray &body_stub, const Headers &extra_headers, const TikTokRequestSignatureHeaders &signatures)
 {
@@ -783,7 +858,7 @@ Headers android_request_headers(const TikTokStudioAccountCredentials &account, c
 	headers += Headers{{"rpc-persist-pyxis-policy-v-tnc", "1"}, {"X-SS-DP", "1233"}};
 	if (const QByteArray trace = studio_trace_id(account.device_id, 1233); !trace.isEmpty())
 		headers.push_back({"x-tt-trace-id", trace});
-	headers += Headers{{"User-Agent", mobile_user_agent(account.device_profile)}, {"Accept-Encoding", "gzip, deflate"},
+	headers += Headers{{"User-Agent", mobile_user_agent(account.device_profile)}, {"Accept-Encoding", "gzip, deflate, br"},
 		{"X-Argus", signatures.x_argus}, {"X-Gorgon", signatures.x_gorgon}, {"X-Khronos", signatures.x_khronos},
 		{"X-Ladon", signatures.x_ladon},
 		{"Accept", ""}};   // no value: libcurl leaves out its own "Accept: */*"
@@ -1974,6 +2049,11 @@ bool report_tiktok_tns(TikTokStudioLive& live, const QJsonArray& details)
         QJsonDocument(payload).toJson(QJsonDocument::Compact), "application/json", {}, 5000);
     update_session_cookies(session, &account);
     return response.error.isEmpty() && webcast_error(response.object, "TikTok LIVE source report").isEmpty();
+}
+
+QByteArray tiktok_decode_http_content(const QByteArray &body, const QByteArray &encoding, bool *ok)
+{
+    return decode_content(body, encoding, ok);
 }
 
 QString end_tiktok_live(TikTokStudioLive &live)

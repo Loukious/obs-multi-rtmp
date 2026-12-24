@@ -32,6 +32,9 @@ QString update_tiktok_live_category(TikTokStudioAccountCredentials account, cons
     const QString &anchor_id, const QString &topic_id, const QString &game_id);
 QString ping_tiktok_live(TikTokStudioLive &live, int status);
 QString end_tiktok_live(TikTokStudioLive &live);
+// A response body in the content encoding the server named (gzip, deflate or br); *ok is false
+// when it cannot be decoded within the response limit.
+QByteArray tiktok_decode_http_content(const QByteArray &body, const QByteArray &encoding, bool *ok);
 struct TikTokLiveStats {
     std::optional<quint64> watching, views, comments, likes, shares, newFollowers;
 };

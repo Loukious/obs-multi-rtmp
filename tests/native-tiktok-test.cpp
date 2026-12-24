@@ -1523,8 +1523,25 @@ void AndroidWireFixtures()
                 .startsWith(QByteArray::fromHex("746305100000") + QByteArray(32, 'a')),
             "Android activation packs AppLog's query into Android Base64 tt_info");
     }
+    {
+        // CurlSession decodes Android responses itself: this libcurl knows no Brotli.
+        const QByteArray json = QByteArray("{\"status_code\":0,\"data\":{\"note\":\"") + QByteArray("tiktok live ").repeated(40) + "\"}}";
+        bool ok = false;
+        Check(tiktok_decode_http_content(QByteArray::fromHex("1b03021814a192836c2e555936986dc5f4201e5ee44504871cb09ec31605180ad704183ca8202d609891610a879b52f4b0e13bd259fd4a6efe23955d"), "br", &ok) == json && ok,
+            "A Brotli response body is decoded");
+        const QByteArray shortJson("{\"status_code\":0}");
+        bool gz = false, zl = false, raw = false, plain = false;
+        Check(tiktok_decode_http_content(QByteArray::fromHex("1f8b08000000000002ffab562a2e492c292d8e4fce4f4955b232a80500381c7d9411000000"), "gzip", &gz) == shortJson && gz &&
+            tiktok_decode_http_content(QByteArray::fromHex("789cab562a2e492c292d8e4fce4f4955b232a805003b2f0645"), "deflate", &zl) == shortJson && zl &&
+            tiktok_decode_http_content(QByteArray::fromHex("ab562a2e492c292d8e4fce4f4955b232a80500"), "deflate", &raw) == shortJson && raw &&
+            tiktok_decode_http_content(shortJson, {}, &plain) == shortJson && plain, "gzip, deflate and identity bodies are decoded");
+        tiktok_decode_http_content("not brotli", "br", &ok);
+        Check(!ok, "An undecodable body is reported, not passed on");
+    }
+    // Every reply is Brotli-encoded, as TikTok may send it to an app that accepts br.
     LoopbackServer server([](const QByteArray&) -> QByteArray {
-        return "Content-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"status_code\":0}"; });
+        const QByteArray body = QByteArray::fromHex("1b03021814a192836c2e555936986dc5f4201e5ee44504871cb09ec31605180ad704183ca8202d609891610a879b52f4b0e13bd259fd4a6efe23955d");
+        return "Content-Type: application/json\r\nContent-Encoding: br\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body; });
     TikTokStudioLive live;
     auto& account = live.account;
     account.mobile = true; account.rapidapi_key = "fixture"; account.region_checked = true;
@@ -1591,7 +1608,7 @@ void AndroidWireFixtures()
             headers.value("x-tt-request-tag") == "n=0;nr=011;bg=0;rs=112;s=-1;p=0" &&
             headers.value("rpc-persist-pyxis-policy-v-tnc") == "1" && headers.value("x-ss-dp") == "1233" &&
             headers.value("x-tt-store-region") == "tn" && headers.value("x-tt-store-region-src") == "uid" &&
-            headers.value("accept-encoding") == "gzip, deflate" && QRegularExpression("^[0-9]{13}$").match(
+            headers.value("accept-encoding") == "gzip, deflate, br" && QRegularExpression("^[0-9]{13}$").match(
                 QString::fromLatin1(headers.value("x-ss-req-ticket"))).hasMatch(), "Android requests carry TTNet's headers");
         const auto trace = QRegularExpression("^00-(([0-9a-f]{8}10[0-9a-f]{6})[0-9a-f]{16})-([0-9a-f]{16})-01$")
             .match(QString::fromLatin1(headers.value("x-tt-trace-id")));
