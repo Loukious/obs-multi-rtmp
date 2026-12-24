@@ -847,6 +847,11 @@ Headers studio_headers(StudioRequest kind, const QByteArray &method, const QByte
 	return headers;
 }
 
+// x-tt-pba-encode: the app's PNS privacy flags as 4 hex digits: logged in (bits 15-14), guest mode (13-12),
+// no consent (11-10), time in the background (9-7, 0 in the foreground), personalized-ads state (6-5).
+// TikTok 48.3.3 in the foreground, logged in, sends 4040 on API, Gecko, CDN and socket requests.
+constexpr auto android_pba_encode = "4040";
+
 // What TikTok 48.2.4's network stack (TTNet) sends with a foreground app request, in its order, read
 // from the app's own request header lists. libcurl places the Cookie header itself. The app's PNS
 // region headers carry the phone's location, so they are not sent. passport: TokenFactory's headers
@@ -858,7 +863,7 @@ Headers android_request_headers(const TikTokStudioAccountCredentials &account, c
 	const QJsonObject release = tiktok_android_release();
 	const auto version = [&](const char *key) { return release.value(key).toString().toUtf8(); };
 	Headers headers{{"x-bd-kmsv", "0"}, {"X-SS-REQ-TICKET", QByteArray::number(QDateTime::currentMSecsSinceEpoch())},
-		{"x-tt-pba-encode", "4020"}};
+		{"x-tt-pba-encode", android_pba_encode}};
 	headers += passport;
 	headers += Headers{{"oec-cs-si-a", "2"},
 		{"oec-cs-sdk-version", version("oec_cs_sdk_version")}, {"oec-vc-sdk-version", version("oec_vc_sdk_version")},
@@ -2014,12 +2019,23 @@ QJsonObject tiktok_gecko_check(TikTokStudioAccountCredentials &account, const QB
     return response.object;
 }
 
-// A public Gecko package from TikTok's CDN.
+// A public Gecko package from TikTok's CDN, with what TTNet sends to a host outside the app's cookie hosts:
+// no Cookie, no TokenFactory headers and no X-SS-REQ-TICKET; the request tag without rs=, which TTNet's
+// native side ends with s=-1;p=0.
 QByteArray tiktok_cdn_download(const TikTokStudioAccountCredentials &account, const QString &url, QString *error)
 {
     CurlSession session;
-    const auto response = session.request("GET", url.toUtf8(), {{"Accept-Encoding", "gzip, deflate, br"}, {"Accept", ""}}, {},
-        mobile_user_agent(account.device_profile), 30000);
+    const QJsonObject release = tiktok_android_release();
+    const auto version = [&](const char *key) { return release.value(key).toString().toUtf8(); };
+    Headers headers{{"x-bd-kmsv", "0"}, {"x-tt-pba-encode", android_pba_encode}, {"oec-cs-si-a", "2"},
+        {"oec-cs-sdk-version", version("oec_cs_sdk_version")}, {"oec-vc-sdk-version", version("oec_vc_sdk_version")},
+        {"x-vc-bdturing-sdk-version", version("bdturing_sdk_version")}, {"x-tt-request-tag", "n=0;nr=011;bg=0;s=-1;p=0"},
+        {"rpc-persist-pyxis-policy-v-tnc", "1"}};
+    if (const QByteArray trace = studio_trace_id(account.device_id, 1233); !trace.isEmpty())
+        headers.push_back({"x-tt-trace-id", trace});
+    headers += Headers{{"User-Agent", mobile_user_agent(account.device_profile)}, {"Accept-Encoding", "gzip, deflate, br"},
+        {"Accept", ""}};   // no value: libcurl leaves out its own "Accept: */*"
+    const auto response = session.request("GET", url.toUtf8(), headers, {}, mobile_user_agent(account.device_profile), 30000);
     if (!response.error.isEmpty() || response.status != 200) {
         if (error) *error = response.error.isEmpty() ? QStringLiteral("HTTP %1").arg(response.status) : response.error;
         return {};

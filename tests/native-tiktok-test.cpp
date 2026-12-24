@@ -1621,7 +1621,7 @@ void AndroidWireFixtures()
         if (post)
             Check(headers.value("x-ss-stub") == QCryptographicHash::hash(body, QCryptographicHash::Md5).toHex().toUpper(),
                 "The body hash is written in capitals, as the app does");
-        Check(headers.value("x-bd-kmsv") == "0" && headers.value("x-tt-pba-encode") == "4020" && headers.value("sdk-version") == "2" &&
+        Check(headers.value("x-bd-kmsv") == "0" && headers.value("x-tt-pba-encode") == "4040" && headers.value("sdk-version") == "2" &&
             headers.value("passport-sdk-version") == "1" && headers.value("oec-cs-si-a") == "2" &&
             headers.value("oec-cs-sdk-version") == "v10.03.08-ov-android_V37" && headers.value("oec-vc-sdk-version") == "3.2.4.i18n" &&
             headers.value("x-vc-bdturing-sdk-version") == "2.4.4.i18n" &&
@@ -1657,6 +1657,32 @@ void AndroidWireFixtures()
             "Only webcast requests carry the LIVE module's parameters");
     }
     Check(posted && passport, "An Android POST and an account-SDK request were observed on the wire");
+    {
+        // A Gecko package from the CDN: TTNet's headers for a host outside the app's cookie hosts.
+        LoopbackServer cdn([](const QByteArray&) -> QByteArray { return "Content-Length: 3\r\n\r\nzip"; });
+        tiktok_http_loopback_port = cdn.port;
+        QString cdnError;
+        const QByteArray data = tiktok_cdn_download(account, "https://lf16-gecko-source.tiktokcdn.com/obj/package.zip", &cdnError);
+        tiktok_http_loopback_port = 0;
+        Check(data == "zip" && cdnError.isEmpty() && cdn.Requests().size() == 1, "The CDN download returns the package");
+        QList<QByteArray> cdnNames;
+        QMap<QByteArray, QByteArray> cdnHeaders;
+        for (const auto& line : cdn.Requests().first().split('\n').mid(1)) {
+            const auto colon = line.indexOf(':');
+            if (colon <= 0) continue;
+            const auto name = line.left(colon).trimmed().toLower();
+            cdnNames.append(name);
+            cdnHeaders.insert(name, line.mid(colon + 1).trimmed());
+        }
+        const QList<QByteArray> cdnOrder{"x-bd-kmsv", "x-tt-pba-encode", "oec-cs-si-a", "oec-cs-sdk-version", "oec-vc-sdk-version",
+            "x-vc-bdturing-sdk-version", "x-tt-request-tag", "rpc-persist-pyxis-policy-v-tnc", "x-tt-trace-id", "user-agent", "accept-encoding"};
+        QList<QByteArray> seen;
+        for (const auto& name : cdnNames) if (cdnOrder.contains(name)) seen.append(name);
+        Check(seen == cdnOrder && cdnHeaders.value("x-tt-pba-encode") == "4040" &&
+            cdnHeaders.value("x-tt-request-tag") == "n=0;nr=011;bg=0;s=-1;p=0" && !cdnHeaders.contains("cookie") &&
+            !cdnHeaders.contains("sdk-version") && !cdnHeaders.contains("x-ss-req-ticket") && !cdnHeaders.contains("accept"),
+            "The CDN download carries TTNet's headers for other hosts, in its order");
+    }
 }
 
 QList<QByteArray> HeaderNames(const TikTokPassportHeaders& headers)
