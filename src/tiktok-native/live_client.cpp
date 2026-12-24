@@ -797,6 +797,8 @@ Headers android_request_headers(const TikTokStudioAccountCredentials &account, c
 	return headers;
 }
 
+void activate_android_device(CurlSession &session, TikTokStudioAccountCredentials &account);
+
 SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCredentials &account,
 	const QByteArray &method, const QString &url, const Params &params, const QByteArray &body = {},
 	const QByteArray &content_type = "application/x-www-form-urlencoded; charset=UTF-8",
@@ -815,6 +817,7 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	input.mobile_implementation = account.mobile && mobile_is_ios(account.device_profile) ? "ios" : "mobile";
 	if (account.mobile) {
 		ensure_mobile_sdk_session(session, account);
+		if (android) activate_android_device(session, account);
 		input.sdk_context = mobile_header_context(account.device_profile);
 		if (mobile_sdk_applies(account)) {
 			const QJsonObject state = mobile_sdk_state(account.device_id, true);
@@ -903,6 +906,54 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
     result.retryable = !result.error.isEmpty() && (!response.error.isEmpty() || response.status == 403 || response.status == 404 || response.status == 421 ||
         response.status == 429 || response.status >= 500 || (result.object.isEmpty() && response.status >= 200 && response.status < 300));
 	return result;
+}
+
+// Android activations this run, per device ID: when last attempted and whether one succeeded.
+struct AndroidActivation {
+	qint64 at = 0;
+	bool done = false;
+};
+std::mutex android_activation_mutex;
+QHash<QString, AndroidActivation> android_activations;
+
+// Activate the Android installation as TikTok 48.2.4 does at each start (app_alert_check): once a run
+// per device, again after 15 minutes at the earliest, like the app's AppLog. It waits for the device's
+// security-SDK state so it reports the same boot time and SIM. A failure changes nothing: the
+// installation's IDs are already issued.
+void activate_android_device(CurlSession &session, TikTokStudioAccountCredentials &account)
+{
+	if (account.device_id.isEmpty() || account.install_id.isEmpty()) return;
+	QJsonObject state;
+	{
+		std::lock_guard lock(mobile_sdk_mutex);
+		state = mobile_sdk_session(account.device_id).device_state;
+	}
+	if (state.isEmpty()) return;
+	bool first = false;
+	{
+		std::lock_guard lock(android_activation_mutex);
+		auto &entry = android_activations[account.device_id];
+		const qint64 now = QDateTime::currentSecsSinceEpoch();
+		if (entry.at && now - entry.at < 15 * 60) return;
+		entry.at = now;
+		first = !entry.done;
+	}
+	QJsonObject profile = account.device_profile;
+	profile["device_id"] = account.device_id;
+	profile["install_id"] = account.install_id;
+	MobileActivationRequest request;
+	try {
+		request = prepare_mobile_activation(profile, state);
+	} catch (const std::exception &) {
+		return;
+	}
+	// AppLog's own request tag: n=1 until the app's first successful activation.
+	const auto result = signed_request(session, account, "GET", request.url, request.query, {}, {},
+		Headers{{"x-tt-request-tag", first ? "t=0;n=1" : "t=0;n=0"}}, 12000);
+	if (result.error.isEmpty() && result.object.value("message").toString() == QStringLiteral("success")) {
+		std::lock_guard lock(android_activation_mutex);
+		android_activations[account.device_id].done = true;
+	}
 }
 
 void ensure_region_context(CurlSession& session, TikTokStudioAccountCredentials& account)

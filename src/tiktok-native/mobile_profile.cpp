@@ -133,6 +133,8 @@ TikTokParams mobile_request_params(const TikTokStudioAccountCredentials &account
         if (value.isEmpty()) value = identifiers.value(source).toVariant().toString();
         if (!value.isEmpty()) values[dest] = value;
     }
+    if (values.contains("resolution"))
+        values["resolution"] = ttnet_resolution(values.value("resolution"));   // the app sends width*height
     for (const auto key : {"install_id", "live_studio", "live_mode", "browser_name", "browser_version",
         "browser_platform", "browser_language", "screen_width", "screen_height", "multi_stream_scene", "multi_stream_source"})
         values.remove(key);
@@ -249,6 +251,13 @@ QJsonObject mobile_frame_context(const QJsonObject &profile)
     fixtureDefault["metadata_field7"] = 4;
     fixtureDefault["captured_rule_1008"] = false;
     return saved.isEmpty() || saved == previous || saved == fixtureDefault ? current : saved;
+}
+
+// The screen size as the app's request parameters carry it: width*height (profile "2400x1080" -> "1080*2400").
+QString ttnet_resolution(const QString &value)
+{
+    const auto split = value.indexOf('x');
+    return split < 0 ? value : value.mid(split + 1) + '*' + value.left(split);
 }
 
 QByteArray mobile_user_agent(const QJsonObject &profile)

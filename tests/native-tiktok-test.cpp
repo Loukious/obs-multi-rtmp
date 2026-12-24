@@ -199,6 +199,8 @@ void MobileDeviceFixtures()
 
 // The Android SDK session (get_seed/get_token) runs once per device and OBS session.
 bool sdkSessionSeen = false;
+// Android activations (app_alert_check) seen by the LIVE fixtures.
+int androidActivations = 0;
 
 void SdkSessionStoreFixtures()
 {
@@ -294,6 +296,16 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
         if (path == "/ms/get_seed" || path == "/sdi/get_token" || path == "/ri/report") {
             Check(mobile && method == "POST" && body == QByteArray("\x01\x02\x03", 3), "The prepared SDK request is sent as signed");
             return {200, "mssdk-response"};
+        }
+        if (path == "/service/2/app_alert_check/") {
+            ++androidActivations;
+            const QUrlQuery query(url);
+            const bool tagged = std::any_of(headers.begin(), headers.end(), [](const auto &header) {
+                return header.first.compare("x-tt-request-tag", Qt::CaseInsensitive) == 0 && header.second == "t=0;n=1"; });
+            Check(mobile && method == "GET" && url.host() == "log-va.tiktokv.com" && tagged &&
+                QStringList{"aid", "device_id", "tt_info"} == [&] { QStringList names; for (const auto &item : query.queryItems()) names.append(item.first); return names; }() &&
+                query.queryItemValue("device_id") == account.device_id, "Android activation is AppLog's GET with tt_info, after the SDK session");
+            return {200, R"({"message":"success"})"};
         }
         Check(url.host().endsWith("tiktokv.com"), "requests only target expected TikTok region");
         Check(QUrlQuery(url).allQueryItemValues("webcast_sdk_version") == QStringList{mobile ? "4730" : "1424"},
@@ -1480,6 +1492,24 @@ void StudioWireFixtures()
 // An Android request as TikTok 48.2.4's network stack (TTNet) sends it, read through real libcurl.
 void AndroidWireFixtures()
 {
+    {
+        auto profile = complete_mobile_device_profile({{"device_id", "7100000000000000003"}, {"install_id", "7100000000000000004"}});
+        auto fp = profile.value("fingerprint").toObject();
+        fp["resolution"] = "2400x1080"; fp["timezone_name"] = "Asia/Kolkata"; fp["region"] = "GB"; fp["model"] = "Pixel 8";
+        profile["fingerprint"] = fp;
+        const auto activation = prepare_mobile_activation(profile, QJsonObject{{"boot_time", 1798000000}, {"sim_operator", "23415"}},
+            1798000123456, "00000000-0000-4000-8000-000000000001", QByteArray(32, 'a'));
+        const auto info = activation.query.value(2).second.toLatin1();
+        const auto lines = info.split('\n');
+        Check(activation.url == "https://log-va.tiktokv.com/service/2/app_alert_check/" &&
+            activation.query.value(0) == qMakePair(QStringLiteral("aid"), QStringLiteral("1233")) &&
+            activation.query.value(1) == qMakePair(QStringLiteral("device_id"), QStringLiteral("7100000000000000003")) &&
+            activation.query.value(2).first == "tt_info" && info.endsWith('\n') && lines.size() >= 3 && lines.last().isEmpty() &&
+            std::all_of(lines.begin(), lines.end() - 2, [](const QByteArray &line) { return line.size() == 76; }) &&
+            QByteArray::fromBase64(QByteArray(info).replace('\n', ""), QByteArray::Base64UrlEncoding)
+                .startsWith(QByteArray::fromHex("746305100000") + QByteArray(32, 'a')),
+            "Android activation packs AppLog's query into Android Base64 tt_info");
+    }
     LoopbackServer server([](const QByteArray&) -> QByteArray {
         return "Content-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"status_code\":0}"; });
     TikTokStudioLive live;
@@ -2047,6 +2077,7 @@ int main(int argc, char **argv)
         LiveFixtures(true, false, false, "5", "screen_record", "2");
         LiveFixtures(true, false, false, "6", "screen_record", "2");
         Check(sdkSessionSeen, "Android LIVE requests run the SDK session and sign with its state");
+        Check(androidActivations == 1, "Android activation runs once per device and run");
         GameCatalogueFixtures();
         DiscordGameProgramFixtures();
         AccountFixtures();

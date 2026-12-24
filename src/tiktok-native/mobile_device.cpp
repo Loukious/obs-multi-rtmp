@@ -316,3 +316,67 @@ QJsonObject parse_mobile_registration(const QJsonObject& response) {
     result["registration"] = registration;
     return result;
 }
+
+namespace {
+// Android's Base64.encode(data, URL_SAFE): padded, with a newline after every 76 characters and at the end.
+QByteArray android_base64(const QByteArray& data) {
+    const auto text = data.toBase64(QByteArray::Base64UrlEncoding);
+    QByteArray result;
+    for (qsizetype at = 0; at < text.size(); at += 76) result += text.mid(at, 76) + '\n';
+    return result;
+}
+
+// TimeZone.getRawOffset() in hours as a Java float prints it (standard time, so no daylight saving).
+QString raw_offset_hours(const QJsonObject& fp) {
+    const QTimeZone zone(fp.value("timezone_name").toString().toUtf8());
+    double hours = zone.isValid() ? zone.standardTimeOffset(QDateTime::currentDateTimeUtc()) / 3600.0
+        : fp.value("timezone").toVariant().toDouble();
+    hours = qBound(-12.0, hours, 12.0);
+    QString text = QString::number(hours, 'g', 7);
+    if (!text.contains('.')) text += ".0";
+    return text;
+}
+}
+
+MobileActivationRequest prepare_mobile_activation(const QJsonObject& profile, const QJsonObject& deviceState, qint64 nowMs,
+    QString requestId, const QByteArray& seed) {
+    const auto ids = object(profile, "identifiers"), fp = object(profile, "fingerprint");
+    const auto release = tiktok_android_release();
+    const auto version = profile.value("app_version").toString(release.value("app_version").toString());
+    require(QRegularExpression("^[0-9]+\\.[0-9]+\\.[0-9]+$").match(version).hasMatch(), "Invalid Android app version.");
+    qint64 versionCode = 0;
+    for (const auto& part : version.split('.')) versionCode = versionCode * 100 + part.toInt();
+    const auto build = profile.contains("version_code") ? profile.value("version_code").toVariant().toString()
+        : release.value("manifest_version_code").toString();
+    const auto manifest = profile.contains("manifest_version_code") ? profile.value("manifest_version_code").toVariant().toString() : build;
+    const auto update = profile.contains("update_version_code") ? profile.value("update_version_code").toVariant().toString() : build;
+    const auto aid = profile.value("aid").toVariant().toString().isEmpty() ? QStringLiteral("1233") : profile.value("aid").toVariant().toString();
+    const auto deviceId = profile.value("device_id").toVariant().toString();
+    if (nowMs < 0) nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (requestId.isEmpty()) requestId = uuid();
+    const auto value = [](const QJsonObject& from, const char* name) { return from.value(name).toVariant().toString(); };
+    // AppLog's common parameters, then what the activation adds.
+    QList<QPair<QString, QString>> inner{{"device_platform", "android"}, {"os", "android"}, {"ssmix", "a"},
+        {"_rticket", QString::number(nowMs)}, {"cdid", value(ids, "cdid")}, {"channel", "googleplay"}, {"aid", aid},
+        {"app_name", "musical_ly"}, {"version_code", QString::number(versionCode)}, {"version_name", version},
+        {"manifest_version_code", manifest}, {"update_version_code", update},
+        {"resolution", ttnet_resolution(value(fp, "resolution"))}, {"dpi", value(fp, "dpi")},
+        {"device_type", value(fp, "model")}, {"device_brand", value(fp, "brand")},
+        {"language", value(fp, "language").isEmpty() ? QStringLiteral("en") : value(fp, "language")},
+        {"os_api", value(fp, "os_api")}, {"os_version", value(fp, "os_version").left(10)}, {"ac", "wifi"},
+        {"iid", value(profile, "install_id")}, {"device_id", deviceId}, {"openudid", value(ids, "openudid")},
+        {"req_id", requestId}, {"timezone", raw_offset_hours(fp)},
+        {"package", "com.zhiliaoapp.musically"}, {"real_package_name", "com.zhiliaoapp.musically"}};
+    if (!value(deviceState, "sim_operator").isEmpty())
+        inner += QList<QPair<QString, QString>>{{"mcc_mnc", value(deviceState, "sim_operator")}, {"sim_region", value(fp, "region").toLower()}};
+    if (const auto boot = deviceState.value("boot_time").toVariant().toLongLong(); boot > 0)
+        // currentTimeMillis() - elapsedRealtime(): the boot time, give or take the call's few milliseconds.
+        inner.append({"custom_bt", QString::number(boot * 1000 + QRandomGenerator::global()->bounded(10))});
+    // Uri.getQuery(): the query decoded, so the encrypted text has plain values.
+    QByteArray text;
+    for (const auto& [name, item] : inner)
+        if (!item.isEmpty()) text += (text.isEmpty() ? "" : "&") + name.toUtf8() + '=' + item.toUtf8();
+    const auto host = object(profile, "registration_options").value("host").toString("log-va.tiktokv.com");
+    return {QStringLiteral("https://") + host + "/service/2/app_alert_check/",
+        {{"aid", aid}, {"device_id", deviceId}, {"tt_info", QString::fromLatin1(android_base64(encrypt_mobile_registration(gzip(text), seed)))}}};
+}
