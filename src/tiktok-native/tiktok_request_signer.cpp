@@ -15,6 +15,7 @@
 #include <curl/curl.h>
 
 #include <QDateTime>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QHash>
 #include <QJsonObject>
@@ -241,6 +242,135 @@ TikTokRequestSignatureHeaders RapidApiRequestSigner::fetch(const HostedSigningSe
 	signatures.quota = quota;
 	if (!signatures.error.isEmpty() && !service.api_key.trimmed().isEmpty())
 		signatures.error.replace(service.api_key.trimmed(), QStringLiteral("<redacted>"), Qt::CaseSensitive);
+	return signatures;
+}
+
+TikTokWebSocketSignatures RapidApiRequestSigner::fetch_websocket(const HostedSigningServiceConfig &service,
+	const QList<TikTokWebSocketSignatureItem> &items)
+{
+	TikTokWebSocketSignatures signatures;
+	if (tiktok_cancel_requested()) { signatures.error = "TikTok request cancelled."; return signatures; }
+	if (!service.valid()) {
+		signatures.error = QStringLiteral("A valid signer URL and API key are required.");
+		return signatures;
+	}
+	if (items.isEmpty() || items.size() > 32) {
+		signatures.error = QStringLiteral("The TikTok websocket-signing input is invalid.");
+		return signatures;
+	}
+	QUrl endpoint = service.base_url;
+	QString path = endpoint.path();
+	if (!path.endsWith(QLatin1Char('/')))
+		path += QLatin1Char('/');
+	endpoint.setPath(path + QStringLiteral("signatures/batch"));
+	QJsonArray list;
+	for (const auto &item : items) {
+		QJsonObject entry{{QStringLiteral("id"), item.id}, {QStringLiteral("url"), item.url},
+			{QStringLiteral("timestamp"), item.timestamp_seconds}};
+		if (item.has_body) entry.insert(QStringLiteral("body_base64"), QString::fromLatin1(item.body.toBase64()));
+		list.append(entry);
+	}
+	const QByteArray body = QJsonDocument(QJsonObject{{QStringLiteral("implementation"), QStringLiteral("mobile")},
+		{QStringLiteral("items"), list}}).toJson(QJsonDocument::Compact);
+#ifdef TIKTOK_NATIVE_TESTING
+	const auto mock = fixture_request("POST", endpoint, {{service.effective_api_key_header(), service.api_key.trimmed().toUtf8()}}, body);
+	signatures = parse_websocket_response(mock.body, mock.status, items);
+	signatures.quota = RecordRapidApiQuota(service, mock.headers);
+	if (mock.curl_code != CURLE_OK || !mock.error.isEmpty()) {
+		signatures.cylons.clear();
+		signatures.error = QStringLiteral("The RapidAPI request signer could not be reached.");
+		signatures.transient = tiktok_transient_transport_error(mock.curl_code);
+	}
+	return signatures;
+#endif
+	HttpResult result;
+	CURL *handle = curl_easy_init();
+	if (!handle) {
+		signatures.error = QStringLiteral("libcurl could not create a RapidAPI request.");
+		return signatures;
+	}
+	curl_slist *headers = nullptr;
+	const QByteArray host = endpoint.host().toUtf8();
+	const QByteArray rapidapi_key = service.api_key.trimmed().toUtf8();
+	const QByteArray key_header = service.effective_api_key_header();
+	headers = curl_slist_append(headers, "Accept: application/json");
+	headers = curl_slist_append(headers, "Content-Type: application/json");
+	if (!rapidapi_key.isEmpty()) {
+		headers = curl_slist_append(headers, (key_header + ": " + rapidapi_key).constData());
+		if (HostedSigningServiceConfig::is_rapidapi_host(endpoint.host()) ||
+			key_header.compare("X-RapidAPI-Key", Qt::CaseInsensitive) == 0)
+			headers = curl_slist_append(headers, (QByteArray("X-RapidAPI-Host: ") + host).constData());
+	}
+	const QByteArray encoded_url = endpoint.toEncoded();
+	curl_easy_setopt(handle, CURLOPT_URL, encoded_url.constData());
+	curl_easy_setopt(handle, CURLOPT_POST, 1L);
+	curl_easy_setopt(handle, CURLOPT_POSTFIELDS, body.constData());
+	curl_easy_setopt(handle, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
+	curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers);
+	curl_easy_setopt(handle, CURLOPT_USERAGENT, "TikTokLiveOBS/0.1");
+	curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L);
+	curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
+	curl_easy_setopt(handle, CURLOPT_SSL_VERIFYPEER, 1L);
+	curl_easy_setopt(handle, CURLOPT_SSL_VERIFYHOST, 2L);
+	curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+	curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, 20000L);
+	curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, append_response);
+	curl_easy_setopt(handle, CURLOPT_WRITEDATA, &result);
+	curl_easy_setopt(handle, CURLOPT_HEADERFUNCTION, append_header);
+	curl_easy_setopt(handle, CURLOPT_HEADERDATA, &result);
+	set_tiktok_request_cancellation(handle);
+	const CURLcode code = curl_easy_perform(handle);
+	if (code != CURLE_OK)
+		result.error = result.overflow ? QStringLiteral("RapidAPI returned an oversized response.")
+			: QString::fromLatin1(curl_easy_strerror(code));
+	curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &result.status);
+	curl_slist_free_all(headers);
+	curl_easy_cleanup(handle);
+	const auto quota = RecordRapidApiQuota(service, result.headers);
+	if (!result.error.isEmpty()) {
+		signatures.quota = quota;
+		signatures.transient = tiktok_transient_transport_error(code);
+		signatures.error = QStringLiteral("The RapidAPI request signer could not be reached: %1").arg(result.error);
+		return signatures;
+	}
+	signatures = parse_websocket_response(result.body, result.status, items);
+	signatures.quota = quota;
+	if (!signatures.error.isEmpty() && !service.api_key.trimmed().isEmpty())
+		signatures.error.replace(service.api_key.trimmed(), QStringLiteral("<redacted>"), Qt::CaseSensitive);
+	return signatures;
+}
+
+TikTokWebSocketSignatures RapidApiRequestSigner::parse_websocket_response(const QByteArray &body, long http_status,
+	const QList<TikTokWebSocketSignatureItem> &items)
+{
+	TikTokWebSocketSignatures signatures;
+	signatures.transient = tiktok_transient_http_status(http_status);
+	const QJsonDocument document = QJsonDocument::fromJson(body);
+	if (!document.isObject()) {
+		signatures.error = QStringLiteral("RapidAPI returned an invalid request-signing response.");
+		return signatures;
+	}
+	const QJsonObject root = document.object();
+	const QJsonValue success = root.value(QStringLiteral("success"));
+	if (http_status < 200 || http_status >= 300 || (!success.isUndefined() && !success.toBool())) {
+		const QString detail = response_message(root);
+		signatures.error = rapidapi_rejection_message(http_status, detail);
+		if (!detail.isEmpty() && !signatures.error.contains(detail)) signatures.error += "\n" + detail;
+		return signatures;
+	}
+	tiktok_record_client_versions(root.value(QStringLiteral("client_versions")));
+	for (const auto &value : root.value(QStringLiteral("signatures")).toArray()) {
+		const QJsonObject item = value.toObject();
+		const QByteArray cylons = header_value(item.value(QStringLiteral("headers")).toObject(), QStringLiteral("x-cylons"));
+		if (!cylons.isEmpty()) signatures.cylons.insert(item.value(QStringLiteral("id")).toString(), cylons);
+	}
+	for (const auto &item : items) {
+		if (!signatures.cylons.contains(item.id)) {
+			signatures.cylons.clear();
+			signatures.error = QStringLiteral("RapidAPI did not return the X-Cylons signature required for the Android LIVE socket.");
+			break;
+		}
+	}
 	return signatures;
 }
 

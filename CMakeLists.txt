@@ -134,6 +134,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
 set(TIKTOK_NATIVE_SOURCES
   src/tiktok-native/live_chat.cpp
   src/tiktok-native/live_chat_socket.cpp
+  src/tiktok-native/anchor_socket.cpp
   src/tiktok-native/live_safety.cpp
   src/tiktok-native/rapidapi_quota.cpp
   src/tiktok-native/tiktok_studio_qr.cpp

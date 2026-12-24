@@ -7,6 +7,7 @@
 #include "tiktok-safety.h"
 #include "tiktok-tns-reporter.h"
 #include "tiktok-native/live_client.hpp"
+#include "tiktok-native/anchor_socket.hpp"
 #include "tiktok-native/sei_metadata.hpp"
 #include "tiktok-native/mobile_profile.hpp"
 #include "tiktok-native/client_versions.hpp"
@@ -381,21 +382,21 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
         TikTokRequestCancellation cancel(&s.cancelled);
         int failures = 0;
         // LIVE Studio sends a heartbeat every 5 seconds. TikTok 48.3.3 has no prepare ping: its
-        // first one says living once the push runs, then it heartbeats every 30 s (over its LIVE
-        // websocket; until the plugin has that, over HTTP).
+        // first one says living once the push runs; after it, the app's LIVE room socket carries
+        // the anchor status every 30 s (HTTP /webcast/room/uplink/ while the socket is down).
         const bool studio = !s.live.account.mobile;
         const bool android = s.live.account.mobile && !mobile_is_ios(s.live.account.device_profile);
-        qint64 lastAndroidPing = 0;
         while (!s.Wait(studio ? 5 : android ? 1 : 10)) {
-            if (android) {
-                const qint64 now = QDateTime::currentSecsSinceEpoch();
-                if (!s.sending || (lastAndroidPing && now - lastAndroidPing < 30)) continue;
-                lastAndroidPing = now;
-            }
+            if (android && !s.sending) continue;
             try {
                 auto error = ping_tiktok_live(s.live, s.sending ? 2 : 1);
                 if (error.isEmpty()) failures = 0;
                 else if (++failures >= (studio ? 6 : 3)) { s.Fail("TikTok heartbeat failed: " + error); return; }
+                if (android && error.isEmpty()) {
+                    tiktok_anchor::RunTikTokAnchorSocket(s.live, s.cancelled);
+                    return;
+                }
+                if (android && s.Wait(5)) return;     // retry the first ping a few seconds later
             } catch (...) { s.Fail("TikTok heartbeat failed."); return; }
         }
     });

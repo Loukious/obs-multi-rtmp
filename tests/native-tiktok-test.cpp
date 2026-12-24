@@ -18,6 +18,8 @@
 #include "sdk_session_store.hpp"
 #include <QTemporaryDir>
 #include "live_client.hpp"
+#include "anchor_socket.hpp"
+#include <zlib.h>
 #include "live_chat.hpp"
 #include "mobile_profile.hpp"
 #include "mobile_device.hpp"
@@ -2074,6 +2076,360 @@ void ChatFixtures()
     std::cout << "PASS: room-scoped signed Studio chat fetch and protobuf comments and gifts\n";
 }
 
+// TikTok 48.3.3's Android LIVE room socket: sizes and orders from the app's own frames on a real LIVE.
+namespace anchor_fixture {
+QByteArray Deflate(const QByteArray& message)
+{
+    z_stream stream{};
+    deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+    QByteArray out(int(message.size() + 64), '\0');
+    stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(message.data()));
+    stream.avail_in = uInt(message.size());
+    stream.next_out = reinterpret_cast<Bytef*>(out.data());
+    stream.avail_out = uInt(out.size());
+    deflate(&stream, Z_SYNC_FLUSH);
+    out.resize(out.size() - qsizetype(stream.avail_out));
+    deflateEnd(&stream);
+    out.chop(4);   // 00 00 ff ff
+    return out;
+}
+
+// One WebSocket client: records the handshake and the client's binary messages, sends scripted frames.
+class Server final {
+public:
+#ifdef _WIN32
+    using Socket = SOCKET;
+    static void Close(Socket socket) { closesocket(socket); }
+#else
+    using Socket = int;
+    static void Close(Socket socket) { close(socket); }
+#endif
+    explicit Server(QList<QByteArray> downlink) : downlink_(std::move(downlink))
+    {
+#ifdef _WIN32
+        WSADATA data; WSAStartup(MAKEWORD(2, 2), &data);
+#endif
+        listener_ = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in address{}; address.sin_family = AF_INET; address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t size = sizeof(address);
+        Check(bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 && listen(listener_, 4) == 0 &&
+            getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &size) == 0, "Room socket fixture listens");
+        port = ntohs(address.sin_port);
+        thread_ = std::thread([this] { Serve(); });
+    }
+    ~Server()
+    {
+        stop_ = true; thread_.join(); Close(listener_);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+    }
+    QByteArray Handshake() { std::lock_guard lock(mutex_); return handshake_; }
+    QList<QByteArray> Messages() { std::lock_guard lock(mutex_); return messages_; }
+    int port = 0;
+private:
+    bool Readable(Socket socket, long usec)
+    {
+        fd_set ready; FD_ZERO(&ready); FD_SET(socket, &ready);
+        timeval wait{0, usec};
+        return select(int(socket) + 1, &ready, nullptr, nullptr, &wait) > 0;
+    }
+    void SendFrame(Socket client, const QByteArray& message)
+    {
+        const QByteArray body = Deflate(message);
+        QByteArray frame;
+        frame.append(char(0xc2));   // FIN, RSV1 (compressed), binary
+        if (body.size() < 126) frame.append(char(body.size()));
+        else { frame.append(char(126)); frame.append(char(body.size() >> 8)); frame.append(char(body.size())); }
+        frame += body;
+        send(client, frame.constData(), int(frame.size()), 0);
+    }
+    void Serve()
+    {
+        while (!stop_ && !Readable(listener_, 50000)) {}
+        if (stop_) return;
+        const Socket client = accept(listener_, nullptr, nullptr);
+        QByteArray input; char buffer[8192];
+        while (!stop_ && !input.contains("\r\n\r\n")) {
+            if (!Readable(client, 50000)) continue;
+            const int read = recv(client, buffer, sizeof(buffer), 0);
+            if (read <= 0) { Close(client); return; }
+            input.append(buffer, read);
+        }
+        const auto end = input.indexOf("\r\n\r\n");
+        const QByteArray request = input.left(end);
+        input.remove(0, end + 4);
+        { std::lock_guard lock(mutex_); handshake_ = request; }
+        QByteArray key;
+        for (const auto& line : request.split('\n'))
+            if (line.toLower().startsWith("sec-websocket-key:")) key = line.mid(line.indexOf(':') + 1).trimmed();
+        const auto accept = QCryptographicHash::hash(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", QCryptographicHash::Sha1).toBase64();
+        const QByteArray response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: " + accept + "\r\nSec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n\r\n";
+        send(client, response.constData(), int(response.size()), 0);
+        for (const auto& message : downlink_) SendFrame(client, message);
+        // The client keeps its compression context across messages (no client_no_context_takeover).
+        z_stream inflater{};
+        inflateInit2(&inflater, -15);
+        const auto inflateMessage = [&](QByteArray data, bool* ok) {
+            data.append(QByteArray("\x00\x00\xff\xff", 4));
+            QByteArray out; char chunk[16384];
+            inflater.next_in = reinterpret_cast<Bytef*>(data.data()); inflater.avail_in = uInt(data.size());
+            int code = Z_OK;
+            while (inflater.avail_in > 0 && code == Z_OK) {
+                inflater.next_out = reinterpret_cast<Bytef*>(chunk); inflater.avail_out = sizeof(chunk);
+                code = inflate(&inflater, Z_SYNC_FLUSH);
+                out.append(chunk, qsizetype(sizeof(chunk) - inflater.avail_out));
+            }
+            *ok = code == Z_OK || code == Z_BUF_ERROR;
+            return out;
+        };
+        while (!stop_) {
+            if (Readable(client, 20000)) {
+                const int read = recv(client, buffer, sizeof(buffer), 0);
+                if (read <= 0) break;
+                input.append(buffer, read);
+            }
+            while (input.size() >= 2) {
+                const auto first = quint8(input[0]);
+                qsizetype size = quint8(input[1]) & 0x7f, offset = 2;
+                if (size == 126) { if (input.size() < 4) break; size = (quint8(input[2]) << 8) | quint8(input[3]); offset = 4; }
+                if (input.size() < offset + 4 + size) break;
+                const QByteArray mask = input.mid(offset, 4);
+                QByteArray payload = input.mid(offset + 4, size);
+                for (qsizetype i = 0; i < payload.size(); ++i) payload[i] = char(payload[i] ^ mask[i % 4]);
+                input.remove(0, offset + 4 + size);
+                if ((first & 0x0f) != 2) continue;
+                bool ok = true;
+                if (first & 0x40) payload = inflateMessage(payload, &ok);
+                std::lock_guard lock(mutex_);
+                messages_.push_back(ok ? payload : QByteArray("bad"));
+            }
+        }
+        inflateEnd(&inflater);
+        Close(client);
+    }
+    QList<QByteArray> downlink_;
+    Socket listener_{};
+    std::thread thread_;
+    std::atomic_bool stop_{false};
+    std::mutex mutex_;
+    QByteArray handshake_;
+    QList<QByteArray> messages_;
+};
+
+struct Parsed { quint64 seqid = 0, logid = 0, service = 0; QList<QPair<QByteArray, QByteArray>> headers; QByteArray type, payload; };
+Parsed Parse(const QByteArray& frame)
+{
+    Parsed parsed;
+    const auto downlink = tiktok_anchor::DecodeDownlink(frame);
+    parsed.seqid = downlink.seqid; parsed.logid = downlink.logid; parsed.service = downlink.service;
+    parsed.type = downlink.type; parsed.payload = downlink.payload;
+    // Header order matters: walk field 5 entries in order.
+    qsizetype offset = 0;
+    const auto varint = [&](const QByteArray& data, qsizetype& at) {
+        quint64 value = 0; for (int shift = 0; at < data.size(); shift += 7) { const auto b = quint8(data[at++]);
+            value |= quint64(b & 127) << shift; if (!(b & 128)) break; } return value; };
+    while (offset < frame.size()) {
+        const auto tag = varint(frame, offset);
+        if ((tag & 7) == 0) { varint(frame, offset); continue; }
+        const auto size = qsizetype(varint(frame, offset));
+        if ((tag >> 3) == 5) {
+            const QByteArray entry = frame.mid(offset, size);
+            qsizetype at = 0; QByteArray key, value;
+            while (at < entry.size()) { const auto t = varint(entry, at); const auto n = qsizetype(varint(entry, at));
+                ((t >> 3) == 1 ? key : value) = entry.mid(at, n); at += n; }
+            parsed.headers.push_back({key, value});
+        }
+        offset += size;
+    }
+    return parsed;
+}
+}
+
+void AnchorSocketFixtures()
+{
+    using namespace tiktok_anchor;
+    const QStringList captured = QString(
+        "app_language app_type channel device_type language rid resolution update_version_code cdid sys_region uoo "
+        "last_install_time timezone_name residence ac effect_sdk_version current_network_quality_info device_id compress "
+        "mcc_mnc version_code zstd_dict_version ab_version live_id device_platform region aid room_id _rticket "
+        "manifest_version_code current_region iid host_abi locale openudid content_language sid is_pad ac2 os_api identity "
+        "webcast_locale dpi carrier_region os os_version timezone_offset carrier_region_v2 webcast_sdk_version app_name "
+        "version_name device_brand op_region webcast_language build_number sup_ws_ds_opt ts "
+        "aid device_id access_key fpid sdk_version iid pl ne version_code is_background x_update_version x_fsdk_v "
+        "ttnet_ignore_offline").split(' ');
+    TikTokParams common;
+    for (const auto& key : captured) common.push_back({key, "v"});
+    common += TikTokParams{{"ssmix", "a"}, {"priority_region", "US"}};
+    for (auto& [key, value] : common) {
+        if (key == "device_id") value = "7100000000000000009";
+        if (key == "update_version_code") value = "2024803030";
+    }
+    const auto params = SocketParams(common, "7400000000000000001", QString(32, 'f'), "c", "o", "zstd_dict", "250330");
+    QStringList keys;
+    for (const auto& entry : params) keys << entry.first;
+    Check(keys == captured, "The room socket query follows the app's HashMap and frontier order");
+    Check(params.at(captured.indexOf("identity")).second == "anchor" &&
+        params.at(captured.indexOf("sid")).second == QString(32, 'f') &&
+        params.at(captured.size() - 11).second == QCryptographicHash::hash(
+            "9e1bd35ec9db7b8d846de66ed140b1ad97100000000000000009f8a69f1719916z", QCryptographicHash::Md5).toHex() &&
+        params.back().second == "1", "The room socket carries the anchor identity, session and frontier access key");
+    const auto gzipParams = SocketParams(common, "1", "", "", "");
+    Check(std::none_of(gzipParams.begin(), gzipParams.end(), [](const auto& e) { return e.first == "zstd_dict_version"; }) &&
+        std::any_of(gzipParams.begin(), gzipParams.end(), [](const auto& e) { return e.first == "compress" && e.second == "gzip"; }),
+        "The room socket asks for gzip, as the app does before its zstd dictionary downloads");
+
+    const auto headers = HandshakeHeaders(SocketHost, "ua", "sessionid=x", "t", 1, -7, "C");
+    QStringList names;
+    for (const auto& header : headers) names << QString::fromLatin1(header.first);
+    Check(names == QStringList{"x-support-ack", "passport-sdk-version", "sdk-version", "x-accept-ack", "x-bd-kmsv",
+        "x-tt-request-tag", "Upgrade", "Connection", "Origin", "Sec-WebSocket-Version", "rpc-persist-pyxis-policy-v-tnc",
+        "X-SS-DP", "x-tt-trace-id", "Cookie", "User-Agent", "Accept-Encoding", "x-tt-pba-encode", "X-Cylons"} &&
+        headers.at(5).second == "wsr-cnt=1;wsr-nerr=-7;s=-1;p=0" && headers.at(8).second == "wss://webcast-ws.tiktokv.com",
+        "The room socket handshake headers follow TTNet's order");
+
+    const quint64 room = 7400000000000000001ull;
+    Check(HeartbeatPayload(room, 1).size() == 12 &&
+        EncodeFrame(1, 1, 1, 1, {{"nqe_score", "8"}}, "pb", "hb", HeartbeatPayload(room, 1)).size() == 46 &&
+        EncodeFrame(1, 1, 1, 1, {{"nqe_score", "8"}, {"exp_score", "97.46"}}, "pb", "hb", HeartbeatPayload(room, 1)).size() == 66,
+        "IM heartbeat frames have the app's sizes");
+    Check(JavaHashMapOrder({{"exp_score", ""}, {"nqe_score", ""}}).front().first == "nqe_score" &&
+        JavaHashMapOrder({{"client_handle_ms", ""}, {"queue_length", ""}}).front().first == "queue_length",
+        "Frame headers follow the app's HashMap order");
+    const quint64 enter = 7000000000000000001ull;
+    Check(EnterRoomPayload(room, enter, "0").size() == 40 &&
+        EncodeFrame(enter, enter, 1, 1, {}, "pb", "im_enter_room", EnterRoomPayload(room, enter, "0")).size() == 85,
+        "The enter-room frame has the app's size");
+    Check(EncodeFrame(700000000000000001ull, 700000000000000001ull, 1, 1, {{"queue_length", "0"}, {"client_handle_ms", "22"}},
+        "none", "ack", QByteArray(126, 'e')).size() == 206, "Ack frames have the app's size");
+    StatusTelemetry telemetry(1080, 1920, 30, 780, 7);
+    auto full = telemetry.Values(1, room, room + 1, 2, 1798100000123);
+    full.insert("bit_rate", 97);
+    const auto bare = telemetry.Values(0, room, room + 1, 2, 1798100000123);
+    Check(StatusPayload(full).size() == 306 && StatusPayload(bare).size() == 231 &&
+        EncodeFrame(1, 1798100000123ull, StatusService, 1, {{"livesdk_ws_up_msg_id", QByteArray(36, 'x')},
+            {"livesdk_ws_up_client_time_ms", "1798100000123"}}, "pb", "", StatusPayload(full)).size() == 440,
+        "Status uplinks have the app's sizes in both report modes");
+
+    QByteArray response;
+    const auto field = [&](int number, const QByteArray& value) { response.append(char((number << 3) | 2)); response.append(char(value.size())); response += value; };
+    field(2, "cursor"); field(5, "ext"); response.append(char(8 << 3)); response.append(char(15)); response.append(char(9 << 3)); response.append(char(1));
+    const auto gz = [](const QByteArray& data) {
+        z_stream stream{}; deflateInit2(&stream, 9, Z_DEFLATED, 16 + 15, 8, Z_DEFAULT_STRATEGY);
+        QByteArray out(int(data.size() + 64), '\0');
+        stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data.data())); stream.avail_in = uInt(data.size());
+        stream.next_out = reinterpret_cast<Bytef*>(out.data()); stream.avail_out = uInt(out.size());
+        deflate(&stream, Z_FINISH); out.resize(out.size() - qsizetype(stream.avail_out)); deflateEnd(&stream); return out; };
+    const auto downlink = DecodeDownlink(EncodeFrame(6, 555, 8888, 8, {{"compress_type", "gzip"}}, "pb", "msg", gz(response)));
+    Check(downlink.valid && downlink.logid == 555 && downlink.cursor == "cursor" && downlink.internalExt == "ext" &&
+        downlink.heartbeatDuration == 15 && downlink.needAck, "Room socket gzip responses decode");
+
+    // A session on a loopback socket, with time running 100x: enter, heartbeats at the server's interval,
+    // an ack, and status uplinks, every frame signed (batched ahead) and carrying X-Cylons last.
+    QByteArray plainResponse;
+    { const auto add = [&](int number, const QByteArray& value) { plainResponse.append(char((number << 3) | 2)); plainResponse.append(char(value.size())); plainResponse += value; };
+      add(5, "ext"); plainResponse.append(char(8 << 3)); plainResponse.append(char(15)); plainResponse.append(char(9 << 3)); plainResponse.append(char(1)); }
+    anchor_fixture::Server server({EncodeFrame(6, 555, 8888, 8, {{"compress_type", "none"}}, "pb", "msg", plainResponse)});
+    TikTokStudioLive live;
+    live.room_id = "7400000000000000001"; live.stream_id = "7400000000000000002";
+    live.account.mobile = true; live.account.device_id = "7100000000000000009"; live.account.install_id = "7100000000000000010";
+    std::atomic_bool stop{false};
+    std::mutex signMutex;
+    QList<QStringList> batches;
+    QList<tiktok_anchor::SignItem> signedItems;
+    QList<qint64> uplinks;
+    const auto started = std::chrono::steady_clock::now();
+    tiktok_anchor::Hooks hooks;
+    hooks.nowMs = [&] { return qint64(1798100000000) + 100 * std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started).count(); };
+    hooks.sign = [&](const QList<tiktok_anchor::SignItem>& items, QString*) {
+        std::lock_guard lock(signMutex);
+        QStringList ids; QHash<QString, QByteArray> result;
+        for (const auto& item : items) { ids << item.id; result.insert(item.id, "C" + item.id.toUtf8()); signedItems.push_back(item); }
+        batches.push_back(ids);
+        return result;
+    };
+    hooks.uplink = [&](qint64 seq, const QByteArray&, const QString&, qint64) { std::lock_guard lock(signMutex); uplinks.push_back(seq); };
+    hooks.socketUrlOverride = QUrl(QStringLiteral("ws://127.0.0.1:%1/webcast/im/ws_proxy/").arg(server.port));
+    std::thread runner([&] { tiktok_anchor::RunTikTokAnchorSocket(live, stop, hooks); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(720));   // ~72 s of socket time
+    stop = true;
+    runner.join();
+    const auto handshake = server.Handshake();
+    QStringList sentNames;
+    for (const auto& line : handshake.split('\n').mid(1)) if (line.contains(':')) sentNames << QString::fromLatin1(line.left(line.indexOf(':')));
+    QStringList expectedNames{"Host"};
+    for (const auto& header : HandshakeHeaders(SocketHost, "ua", "", "", 0, 0, "C")) expectedNames << QString::fromLatin1(header.first);
+    expectedNames << "Sec-WebSocket-Key" << "Sec-WebSocket-Extensions";
+    expectedNames.removeAll("Cookie"); expectedNames.removeAll("x-tt-trace-id");
+    sentNames.removeAll("Cookie"); sentNames.removeAll("x-tt-trace-id");
+    Check(sentNames == expectedNames && handshake.contains("X-Cylons: Chandshake") &&
+        handshake.contains("x-tt-request-tag: wsr-cnt=0;wsr-nerr=0;s=-1;p=0") &&
+        handshake.contains("Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits") &&
+        handshake.contains("identity=anchor"), "The room socket handshake has the app's header order and signature");
+    const auto messages = server.Messages();
+    QList<anchor_fixture::Parsed> frames;
+    for (const auto& message : messages) frames.push_back(anchor_fixture::Parse(message));
+    if (frames.size() < 6 || frames[0].type != "im_enter_room" || frames[1].type != "hb") {
+        std::cerr << "room socket fixture: handshake " << handshake.size() << " bytes, " << frames.size() << " frames:";
+        for (const auto& frame : frames) std::cerr << ' ' << frame.type.constData() << '/' << frame.service;
+        std::cerr << '\n';
+    }
+    Check(frames.size() >= 6 && frames[0].type == "im_enter_room" && frames[1].type == "hb",
+        "The room socket enters the room, then heartbeats");
+    bool cylonsLast = true; int heartbeats = 0, statuses = 0; bool acked = false;
+    QList<quint64> modes;
+    for (const auto& frame : frames) {
+        cylonsLast &= !frame.headers.isEmpty() && frame.headers.back().first == "X-Cylons";
+        if (frame.type == "hb") ++heartbeats;
+        if (frame.type == "ack") acked = frame.seqid == 555 && frame.logid == 555 && frame.payload == "ext" &&
+            frame.headers.size() == 3 && frame.headers[0].first == "queue_length" && frame.headers[1].first == "client_handle_ms";
+        if (frame.service == StatusService) {
+            ++statuses;
+            Check(frame.headers.size() == 3 && frame.headers[0].first == "livesdk_ws_up_msg_id" &&
+                frame.headers[1].first == "livesdk_ws_up_client_time_ms", "Status uplinks carry the app's headers");
+        }
+    }
+    Check(cylonsLast && acked, "Every room socket frame carries X-Cylons last, and room messages are acked");
+    Check(heartbeats >= 5 && heartbeats <= 7 && statuses == 2, "Heartbeats follow the server's 15 s interval; status every 30 s");
+    {
+        std::lock_guard lock(signMutex);
+        Check(batches.size() <= 6 && std::any_of(batches.begin(), batches.end(), [](const QStringList& b) {
+            return b.filter("hb").size() >= 3 && b.contains("st1") && b.contains("st2"); }),
+            "Heartbeats and status uplinks are signed a minute ahead in one request");
+        Check(std::all_of(signedItems.begin(), signedItems.end(), [](const auto& item) {
+            return item.id == "handshake" ? item.url.contains("identity=anchor") && !item.hasBody
+                : item.url == "wss://webcast-ws.tiktokv.com/webcast/im/ws_proxy/" && item.hasBody; }),
+            "Frames are signed over their payload with the query-less socket URL");
+        Check(uplinks.isEmpty(), "No HTTP status uplink while the socket is up");
+    }
+
+    // While the socket cannot connect, status goes over HTTP; the reconnects report the last error.
+    std::atomic_bool stopDown{false};
+    QList<qint64> downUplinks;
+    bool downPayloads = true;
+    tiktok_anchor::Hooks down = hooks;
+    const auto downStarted = std::chrono::steady_clock::now();
+    down.nowMs = [&] { return qint64(1798100000000) + 100 * std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - downStarted).count(); };
+    down.uplink = [&](qint64 seq, const QByteArray& payload, const QString& msgId, qint64) {
+        std::lock_guard lock(signMutex);
+        downPayloads &= !payload.isEmpty() && msgId.size() == 36;
+        downUplinks.push_back(seq); };
+    down.socketUrlOverride = QUrl(QStringLiteral("ftp://127.0.0.1/unreachable/"));   // fails at once
+    std::thread downRunner([&] { tiktok_anchor::RunTikTokAnchorSocket(live, stopDown, down); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    stopDown = true;
+    downRunner.join();
+    {
+        std::lock_guard lock(signMutex);
+        Check(downPayloads && downUplinks.size() >= 2 && downUplinks[0] == 1 && downUplinks[1] == 2,
+            "Status goes to /webcast/room/uplink/ while the room socket is down");
+    }
+    std::cout << "PASS: Android LIVE room socket handshake, frames, acks, batched signing and HTTP fallback\n";
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -2135,6 +2491,7 @@ int main(int argc, char **argv)
         LiveSettingsFixtures();
         LiveStatsFixture();
         ChatFixtures();
+        AnchorSocketFixtures();
         std::cout << "PASS: cookies, device envelope, desktop/mobile wire formats, create recovery, cleanup, and Android frame signatures\n";
         return 0;
     } catch (const std::exception &e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }

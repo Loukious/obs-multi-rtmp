@@ -31,6 +31,9 @@ QVector<TikTokStudioGameTag> fetch_tiktok_game_tags(const QByteArray &cookie_jar
 QString update_tiktok_live_category(TikTokStudioAccountCredentials account, const QString &room_id,
     const QString &anchor_id, const QString &topic_id, const QString &game_id);
 QString ping_tiktok_live(TikTokStudioLive &live, int status);
+// The Android app's HTTP fallback for room-socket messages (the anchor status) while the socket is down.
+QString send_tiktok_room_uplink(TikTokStudioLive &live, qint64 seq_id, quint32 service, const QByteArray &payload,
+    const QString &msg_id, qint64 request_time_ms);
 QString end_tiktok_live(TikTokStudioLive &live);
 // A response body in the content encoding the server named (gzip, deflate or br); *ok is false
 // when it cannot be decoded within the response limit.

@@ -7,6 +7,8 @@
 #include "tiktok_studio_account.hpp"
 
 #include <QByteArray>
+#include <QHash>
+#include <QList>
 #include <QString>
 #include <QJsonObject>
 
@@ -44,9 +46,28 @@ struct TikTokRequestSignatureHeaders {
 	}
 };
 
+// X-Cylons for Android websocket handshakes and uplink frames, by item ID.
+struct TikTokWebSocketSignatureItem {
+	QString id, url;
+	qint64 timestamp_seconds = 0;
+	QByteArray body;
+	bool has_body = false;    // frames: the payload; the handshake has none
+};
+struct TikTokWebSocketSignatures {
+	QHash<QString, QByteArray> cylons;
+	RapidApiQuota quota;
+	QString error;
+	bool transient = false;
+};
+
 class RapidApiRequestSigner final {
 public:
 	static TikTokRequestSignatureHeaders fetch(const HostedSigningServiceConfig &service,
 		const TikTokRequestSignatureInput &input);
+	// /signatures/batch with independent items, each signed once at its own timestamp.
+	static TikTokWebSocketSignatures fetch_websocket(const HostedSigningServiceConfig &service,
+		const QList<TikTokWebSocketSignatureItem> &items);
+	static TikTokWebSocketSignatures parse_websocket_response(const QByteArray &body, long http_status,
+		const QList<TikTokWebSocketSignatureItem> &items);
 	static TikTokRequestSignatureHeaders parse_response(const QByteArray &body, long http_status);
 };

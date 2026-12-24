@@ -1934,6 +1934,36 @@ QString ping_tiktok_live(TikTokStudioLive &live, int status)
     return heartbeat_sync(session, &live.account, live.room_id, live.stream_id, status);
 }
 
+// POST /webcast/room/uplink/: the Android app's fallback for room-socket messages while its socket is
+// down (LiveWebSocketApi.fallbackSendMessage), in its Retrofit field order with OkHttp's form encoding.
+QString send_tiktok_room_uplink(TikTokStudioLive &live, qint64 seq_id, quint32 service, const QByteArray &payload,
+    const QString &msg_id, qint64 request_time_ms)
+{
+    CurlSession session(live.account.cookie_jar);
+    const QList<QPair<QByteArray, QByteArray>> fields{{"seq_id", QByteArray::number(seq_id)},
+        {"service", QByteArray::number(service)}, {"method", "1"}, {"payload_encoding", "pb_base64"},
+        {"payload", payload.toBase64()}, {"header_msg_id", msg_id.toUtf8()},
+        {"request_time_ms", QByteArray::number(request_time_ms)}, {"trace_enable", "0"}};
+    QByteArray body;
+    for (const auto &[key, value] : fields)
+        body += (body.isEmpty() ? "" : "&") + key + '=' + QUrl::toPercentEncoding(QString::fromUtf8(value), "*");
+    QString last_error;
+    for (const QString &host : webcast_hosts(live.account)) {
+        const SignedRequestResult response = signed_request(session, live.account, "POST",
+            QStringLiteral("https://%1/webcast/room/uplink/").arg(host), studio_params(live.account), body,
+            "application/x-www-form-urlencoded; charset=UTF-8", {}, 5000);
+        const QByteArray updated_cookies = session.cookies();
+        if (!updated_cookies.isEmpty()) live.account.cookie_jar = updated_cookies;
+        if (!response.error.isEmpty()) {
+            if (last_error.isEmpty()) last_error = response.error;
+            if (!response.retryable) return response.error;
+            continue;
+        }
+        return webcast_error(response.object, QStringLiteral("TikTok LIVE status"));
+    }
+    return last_error.isEmpty() ? QStringLiteral("TikTok LIVE status failed.") : last_error;
+}
+
 TikTokLiveStats fetch_tiktok_live_stats(TikTokStudioAccountCredentials account, const QString& room)
 {
     if (room.isEmpty() || account.cookie_jar.isEmpty() || tiktok_cancel_requested()) return {};
