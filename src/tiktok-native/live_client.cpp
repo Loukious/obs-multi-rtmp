@@ -28,6 +28,7 @@
 #include <QTimeZone>
 #include <QUrlQuery>
 #include <QUuid>
+#include <QSet>
 #include <QFile>
 #include <QHash>
 #include <QDir>
@@ -1202,14 +1203,81 @@ QString stream_id_from(const QJsonObject &room)
 	return value;
 }
 
+// The fields in a Java HashMap's iteration order, the order TikTok's Android forms are sent in: it
+// depends only on the keys (String.hashCode, the table size), with insertion order within a bucket.
+// Checked against the app's own ping form.
+Params java_hashmap_order(const Params &fields)
+{
+	qsizetype size = 16;
+	while (fields.size() > size * 3 / 4) size *= 2;
+	const auto bucket = [size](const QString &key) {
+		quint32 hash = 0;
+		for (const QChar c : key) hash = 31 * hash + c.unicode();
+		return (hash ^ (hash >> 16)) & quint32(size - 1);
+	};
+	Params result = fields;
+	std::stable_sort(result.begin(), result.end(), [&](const auto &a, const auto &b) { return bucket(a.first) < bucket(b.first); });
+	return result;
+}
+
+// The app's go-live session ID ("goLiveSession_<uuid>_<ms>_<0..99>"), made at create and sent with every
+// anchor ping until the finish. A room resumed in a later run gets a new one.
+std::mutex go_live_mutex;
+QHash<QString, QString> go_live_sessions;
+QSet<QString> stream_status_started;
+
+QString new_go_live_session_id()
+{
+	return QStringLiteral("goLiveSession_%1_%2_%3").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))
+		.arg(QDateTime::currentMSecsSinceEpoch()).arg(QRandomGenerator::global()->bounded(100));
+}
+
+QString go_live_session(const QString &room_id)
+{
+	std::lock_guard lock(go_live_mutex);
+	auto &id = go_live_sessions[room_id];
+	if (id.isEmpty()) id = new_go_live_session_id();
+	return id;
+}
+
+bool android_account(const TikTokStudioAccountCredentials &account)
+{
+	return account.mobile && !mobile_is_ios(account.device_profile);
+}
+
+// GET /webcast/room/stream_status/ as the Android app sends it (1 = pushing, 3 = ended).
+void stream_status_sync(CurlSession &session, TikTokStudioAccountCredentials *account,
+	const QString &room_id, const QString &stream_id, int status)
+{
+	Params params = studio_params(*account);
+	params += Params{{QStringLiteral("room_id"), room_id}, {QStringLiteral("status"), QString::number(status)},
+		{QStringLiteral("stream_id"), stream_id}, {QStringLiteral("timestamp"), QString::number(QDateTime::currentMSecsSinceEpoch())}};
+	const QStringList hosts = webcast_hosts(*account);
+	if (hosts.isEmpty()) return;
+	signed_request(session, *account, "GET", QStringLiteral("https://%1/webcast/room/stream_status/").arg(hosts.front()),
+		params, {}, {}, {}, 5000);
+	const QByteArray updated_cookies = session.cookies();
+	if (!updated_cookies.isEmpty())
+		account->cookie_jar = updated_cookies;
+}
+
 QString heartbeat_sync(CurlSession &session, TikTokStudioAccountCredentials *account,
 	const QString &room_id, const QString &stream_id, int status, bool *room_is_living = nullptr)
 {
 	if (room_is_living)
 		*room_is_living = false;
 	Params params = studio_params(*account);
-	const Params data{{QStringLiteral("status"), QString::number(status)},
+	const bool android = android_account(*account);
+	Params data{{QStringLiteral("status"), QString::number(status)},
 		{QStringLiteral("room_id"), room_id}, {QStringLiteral("stream_id"), stream_id}};
+	if (android)
+		// TikTok 48.3.3's own ping form: reason_no 1 = ended by the anchor (the finish's default);
+		// bit_rate is 0 without push stats.
+		data = java_hashmap_order(Params{{QStringLiteral("room_id"), room_id}, {QStringLiteral("status"), QString::number(status)},
+			{QStringLiteral("stream_id"), stream_id}, {QStringLiteral("reason_no"), status == 4 ? QStringLiteral("1") : QStringLiteral("0")},
+			{QStringLiteral("bit_rate"), QStringLiteral("0")}, {QStringLiteral("report_mode"), QStringLiteral("0")},
+			{QStringLiteral("request_time_ms"), QString::number(QDateTime::currentMSecsSinceEpoch())},
+			{QStringLiteral("go_live_session_id"), go_live_session(room_id)}});
 	const QByteArray body = encode_params(data);
 	QString last_error;
 	for (const QString &host : webcast_hosts(*account)) {
@@ -1231,6 +1299,14 @@ QString heartbeat_sync(CurlSession &session, TikTokStudioAccountCredentials *acc
 		if (room_is_living)
 			*room_is_living = response.object.value(QStringLiteral("status_code")).toVariant().toString()
 				== QStringLiteral("4003150");
+		bool first = false;
+		if (android && status == 2) {
+			std::lock_guard lock(go_live_mutex);
+			first = !stream_status_started.contains(room_id);
+			stream_status_started.insert(room_id);
+		}
+		// The app reports the push as started (stream_status 1) after its first ping.
+		if (first) stream_status_sync(session, account, room_id, stream_id, 1);
 		return {};
 	}
 	return last_error.isEmpty() ? QStringLiteral("TikTok LIVE heartbeat failed.") : last_error;
@@ -1239,7 +1315,8 @@ QString heartbeat_sync(CurlSession &session, TikTokStudioAccountCredentials *acc
 void pre_finish_sync(CurlSession &session, TikTokStudioAccountCredentials *account,
 	const QString &room_id)
 {
-	if (!account || account->mobile)
+	// LIVE Studio and the Android app ask before finishing (iOS is not traced).
+	if (!account || (account->mobile && !android_account(*account)))
 		return;
 	const QStringList hosts = webcast_hosts(*account);
 	if (hosts.isEmpty())
@@ -1250,7 +1327,8 @@ void pre_finish_sync(CurlSession &session, TikTokStudioAccountCredentials *accou
 	// Some accounts reject it even though the finish request succeeds.
 	signed_request(session, *account, "GET",
 		QStringLiteral("https://%1/webcast/room/anchor_pre_finish/").arg(hosts.front()),
-		params, {}, "application/x-www-form-urlencoded; charset=UTF-8", {{"Accept", "application/json"}}, 2500);
+		params, {}, "application/x-www-form-urlencoded; charset=UTF-8",
+		account->mobile ? Headers{} : Headers{{"Accept", "application/json"}}, 2500);
 	const QByteArray updated_cookies = session.cookies();
 	if (!updated_cookies.isEmpty())
 		account->cookie_jar = updated_cookies;
@@ -1402,7 +1480,8 @@ LiveSyncResult prepare_live_room_sync(CurlSession &session, TikTokStudioAccountC
 		return result;
 	}
 	account.user_id = result.live.owner_user_id;
-	if (send_prepare_heartbeat)
+	// The Android app has no prepare state: its first ping says living once the push runs.
+	if (send_prepare_heartbeat && !android_account(account))
 		result.error = heartbeat_sync(session, &account, result.live.room_id, result.live.stream_id, 1);
 	result.live.account = account;
 	return result;
@@ -1452,8 +1531,15 @@ LiveSyncResult start_live_sync(TikTokStudioAccountCredentials account, const QSt
 		{QStringLiteral("multi_stream_source"), QStringLiteral("1")},
 		{QStringLiteral("is_group_live_session"), QStringLiteral("false")},
 		{QStringLiteral("rtc_net_enabled"), QStringLiteral("false")}};
+	QString go_live_session_id;
 	if (account.mobile)
 		data = mobile_create_form(title, hashtag_id, game_tag_id, account.device_profile, mature, QDateTime::currentMSecsSinceEpoch(), dual_layout, settings);
+	if (android_account(account)) {
+		// The app makes its go-live session ID at create; its create form is a HashMap too.
+		go_live_session_id = new_go_live_session_id();
+		data.append({QStringLiteral("go_live_session_id"), go_live_session_id});
+		data = java_hashmap_order(data);
+	}
     else {
         // Visible to everyone. LIVE Studio names a bitrate class only for a game.
         data.append(QPair<QString, QString>{"visible_scope_type", "0"});
@@ -1465,6 +1551,10 @@ LiveSyncResult start_live_sync(TikTokStudioAccountCredentials account, const QSt
         const auto conflict = tiktok_live_settings_conflict(settings, tiktok_studio_room_object(room));
         auto prepared = prepare_live_room_sync(session, account, room, host, conflict.isEmpty(), dual_layout);
         prepared.live.created_by_us = true;
+        if (!go_live_session_id.isEmpty() && !prepared.live.room_id.isEmpty()) {
+            std::lock_guard lock(go_live_mutex);
+            go_live_sessions[prepared.live.room_id] = go_live_session_id;
+        }
         // The caller ends this newly created room before any encoder packets
         // can be sent. Missing room_auth metadata is not a contradiction.
         if (!conflict.isEmpty()) prepared.error = conflict;
@@ -1892,6 +1982,19 @@ QString end_tiktok_live(TikTokStudioLive &live)
     CurlSession session(live.account.cookie_jar);
     pre_finish_sync(session, &live.account, live.room_id);
     const QString first = heartbeat_sync(session, &live.account, live.room_id, live.stream_id, 4);
+    if (android_account(live.account)) {
+        // TikTok 48.3.3 sends one finish ping (retried once when it fails), then stream_status 3.
+        QString finish = first;
+        if (!finish.isEmpty() && !tiktok_studio_session_is_stale_error(finish))
+            finish = heartbeat_sync(session, &live.account, live.room_id, live.stream_id, 4);
+        if (finish.isEmpty())
+            stream_status_sync(session, &live.account, live.room_id, live.stream_id, 3);
+        if (finish.isEmpty() || tiktok_studio_session_is_stale_error(finish)) {
+            live.room_id.clear();
+            return {};
+        }
+        return finish;
+    }
     // LIVE Studio sends one finish heartbeat, and repeats it only when that failed.
     if (!live.account.mobile && (first.isEmpty() || tiktok_studio_session_is_stale_error(first))) {
         live.room_id.clear();

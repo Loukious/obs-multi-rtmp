@@ -231,6 +231,8 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
     account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tdummy\n"
         ".tiktok.com\tTRUE\t/\tTRUE\t0\tstore-idc\tc-alisg\n";
     int creates = 0, finishes = 0, prepares = 0;
+    QString createSession, finishSession;
+    QStringList streamStatuses;
     bool created = false;
     QByteArray signedBody, signedUrl;
     QJsonObject room{{"id_str", "9001"}, {"stream_id_str", "9002"}, {"owner_user_id_str", "9003"},
@@ -339,6 +341,9 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
             }
             if (mobile) {
                 Check(!form.hasQueryItem("live_studio") && !query.hasQueryItem("live_mode"), "Android camera LIVE excludes desktop fields");
+                createSession = form.queryItemValue("go_live_session_id");
+                Check(QRegularExpression("^goLiveSession_[0-9a-f-]{36}_\\d{13}_\\d{1,2}$").match(createSession).hasMatch(),
+                    "The Android create form carries the app's go-live session ID");
                 Check(form.queryItemValue("chat_l_2") == "1" && form.queryItemValue("age_restricted") == "4", "mobile LIVE options");
                 Check(body == signedBody && url.toEncoded() == signedUrl, "sign exactly the transmitted mobile URL and body");
                 bool gorgon = false;
@@ -353,8 +358,12 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
             return {200, Json({{"status_code", 0}, {"data", created ? QJsonObject{{"room", room}} : QJsonObject{}}})};
         if (path == "/webcast/room/ping/anchor/") {
             QUrlQuery form(QString::fromUtf8(body));
-            if (form.queryItemValue("status") == "4") ++finishes;
+            if (form.queryItemValue("status") == "4") { ++finishes; finishSession = form.queryItemValue("go_live_session_id"); }
             if (form.queryItemValue("status") == "1") ++prepares;
+            return {200, "{\"status_code\":0}"};
+        }
+        if (path == "/webcast/room/stream_status/") {
+            streamStatuses.append(QUrlQuery(url).queryItemValue("status"));
             return {200, "{\"status_code\":0}"};
         }
         if (path == "/webcast/room/anchor_pre_finish/") return {200, "{\"status_code\":0}"};
@@ -367,9 +376,13 @@ void LiveFixtures(bool mobile, bool lostResponse, bool incompleteRoom,
     Check(live.room_id == "9001" && live.stream_id == "9002", "room IDs retained even for cleanup after bad response");
     Check(live.account.username == "fixture_host", "Use the room owner's TikTok handle for the chat room label");
     if (incompleteRoom) Check(!error.isEmpty(), "bad RTMP URL fails startup");
-    else Check(error.isEmpty() && live.key == "key?fixture=1" && prepares == 1, "create/prepare returns usable RTMP credentials");
-    Check(end_tiktok_live(live).isEmpty() && finishes == (mobile ? 2 : 1) && live.room_id.isEmpty(), "end sends the finish ping and clears owned room");
-    Check(end_tiktok_live(live).isEmpty() && finishes == (mobile ? 2 : 1), "end is idempotent");
+    // The Android app has no prepare ping; LIVE Studio prepares once.
+    else Check(error.isEmpty() && live.key == "key?fixture=1" && prepares == (mobile ? 0 : 1), "create/prepare returns usable RTMP credentials");
+    Check(end_tiktok_live(live).isEmpty() && finishes == 1 && live.room_id.isEmpty(), "end sends the finish ping and clears owned room");
+    Check(end_tiktok_live(live).isEmpty() && finishes == 1, "end is idempotent");
+    if (mobile && !incompleteRoom)
+        Check(streamStatuses == QStringList{"3"} && !createSession.isEmpty() && finishSession == createSession,
+            "Android ends with stream_status 3, in the go-live session it created");
 }
 
 void GameCatalogueFixtures()
@@ -1863,7 +1876,7 @@ void LiveSettingsFixtures()
         };
         QString error;
         auto live = create_tiktok_live(account, "fixture", "6", "0", false, &error, false, {false, false, "both"});
-        if (resume) Check(creates == 0 && prepares == 1 && error.isEmpty() && !live.created_by_us, "Resuming keeps existing room settings without attempting an update or new room");
+        if (resume) Check(creates == 0 && prepares == (mobile ? 0 : 1) && error.isEmpty() && !live.created_by_us, "Resuming keeps existing room settings without attempting an update or new room");
         else Check(creates == 1 && prepares == 0 && live.created_by_us && error.contains("gifts and comments"), "Explicit server contradictions fail before preparation while retaining ownership for cleanup");
         creates = 0;
         live = create_tiktok_live(account, "fixture", "6", "0", false, &error, false, {true, true, "invalid"});
