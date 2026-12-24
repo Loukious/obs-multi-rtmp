@@ -1729,6 +1729,7 @@ void PassportTokenFixtures()
         "tt-ticket-guard-client-data", "X-Tt-Token", "tt-ticket-guard-version", "passport-sdk-version"},
         "A guarded path carries the ticket guard's client data");
     const QByteArray raw = QByteArray::fromBase64(HeaderValue(create, "tt-ticket-guard-client-data"));
+    Check(!raw.contains('='), "Gson writes the signature's Base64 padding as \\u003d");
     Check(raw.startsWith("{\"req_content\":\"ticket,path,timestamp\",\"req_sign\":\"") &&
         raw.endsWith("\",\"timestamp\":1766600000,\"ts_sign\":\"\"}"), "ClientData is written in Gson's field order");
     const QByteArray der = QByteArray::fromBase64(QJsonDocument::fromJson(raw).object().value("req_sign").toString().toLatin1());

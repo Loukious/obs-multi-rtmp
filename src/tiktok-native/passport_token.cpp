@@ -227,7 +227,8 @@ QByteArray tiktok_passport_client_data(const QString& deviceId, const QByteArray
             signature = (QByteArray(1, '\x30') + char(body.size()) + body).toBase64();
         }
     }
-    // ClientData in Gson's field order.
+    // ClientData in Gson's field order; a default Gson writes '=' (the Base64 padding) as \u003d.
+    signature.replace("=", "\\u003d");
     const QByteArray json = "{\"req_content\":\"ticket,path,timestamp\",\"req_sign\":\"" + signature + "\",\"timestamp\":" +
         QByteArray::number(timestampSeconds) + ",\"ts_sign\":\"\"}";
     return json.toBase64();
