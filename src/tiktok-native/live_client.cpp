@@ -8,6 +8,7 @@
 #include "tiktok_studio_device.hpp"
 #include "tiktok_studio_session.hpp"
 #include "mobile_profile.hpp"
+#include "client_versions.hpp"
 #include "mobile_device.hpp"
 #include "sdk_session_store.hpp"
 #include "request_cancellation.hpp"
@@ -134,7 +135,7 @@ public:
 				cookie_header = value;
 				continue;
 			}
-			header_list = curl_slist_append(header_list, (name + ": " + value).constData());
+			header_list = curl_slist_append(header_list, (value.isEmpty() ? name + ":" : name + ": " + value).constData());
 		}
 		if (!has_cookie_header && is_tiktok_session_host(parsed.host()))
 			cookie_header = tiktok_session_cookie_header(jar);
@@ -217,6 +218,18 @@ QByteArray axios_query(const Params &params)
 	for (const auto &[name, value] : params) {
 		if (!query.isEmpty()) query += '&';
 		query += QUrl::toPercentEncoding(name) + '=' + QUrl::toPercentEncoding(value, "!'()*:$,").replace("%20", "+");
+	}
+	return query;
+}
+
+// As TikTok's Android app encodes a query (Android's Uri.encode): letters, digits and -_.!~*'() stay,
+// everything else is escaped, a space as %20.
+QByteArray android_query(const Params &params)
+{
+	QByteArray query;
+	for (const auto &[name, value] : params) {
+		if (!query.isEmpty()) query += '&';
+		query += QUrl::toPercentEncoding(name, "!*'()") + '=' + QUrl::toPercentEncoding(value, "!*'()");
 	}
 	return query;
 }
@@ -700,15 +713,15 @@ QByteArray studio_clock()
 }
 
 // TTNet's trace ID: time (ms, low 32 bits), "10", device ID, one varying byte and app ID in hex,
-// then the first half again.
-QByteArray studio_trace_id(const QString &device_id)
+// then the first half again. The same on Windows (8311) and Android (1233).
+QByteArray studio_trace_id(const QString &device_id, int aid = 8311)
 {
 	bool valid = false;
 	const qulonglong device = device_id.toULongLong(&valid);
 	if (!valid || !device) return {};
 	const auto hex = [](qulonglong value, int width) { return QByteArray::number(value, 16).rightJustified(width, '0'); };
 	const QByteArray trace = hex(static_cast<quint32>(QDateTime::currentMSecsSinceEpoch()), 8) + "10" + hex(device, 16) +
-		hex(QRandomGenerator::global()->bounded(256), 2) + hex(8311, 4);
+		hex(QRandomGenerator::global()->bounded(256), 2) + hex(aid, 4);
 	return "00-" + trace + '-' + trace.left(16) + "-01";
 }
 
@@ -741,6 +754,49 @@ Headers studio_headers(StudioRequest kind, const QByteArray &method, const QByte
 	return headers;
 }
 
+// What TikTok 48.2.4's network stack (TTNet) sends with a foreground app request, in its order, read
+// from the app's own request header lists. libcurl places the Cookie header itself. The app's PNS
+// region headers carry the phone's location and its token/ticket-guard headers need the app's own
+// login, so neither is sent. Accept-Encoding leaves out the app's "br": this libcurl cannot decode it.
+Headers android_request_headers(const TikTokStudioAccountCredentials &account, const QByteArray &content_type,
+	const QByteArray &body_stub, const Headers &extra_headers, const TikTokRequestSignatureHeaders &signatures)
+{
+	const QJsonObject release = tiktok_android_release();
+	const auto version = [&](const char *key) { return release.value(key).toString().toUtf8(); };
+	Headers headers{{"x-bd-kmsv", "0"}, {"X-SS-REQ-TICKET", QByteArray::number(QDateTime::currentMSecsSinceEpoch())},
+		{"x-tt-pba-encode", "4020"}, {"sdk-version", "2"}, {"passport-sdk-version", "1"}, {"oec-cs-si-a", "2"},
+		{"oec-cs-sdk-version", version("oec_cs_sdk_version")}, {"oec-vc-sdk-version", version("oec_vc_sdk_version")},
+		{"x-vc-bdturing-sdk-version", version("bdturing_sdk_version")},
+		{"x-tt-request-tag", "n=0;nr=011;bg=0;rs=112;s=-1;p=0"}};
+	if (!content_type.isEmpty()) {
+		headers.push_back({"Content-Type", content_type});
+		if (!body_stub.isEmpty())
+			headers.push_back({"X-SS-STUB", body_stub.toUpper()});   // the app writes the body's MD5 in capitals
+	}
+	const QString region = account.store_region.isEmpty() ? tiktok_country_code(QString::fromUtf8(cookie_value(account.cookie_jar, "store-country-code"))) : account.store_region;
+	if (!region.isEmpty()) {
+		headers.push_back({"x-tt-store-region", region.toUtf8()});
+		if (const QByteArray source = cookie_value(account.cookie_jar, "store-country-code-src"); !source.isEmpty())
+			headers.push_back({"x-tt-store-region-src", source});
+	}
+	headers += Headers{{"rpc-persist-pyxis-policy-v-tnc", "1"}, {"X-SS-DP", "1233"}};
+	if (const QByteArray trace = studio_trace_id(account.device_id, 1233); !trace.isEmpty())
+		headers.push_back({"x-tt-trace-id", trace});
+	headers += Headers{{"User-Agent", mobile_user_agent(account.device_profile)}, {"Accept-Encoding", "gzip, deflate"},
+		{"X-Argus", signatures.x_argus}, {"X-Gorgon", signatures.x_gorgon}, {"X-Khronos", signatures.x_khronos},
+		{"X-Ladon", signatures.x_ladon},
+		{"Accept", ""}};   // no value: libcurl leaves out its own "Accept: */*"
+	// A request's own headers keep the app's place for a known name, else follow x-tt-request-tag.
+	qsizetype at = 10;
+	for (const auto &[name, value] : extra_headers) {
+		const auto known = std::find_if(headers.begin(), headers.end(),
+			[&](const auto &header) { return header.first.compare(name, Qt::CaseInsensitive) == 0; });
+		if (known != headers.end()) known->second = value;
+		else headers.insert(at++, {name, value});
+	}
+	return headers;
+}
+
 SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCredentials &account,
 	const QByteArray &method, const QString &url, const Params &params, const QByteArray &body = {},
 	const QByteArray &content_type = "application/x-www-form-urlencoded; charset=UTF-8",
@@ -750,7 +806,8 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	if (tiktok_cancel_requested()) { result.error = "TikTok request cancelled."; return result; }
 	const StudioRequest kind = studio_request_kind(url);
 	const bool axios = !account.mobile && (kind == StudioRequest::App || kind == StudioRequest::Account);
-	const QByteArray query = axios ? axios_query(params) : encode_params(params);
+	const bool android = account.mobile && !mobile_is_ios(account.device_profile);
+	const QByteArray query = axios ? axios_query(params) : android ? android_query(params) : encode_params(params);
 	TikTokRequestSignatureInput input;
 	input.timestamp_seconds = QDateTime::currentSecsSinceEpoch();
 	input.device_id = account.device_id;
@@ -769,7 +826,11 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	if (!account.mobile) input.app_version = normalized_version(account.live_studio_version);
 	input.url = QString::fromUtf8(request_url(url, query));
 	input.body = body;
-	if (account.mobile) {
+	if (android) {
+		input.headers = {{"user-agent", QString::fromUtf8(mobile_user_agent(account.device_profile))}};
+		if (method == "POST" || !body.isEmpty())
+			input.headers.insert("content-type", QString::fromUtf8(content_type));
+	} else if (account.mobile) {
 		input.headers = {{"user-agent", QString::fromUtf8(mobile_user_agent(account.device_profile))},
 			{"accept", "application/json"}, {"accept-language", "en-US"},
 			{"sdk_aid", "1233"}, {"X-SS-DP", "1233"}};
@@ -801,25 +862,31 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 		return result;
 	}
 	Headers headers;
-	if (!account.mobile) {
+	if (android) {
+		// TTNet sends a Content-Type only with a body.
+		headers = android_request_headers(account, method == "POST" || !body.isEmpty() ? content_type : QByteArray(),
+			input.body_stub, extra_headers, signatures);
+	} else if (!account.mobile) {
 		headers = studio_headers(kind, method, content_type, account);
 	} else {
 		for (auto it = input.headers.begin(); it != input.headers.end(); ++it)
 			headers.append({it.key().toUtf8(), it.value().toString().toUtf8()});
 		headers.push_back({"X-Gorgon", signatures.x_gorgon});
 	}
-	for (const auto& [name, value] : extra_headers) {
-		headers.removeIf([&](const auto& header) { return header.first.compare(name, Qt::CaseInsensitive) == 0; });
-		headers.push_back({name, value});
+	if (!android) {
+		for (const auto& [name, value] : extra_headers) {
+			headers.removeIf([&](const auto& header) { return header.first.compare(name, Qt::CaseInsensitive) == 0; });
+			headers.push_back({name, value});
+		}
+		headers.push_back({"X-Khronos", signatures.x_khronos});
+		headers.push_back({"X-Ladon", signatures.x_ladon});
+		headers.push_back({"X-Argus", signatures.x_argus});
+		if (!input.body_stub.isEmpty())
+			headers.push_back({"X-SS-Stub", input.body_stub});
+		const QString region = account.store_region.isEmpty() ? tiktok_country_code(QString::fromUtf8(cookie_value(account.cookie_jar, "store-country-code"))) : account.store_region;
+		if (!region.isEmpty())
+			headers.push_back({"X-TT-Store-Region", region.toUtf8()});
 	}
-	headers.push_back({"X-Khronos", signatures.x_khronos});
-	headers.push_back({"X-Ladon", signatures.x_ladon});
-	headers.push_back({"X-Argus", signatures.x_argus});
-	if (!input.body_stub.isEmpty())
-		headers.push_back({"X-SS-Stub", input.body_stub});
-	const QString region = account.store_region.isEmpty() ? tiktok_country_code(QString::fromUtf8(cookie_value(account.cookie_jar, "store-country-code"))) : account.store_region;
-	if (!region.isEmpty())
-		headers.push_back({"X-TT-Store-Region", region.toUtf8()});
 	HttpResult response = session.request(method, request_url(url, query), headers, body,
 		account.mobile ? mobile_user_agent(account.device_profile) : studio_user_agent(account.live_studio_version), timeout_ms);
     result.dns_failure = response.curl_code == CURLE_COULDNT_RESOLVE_HOST;

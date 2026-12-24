@@ -42,6 +42,10 @@ inline QJsonObject builtin_android()
 		{"applog_git_hash", "2830775"},
 		{"applog_sdk_version", "2.5.14.9"},
 		{"applog_sdk_version_code", 205140990},
+		// Versions the app's network interceptors send on every request.
+		{"oec_cs_sdk_version", "v10.03.06-ov-android_V37"},
+		{"oec_vc_sdk_version", "3.2.4.i18n"},
+		{"bdturing_sdk_version", "2.4.4.i18n"},
 	};
 }
 
@@ -87,7 +91,7 @@ inline QJsonObject valid_android(const QJsonValue &value)
 	for (const auto key : {"app_version", "version_code", "manifest_version_code", "update_version_code",
 			       "ttnet_version", "cronet_version", "cronet_user_agent", "webcast_sdk_version",
 			       "effect_sdk_version", "header_sdk_version", "media_sdk_version", "applog_git_hash",
-			       "applog_sdk_version"}) {
+			       "applog_sdk_version", "oec_cs_sdk_version", "oec_vc_sdk_version", "bdturing_sdk_version"}) {
 		const auto item = input.value(key);
 		if (item.isString() && item.toString().size() <= 200)
 			result[key] = item.toString();

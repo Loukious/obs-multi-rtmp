@@ -1161,7 +1161,7 @@ void RoutingAndErrorFixtures()
                 Check(query.queryItemValue("priority_region") == (mobile ? "us" : ""), "Region bootstrap uses captured Android priority or blank Studio priority, never store country");
                 return {200, R"({"status_code":0,"data":{"priority_region":"fr","store_region":"tn"}})"};
             }
-            Check(query.queryItemValue("priority_region") == "fr" && headers.contains({"X-TT-Store-Region", "gb"}), "Discovered priority and account store region stay separate");
+            Check(query.queryItemValue("priority_region") == "fr" && std::any_of(headers.begin(), headers.end(), [](const auto& header) { return header.first.compare("X-TT-Store-Region", Qt::CaseInsensitive) == 0 && header.second == "gb"; }), "Discovered priority and account store region stay separate");
             if (url.path() == "/webcast/room/continue/") { ++continuations; return {200, R"({"status_code":0,"data":{}})"}; }
             if (url.path() == "/webcast/room/create/") {
                 ++creates; Check(method == "POST", "Room creation uses POST");
@@ -1475,6 +1475,92 @@ void StudioWireFixtures()
             query.contains("&browser_version=5.0+(Windows+NT+10.0%3B+Win64%3B+x64)+AppleWebKit%2F537.36+(KHTML,+like+Gecko)+") &&
             !query.contains("priority_region"), "The query is encoded as axios does and leaves out an unknown region");
     }
+}
+
+// An Android request as TikTok 48.2.4's network stack (TTNet) sends it, read through real libcurl.
+void AndroidWireFixtures()
+{
+    LoopbackServer server([](const QByteArray&) -> QByteArray {
+        return "Content-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"status_code\":0}"; });
+    TikTokStudioLive live;
+    auto& account = live.account;
+    account.mobile = true; account.rapidapi_key = "fixture"; account.region_checked = true;
+    account.device_id = "7100000000000000003"; account.install_id = "7100000000000000004";
+    auto profile = complete_mobile_device_profile({{"device_id", account.device_id}, {"install_id", account.install_id}});
+    auto fingerprint = profile.value("fingerprint").toObject();
+    fingerprint["model"] = "Pixel 8"; fingerprint["resolution"] = "1080*2400";
+    profile["fingerprint"] = fingerprint;
+    account.device_profile = profile;
+    account.live_webcast_host = "webcast16-normal-c-useast2a.tiktokv.com";
+    account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n.tiktok.com\tTRUE\t/\tTRUE\t0\tstore-country-code\ttn\n"
+        ".tiktok.com\tTRUE\t/\tTRUE\t0\tstore-country-code-src\tuid\n";
+    live.room_id = "9001"; live.stream_id = "9002";
+    QStringList signedQueries;
+    QList<QByteArray> signedBodies;
+    tiktok_http_fixture = [&](const QByteArray&, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) -> TikTokHttpFixtureResponse {
+        Check(url.path() == "/signatures", "Only the signer uses the fixture transport");
+        const auto request = QJsonDocument::fromJson(body).object();
+        if (request.contains("sdk_exchange")) return {400, "{}"};
+        signedQueries.append(request.value("url").toString().section('?', 1));
+        signedBodies.append(QByteArray::fromBase64(request.value("body_base64").toString().toLatin1()));
+        return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a","x-gorgon":"g"})"};
+    };
+    tiktok_http_loopback_port = server.port;
+    end_tiktok_live(live);
+    QString error;
+    lookup_tiktok_username(account, &error);
+    tiktok_http_loopback_port = 0;
+    tiktok_http_fixture = {};
+    auto requests = server.Requests();
+    requests.removeIf([](const QByteArray& request) { return request.contains("/get_domains/"); }); // never signed
+    Check(requests.size() >= 2 && signedQueries.size() == requests.size(), "Each Android request is signed and sent once");
+    const QList<QByteArray> order{"x-bd-kmsv", "x-ss-req-ticket", "x-tt-pba-encode", "sdk-version", "passport-sdk-version",
+        "oec-cs-si-a", "oec-cs-sdk-version", "oec-vc-sdk-version", "x-vc-bdturing-sdk-version", "x-tt-request-tag",
+        "content-type", "x-ss-stub", "x-tt-store-region", "x-tt-store-region-src", "rpc-persist-pyxis-policy-v-tnc", "x-ss-dp",
+        "x-tt-trace-id", "user-agent", "accept-encoding", "x-argus", "x-gorgon", "x-khronos", "x-ladon"};
+    bool posted = false;
+    for (qsizetype index = 0; index < requests.size(); ++index) {
+        const auto lines = requests.at(index).split('\n');   // the server keeps the head only
+        const auto body = signedBodies.at(index);
+        QMap<QByteArray, QByteArray> headers;
+        QList<QByteArray> names;
+        for (qsizetype line = 1; line < lines.size(); ++line) {
+            const auto colon = lines.at(line).indexOf(':');
+            const auto name = lines.at(line).left(colon).trimmed().toLower();
+            headers.insert(name, lines.at(line).mid(colon + 1).trimmed());
+            if (order.contains(name)) names.append(name);
+        }
+        const auto target = lines.first().split(' ').value(1);
+        const auto query = target.mid(target.indexOf('?') + 1);
+        const bool post = lines.first().startsWith("POST");
+        posted = posted || post;
+        Check(signedQueries.at(index) == QString::fromLatin1(query), "The Android signature covers the exact query sent");
+        Check(!headers.contains("accept") && !headers.contains("accept-language") && !headers.contains("sdk_aid") &&
+            !headers.contains("webcast-ntp-t0"), "Android requests carry no browser or LIVE Studio headers");
+        Check(headers.contains("content-type") == post, "Only an Android request with a body names a content type");
+        if (post)
+            Check(headers.value("x-ss-stub") == QCryptographicHash::hash(body, QCryptographicHash::Md5).toHex().toUpper(),
+                "The body hash is written in capitals, as the app does");
+        Check(headers.value("x-bd-kmsv") == "0" && headers.value("x-tt-pba-encode") == "4020" && headers.value("sdk-version") == "2" &&
+            headers.value("passport-sdk-version") == "1" && headers.value("oec-cs-si-a") == "2" &&
+            headers.value("oec-cs-sdk-version") == "v10.03.06-ov-android_V37" && headers.value("oec-vc-sdk-version") == "3.2.4.i18n" &&
+            headers.value("x-vc-bdturing-sdk-version") == "2.4.4.i18n" &&
+            headers.value("x-tt-request-tag") == "n=0;nr=011;bg=0;rs=112;s=-1;p=0" &&
+            headers.value("rpc-persist-pyxis-policy-v-tnc") == "1" && headers.value("x-ss-dp") == "1233" &&
+            headers.value("x-tt-store-region") == "tn" && headers.value("x-tt-store-region-src") == "uid" &&
+            headers.value("accept-encoding") == "gzip, deflate" && QRegularExpression("^[0-9]{13}$").match(
+                QString::fromLatin1(headers.value("x-ss-req-ticket"))).hasMatch(), "Android requests carry TTNet's headers");
+        const auto trace = QRegularExpression("^00-(([0-9a-f]{8}10[0-9a-f]{6})[0-9a-f]{16})-([0-9a-f]{16})-01$")
+            .match(QString::fromLatin1(headers.value("x-tt-trace-id")));
+        Check(trace.hasMatch() && trace.captured(1).mid(10, 16) == QString::number(7100000000000000003ULL, 16) &&
+            trace.captured(1).endsWith("04d1") && trace.captured(2) == trace.captured(3), "The Android trace ID carries the app's ID");
+        QList<QByteArray> expected;
+        for (const auto& name : order) if (names.contains(name)) expected.append(name);
+        Check(names == expected, "Android headers follow the app's order");
+        Check(query.contains("device_type=Pixel%208") && query.contains("resolution=1080*2400"),
+            "The query is encoded as Android's Uri.encode does");
+    }
+    Check(posted, "An Android POST was observed on the wire");
 }
 
 void DesktopRegistrationFixtures()
@@ -1971,6 +2057,7 @@ int main(int argc, char **argv)
         DesktopRegistrationFixtures();
         CookieHeaderFixtures();
         StudioWireFixtures();
+        AndroidWireFixtures();
         LoginFixtures();
         QrRecoveryFixtures();
         LiveSettingsFixtures();
