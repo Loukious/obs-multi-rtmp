@@ -1547,6 +1547,22 @@ void AndroidWireFixtures()
         tiktok_decode_http_content("not brotli", "br", &ok);
         Check(!ok, "An undecodable body is reported, not passed on");
     }
+    {
+        // LIVE Studio's requests accept gzip, and TikTok sends it; OBS's libcurl has no zlib, so the plugin
+        // decodes the reply itself (the game list).
+        bool askedGzip = true;
+        LoopbackServer gzipped([&askedGzip](const QByteArray& head) -> QByteArray {
+            if (head.contains("/hashtag/list/"))
+                askedGzip = askedGzip && head.toLower().contains("\naccept-encoding: gzip, deflate\r");
+            const QByteArray body = QByteArray::fromHex("1f8b08000000000002ff0dc9310a80300c05d0bbfcb9839b90d563888460435b503b24e25072773b3ede80b9f86b7cf6aca025218b0b68a0c8adec52f86ae6a07da06510562458ed1f3ff3a7b7aa668823e2070b4a43f84b000000");
+            return "Content-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body; });
+        tiktok_http_loopback_port = gzipped.port;
+        QString gameError;
+        const auto games = fetch_tiktok_game_tags({}, &gameError);
+        tiktok_http_loopback_port = 0;
+        Check(gameError.isEmpty() && games.size() == 1 && games.first().name == "Chess" && askedGzip,
+            "A gzip reply to a LIVE Studio request is decoded by the plugin");
+    }
     // Every reply is Brotli-encoded, as TikTok may send it to an app that accepts br.
     LoopbackServer server([](const QByteArray&) -> QByteArray {
         const QByteArray body = QByteArray::fromHex("1b03021814a192836c2e555936986dc5f4201e5ee44504871cb09ec31605180ad704183ca8202d609891610a879b52f4b0e13bd259fd4a6efe23955d");

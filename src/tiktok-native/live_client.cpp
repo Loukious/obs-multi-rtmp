@@ -233,9 +233,10 @@ public:
 		curl_easy_setopt(handle_, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
 		curl_easy_setopt(handle_, CURLOPT_TIMEOUT_MS, timeout_ms);
 		curl_easy_setopt(handle_, CURLOPT_ACCEPT_ENCODING, "");
-		// A request that accepts br (TikTok's Android app) is decoded here: this libcurl knows no Brotli.
+		// A request that names its own Accept-Encoding (TikTok's Android app, LIVE Studio) is decoded here:
+		// OBS's libcurl is built without zlib or Brotli, so it can decode neither gzip nor br.
 		const bool decode_here = std::any_of(headers.begin(), headers.end(), [](const auto &header) {
-			return header.first.compare("Accept-Encoding", Qt::CaseInsensitive) == 0 && header.second.contains("br"); });
+			return header.first.compare("Accept-Encoding", Qt::CaseInsensitive) == 0; });
 		curl_easy_setopt(handle_, CURLOPT_HTTP_CONTENT_DECODING, decode_here ? 0L : 1L);
 		curl_easy_setopt(handle_, CURLOPT_HEADERFUNCTION, record_content_encoding);
 		curl_easy_setopt(handle_, CURLOPT_HEADERDATA, &result);
