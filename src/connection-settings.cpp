@@ -172,8 +172,11 @@ ConnectionSettingsWidget::ConnectionSettingsWidget(QWidget* customSettings, QWid
     mobilePlatform_ = new QComboBox(mobileOptions_);
     mobilePlatform_->setObjectName("tiktokMobilePlatform");
     mobilePlatform_->addItem("Android", "android");
-    mobilePlatform_->addItem("iPhone", "iphone");
-    mobilePlatform_->addItem("iPad", "ipad");
+    // iOS follows TikTok iOS 46.5.0 from static analysis only; it has not been tested on a LIVE yet.
+    mobilePlatform_->addItem("iPhone (untested)", "iphone");
+    mobilePlatform_->addItem("iPad (untested)", "ipad");
+    mobilePlatform_->setItemData(1, QStringLiteral("Untested: follows TikTok iOS 46.5.0 from static analysis; not tried on a LIVE yet."), Qt::ToolTipRole);
+    mobilePlatform_->setItemData(2, QStringLiteral("Untested: follows TikTok iOS 46.5.0 from static analysis; not tried on a LIVE yet."), Qt::ToolTipRole);
     mobileOptions->addRow(obs_module_text("Connection.MobilePlatform"), mobilePlatform_);
     broadcastType_ = new QComboBox(mobileOptions_);
     broadcastType_->setObjectName("tiktokBroadcastType");
