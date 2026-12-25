@@ -64,6 +64,10 @@ class RapidApiRequestSigner final {
 public:
 	static TikTokRequestSignatureHeaders fetch(const HostedSigningServiceConfig &service,
 		const TikTokRequestSignatureInput &input);
+	// Several mobile requests in one /signatures/batch call (one API request); results in input order. On a
+	// failure every result carries the error.
+	static QList<TikTokRequestSignatureHeaders> fetch_many(const HostedSigningServiceConfig &service,
+		const QList<TikTokRequestSignatureInput> &inputs);
 	// /signatures/batch with independent items, each signed once at its own timestamp.
 	static TikTokWebSocketSignatures fetch_websocket(const HostedSigningServiceConfig &service,
 		const QList<TikTokWebSocketSignatureItem> &items);

@@ -939,7 +939,16 @@ QByteArray java_gzip(const QByteArray &raw)
 }
 
 void activate_android_device(CurlSession &session, TikTokStudioAccountCredentials &account);
-void passport_beat(CurlSession &session, TikTokStudioAccountCredentials &account);
+// The token beat when one is due, prepared to be signed together with the request it goes out before (one
+// signing call for both, so the beat costs the user no extra API request).
+struct PreparedBeat {
+	TikTokRequestSignatureInput input;
+	QString url;
+	QByteArray query, session_id;
+};
+std::optional<PreparedBeat> prepare_beat(TikTokStudioAccountCredentials &account);
+void send_beat(CurlSession &session, TikTokStudioAccountCredentials &account, const PreparedBeat &beat,
+	const TikTokRequestSignatureHeaders &signatures);
 void device_guard_signup(CurlSession &session, TikTokStudioAccountCredentials &account);
 thread_local bool in_device_signup = false;
 
@@ -970,13 +979,14 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	input.device_id = account.device_id;
 	input.mobile = account.mobile;
 	input.mobile_implementation = account.mobile && mobile_is_ios(account.device_profile) ? "ios" : "mobile";
+	std::optional<PreparedBeat> beat;
 	if (account.mobile) {
 		ensure_mobile_sdk_session(session, account);
 		if (android) {
 			activate_android_device(session, account);
 			if (!in_device_signup) {
 				device_guard_signup(session, account);
-				passport_beat(session, account);
+				beat = prepare_beat(account);   // takes its SDK request index before this request's
 			}
 		}
 		input.sdk_context = mobile_header_context(account.device_profile);
@@ -1008,7 +1018,14 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	service.base_url = HostedSigningServiceConfig::resolve_url(account.signer_api_url);
 	service.api_key = account.rapidapi_key;
 	service.api_key_header = account.signer_api_key_header;
-	const TikTokRequestSignatureHeaders signatures = RapidApiRequestSigner::fetch(service, input);
+	TikTokRequestSignatureHeaders signatures;
+	if (beat) {
+		const auto both = RapidApiRequestSigner::fetch_many(service, {beat->input, input});
+		signatures = both.value(1);
+		if (both.value(0).valid()) send_beat(session, account, *beat, both.value(0));
+	} else {
+		signatures = RapidApiRequestSigner::fetch(service, input);
+	}
 	if (signatures.quota.known()) {
 		if (signatures.quota.limit >= 0)
 			account.rapidapi_quota.limit = signatures.quota.limit;
@@ -1180,17 +1197,46 @@ void device_guard_signup(CurlSession &session, TikTokStudioAccountCredentials &a
 
 // The app's token beat (passport_token.hpp): at the start of a run, then every 10 minutes while requests
 // go out. A failure only waits for the next one.
-void passport_beat(CurlSession &session, TikTokStudioAccountCredentials &account)
+std::optional<PreparedBeat> prepare_beat(TikTokStudioAccountCredentials &account)
 {
-	const QByteArray session_id = cookie_value(account.cookie_jar, "sessionid");
-	if (account.device_id.isEmpty()) return;
-	Params params = tiktok_passport_beat_due(account.device_id, session_id);
-	if (params.isEmpty()) return;
+	PreparedBeat beat;
+	beat.session_id = cookie_value(account.cookie_jar, "sessionid");
+	if (account.device_id.isEmpty()) return std::nullopt;
+	Params params = tiktok_passport_beat_due(account.device_id, beat.session_id);
+	if (params.isEmpty()) return std::nullopt;
 	params += studio_params(account);
-	const QString host = tiktok_tnc_host(account, QString::fromLatin1(TikTokBeatHost));
-	const auto result = signed_request(session, account, "GET", QStringLiteral("https://%1%2").arg(host, QLatin1String(TikTokBeatPath)),
-		params, {}, {}, {}, 12000);
-	if (result.error.isEmpty()) tiktok_passport_beat_done(account.device_id, session_id, result.object);
+	params.removeIf([](const auto &param) { return android_webcast_only(param.first); });   // an account-SDK request
+	beat.url = QStringLiteral("https://%1%2").arg(tiktok_tnc_host(account, QString::fromLatin1(TikTokBeatHost)), QLatin1String(TikTokBeatPath));
+	beat.query = android_query(android_param_order(params));
+	auto &input = beat.input;
+	input.timestamp_seconds = QDateTime::currentSecsSinceEpoch();
+	input.device_id = account.device_id;
+	input.install_id = account.install_id;
+	input.mobile = true;
+	input.mobile_implementation = QStringLiteral("mobile");
+	input.aid = QStringLiteral("1233");
+	input.sdk_context = mobile_header_context(account.device_profile);
+	if (mobile_sdk_applies(account)) {
+		const QJsonObject state = mobile_sdk_state(account.device_id, true);
+		if (!state.isEmpty()) input.sdk_context.insert("sdk_state", state);
+	}
+	input.url = QString::fromUtf8(request_url(beat.url, beat.query));
+	input.headers = {{"user-agent", QString::fromUtf8(mobile_user_agent(account.device_profile))}};
+	input.encoded_query = beat.query;
+	return beat;
+}
+
+void send_beat(CurlSession &session, TikTokStudioAccountCredentials &account, const PreparedBeat &beat,
+	const TikTokRequestSignatureHeaders &signatures)
+{
+	const Headers headers = android_request_headers(account, {}, {}, {}, signatures,
+		tiktok_passport_request_headers(account.device_id, beat.session_id, beat.input.url, beat.input.timestamp_seconds));
+	const HttpResult response = session.request("GET", request_url(beat.url, beat.query), headers, {},
+		mobile_user_agent(account.device_profile), 12000);
+	tiktok_passport_observe(account.device_id, beat.session_id, beat.input.url, response.tt_token, response.device_guard_result);
+	QString error;
+	const QJsonObject reply = response_object(response, QStringLiteral("TikTok token beat"), &error);
+	if (error.isEmpty()) tiktok_passport_beat_done(account.device_id, beat.session_id, reply);
 }
 
 void ensure_region_context(CurlSession& session, TikTokStudioAccountCredentials& account)

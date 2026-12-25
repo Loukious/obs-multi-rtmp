@@ -1742,6 +1742,48 @@ void AndroidWireFixtures()
             "The account request carries the device token");
         tiktok_passport_reset();
     }
+    {
+        // A due token beat is signed in the same signing call as the request it goes out before.
+        tiktok_passport_reset();
+        tiktok_passport_set_beats_enabled(true);
+        LoopbackServer beatServer([](const QByteArray& head) -> QByteArray {
+            const QByteArray body = "{\"status_code\":0,\"data\":{}}";
+            const QByteArray token = head.startsWith("GET /passport/token/beat/v2/") ? "X-Tt-Token: beat-token\r\n" : "";
+            return "Content-Type: application/json\r\n" + token + "Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body; });
+        int single = 0;
+        QStringList batched;
+        tiktok_http_fixture = [&](const QByteArray&, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) -> TikTokHttpFixtureResponse {
+            const auto request = QJsonDocument::fromJson(body).object();
+            if (request.contains("sdk_exchange")) return {400, "{}"};
+            if (url.path() == "/signatures/batch") {
+                QJsonArray out;
+                for (const auto& item : request.value("items").toArray()) {
+                    batched.append(QUrl(item.toObject().value("url").toString()).path());
+                    out.append(QJsonObject{{"id", item.toObject().value("id")}, {"headers", QJsonObject{{"x-khronos", "1"},
+                        {"x-ladon", "l"}, {"x-argus", "a"}, {"x-gorgon", "g"}}}});
+                }
+                return {200, QJsonDocument(QJsonObject{{"success", true}, {"signatures", out}}).toJson()};
+            }
+            ++single;
+            return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a","x-gorgon":"g"})"};
+        };
+        tiktok_http_loopback_port = beatServer.port;
+        QString beatError;
+        lookup_tiktok_username(account, &beatError);
+        tiktok_http_loopback_port = 0;
+        tiktok_http_fixture = {};
+        tiktok_passport_set_beats_enabled(false);
+        auto heads = beatServer.Requests();
+        heads.removeIf([](const QByteArray& request) { return request.contains("/get_domains/"); });
+        Check(batched == QStringList{"/passport/token/beat/v2/", "/passport/account/info/v2/"} && single == 0,
+            "The beat and the request after it cost one signing call");
+        Check(heads.size() == 2 && heads.at(0).startsWith("GET /passport/token/beat/v2/") &&
+            heads.at(1).contains("/passport/account/info/v2/"), "The beat goes out first, then the request");
+        Check(tiktok_passport_token(account.device_id, "fixture") == "beat-token", "The beat's token is kept");
+        Check(heads.size() == 2 && heads.at(1).toLower().contains("\nx-tt-token: beat-token"),
+            "The request signed with the beat carries the token it brought back");
+        tiktok_passport_reset();
+    }
 }
 
 QList<QByteArray> HeaderNames(const TikTokPassportHeaders& headers)
