@@ -64,8 +64,16 @@ void tiktok_passport_observe(const QString& deviceId, const QByteArray& sessionI
 // The device token issued for this device's current key, as {device_token, dtoken_sign} (empty if none).
 QPair<QByteArray, QByteArray> tiktok_passport_device_token(const QString& deviceId);
 void tiktok_passport_store_device_token(const QString& deviceId, const QByteArray& token, const QByteArray& sign);
-// True when the device has no device token and no sign-up was tried in the last 300 seconds; marks it tried.
-bool tiktok_passport_dsign_due(const QString& deviceId);
+// True when the device has no device token (or force: iOS signs up again after each registration) and no
+// sign-up was tried in the last 300 seconds; marks it tried.
+bool tiktok_passport_dsign_due(const QString& deviceId, bool force = false);
+bool tiktok_passport_signups_enabled();
+// The install ID TikTok issued at this iOS device's latest registration (empty before one); the app adopts it.
+QString tiktok_passport_ios_install_id(const QString& deviceId);
+void tiktok_passport_set_ios_install_id(const QString& deviceId, const QString& installId);
+// TTInstall's isDeviceActivated (iOS): the server said so for this version and channel.
+bool tiktok_passport_ios_activated(const QString& deviceId, const QString& version, const QString& channel);
+void tiktok_passport_set_ios_activated(const QString& deviceId, const QString& version, const QString& channel, bool activated);
 // tt-device-guard-client-data for one request (org.json text, Base64), signed with the device key.
 QByteArray tiktok_passport_device_client_data(const QString& deviceId, const QByteArray& path, qint64 timestampSeconds);
 // Android's org.json string escaping ('"', '\\', '/', control characters).

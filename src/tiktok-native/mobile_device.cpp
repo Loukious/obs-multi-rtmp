@@ -317,6 +317,31 @@ QJsonObject parse_mobile_registration(const QJsonObject& response) {
     return result;
 }
 
+QByteArray ios_activation_query(const QJsonObject& profile, bool activated) {
+    const auto local = complete_mobile_device_profile(profile);
+    const auto fp = local.value("fingerprint").toObject(), ids = local.value("identifiers").toObject();
+    QList<QPair<QString, QString>> fields;
+    if (!local.value("install_id").toString().isEmpty()) fields.append({"iid", local.value("install_id").toString()});
+    QString channel = local.value("channel").toString("App Store");
+    if (channel == QLatin1String("TestFlight_online")) channel = QStringLiteral("App Store");
+    fields += QList<QPair<QString, QString>>{{"channel", channel}, {"app_name", "musical_ly"}, {"aid", "1233"},
+        {"version_code", local.value("app_version").toString("46.5.0")}, {"device_platform", local.value("mobile_platform").toString()},
+        {"os_version", fp.value("os_version").toString()}};
+    if (!local.value("disable_idfv").toBool() && !ids.value("vendor_id").toString().isEmpty())
+        fields.append({"vid", ids.value("vendor_id").toString()});
+    if (!local.value("device_id").toString().isEmpty()) fields.append({"device_id", local.value("device_id").toString()});
+    const int offset = fp.value("tz_offset").toInt();
+    fields += QList<QPair<QString, QString>>{{"device_token", local.value("registration").toObject().value("device_token").toString()},
+        {"mcc_mnc", fp.value("mcc_mnc").toString()}, {"ac", "wifi"}, {"timezone", QString::number(offset / 3600)},
+        {"is_upgrade_user", "0"}};
+    QByteArray query;
+    for (const auto& [name, value] : fields) {
+        if (!query.isEmpty()) query += '&';
+        query += name.toUtf8() + '=' + QUrl::toPercentEncoding(value, "!$&'()*+,;=:@/");
+    }
+    return query + "&is_activated=" + (activated ? "1" : "0");
+}
+
 IosDsignRequest prepare_ios_dsign(const QJsonObject& profile, const QJsonObject& values, const QString& scene, int fromError,
     const QByteArray& seed) {
     const auto local = complete_mobile_device_profile(profile);

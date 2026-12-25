@@ -318,14 +318,62 @@ void tiktok_passport_store_device_token(const QString& deviceId, const QByteArra
     save(s);
 }
 
-bool tiktok_passport_dsign_due(const QString& deviceId)
+bool tiktok_passport_signups_enabled()
+{
+    auto& s = state();
+    std::lock_guard lock(s.mutex);
+    return s.signupsEnabled;
+}
+
+QString tiktok_passport_ios_install_id(const QString& deviceId)
+{
+    auto& s = state();
+    std::lock_guard lock(s.mutex);
+    load(s);
+    return s.devices.value(deviceId).toObject().value("ios_install_id").toString();
+}
+
+void tiktok_passport_set_ios_install_id(const QString& deviceId, const QString& installId)
+{
+    auto& s = state();
+    std::lock_guard lock(s.mutex);
+    load(s);
+    QJsonObject entry = s.devices.value(deviceId).toObject();
+    if (entry.value("ios_install_id").toString() == installId) return;
+    entry.insert("ios_install_id", installId);
+    s.devices.insert(deviceId, entry);
+    save(s);
+}
+
+bool tiktok_passport_ios_activated(const QString& deviceId, const QString& version, const QString& channel)
+{
+    auto& s = state();
+    std::lock_guard lock(s.mutex);
+    load(s);
+    return s.devices.value(deviceId).toObject().value("ios_activated").toString() == version + QLatin1Char('|') + channel;
+}
+
+void tiktok_passport_set_ios_activated(const QString& deviceId, const QString& version, const QString& channel, bool activated)
+{
+    auto& s = state();
+    std::lock_guard lock(s.mutex);
+    load(s);
+    QJsonObject entry = s.devices.value(deviceId).toObject();
+    const QString value = activated ? version + QLatin1Char('|') + channel : QString{};
+    if (entry.value("ios_activated").toString() == value) return;
+    if (value.isEmpty()) entry.remove("ios_activated"); else entry.insert("ios_activated", value);
+    s.devices.insert(deviceId, entry);
+    save(s);
+}
+
+bool tiktok_passport_dsign_due(const QString& deviceId, bool force)
 {
     {
         auto& s = state();
         std::lock_guard lock(s.mutex);
         if (!s.signupsEnabled) return false;
     }
-    if (!tiktok_passport_device_token(deviceId).first.isEmpty()) return false;
+    if (!force && !tiktok_passport_device_token(deviceId).first.isEmpty()) return false;
     auto& s = state();
     std::lock_guard lock(s.mutex);
     if (!s.clock.isValid()) s.clock.start();

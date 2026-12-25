@@ -136,6 +136,8 @@ QStringList tiktok_host_candidates(const TikTokStudioAccountCredentials& account
 QStringList tiktok_dispatch_endpoints(const TikTokStudioAccountCredentials& account)
 {
     QStringList endpoints;
+    // TikTok iOS's TTNet asks its own TNC host (AWEAppURLConfiguration firstHostForTTNetwork).
+    if (account.mobile && mobile_is_ios(account.device_profile)) return {QString::fromLatin1(TikTokIosTncEndpoint)};
     const auto region = account.mobile ? QString{} : studio_dispatch_region(account);
     if (region == "eu") {
         endpoints << "https://tnc16-normal-no1a.tiktokv.eu/get_domains/v4/"
@@ -165,6 +167,7 @@ QByteArray tiktok_dispatch_cookie_header(const TikTokStudioAccountCredentials& a
 TikTokParams tiktok_dispatch_params(const TikTokStudioAccountCredentials& account)
 {
     TikTokParams params;
+    if (account.mobile && mobile_is_ios(account.device_profile)) return ios_tnc_params(account);   // the app's own query
     if (account.mobile) {
         for (const auto& entry : mobile_request_params(account, {}))
             if (QStringList{"aid", "device_id", "iid", "device_platform", "version_code", "version_name", "ttnet_version", "cronet_version"}.contains(entry.first)) params.push_back(entry);
@@ -188,8 +191,10 @@ TikTokParams tiktok_dispatch_params(const TikTokStudioAccountCredentials& accoun
 }
 QByteArray tiktok_routing_cache_key(const TikTokStudioAccountCredentials& account)
 {
-    QByteArray identity = account.mobile ? (mobile_is_ios(account.device_profile) ? "ios" : "mobile") : "studio";
-    identity += '\0' + account.device_id.toUtf8() + '\0' + account.install_id.toUtf8();
+    const bool ios = account.mobile && mobile_is_ios(account.device_profile);
+    QByteArray identity = account.mobile ? (ios ? "ios" : "mobile") : "studio";
+    // An iOS registration can issue a new install ID mid-run; TNC's answer does not depend on it.
+    identity += '\0' + account.device_id.toUtf8() + '\0' + (ios ? QByteArray() : account.install_id.toUtf8());
     identity += '\0' + (account.mobile ? account.device_profile.value("app_version").toString().toUtf8() : account.live_studio_version.toUtf8());
     for (const char* name : {"sessionid", "sessionid_ss", "sid_guard", "sid_tt", "uid_tt", "uid_tt_ss", "store-idc", "store-country-code", "tt-target-idc"}) identity += '\0' + tiktok_cookie_value(account.cookie_jar, name);
     return QCryptographicHash::hash(identity, QCryptographicHash::Sha256);

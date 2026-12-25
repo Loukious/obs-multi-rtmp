@@ -386,7 +386,8 @@ bool TikTokLiveSession::Start(const OutputTargetConfig &config, const std::vecto
         // the anchor status every 30 s (HTTP /webcast/room/uplink/ while the socket is down).
         const bool studio = !s.live.account.mobile;
         const bool android = s.live.account.mobile && !mobile_is_ios(s.live.account.device_profile);
-        while (!s.Wait(studio ? 5 : android ? 1 : 10)) {
+        // TikTok iOS pings every 15 s (ping_room_interval) for the whole LIVE.
+        while (!s.Wait(studio ? 5 : android ? 1 : 15)) {
             if (android && !s.sending) continue;
             try {
                 auto error = ping_tiktok_live(s.live, s.sending ? 2 : 1);

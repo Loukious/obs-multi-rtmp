@@ -35,6 +35,7 @@ QJsonObject mobile_profile_defaults(QJsonObject profile)
 {
     if (mobile_is_ios(profile)) {
         if (!profile.contains("app_version")) profile["app_version"] = "46.5.0";
+        // The App Store build's channel (the analysed IPA, a TestFlight build, says TestFlight_online).
         if (!profile.contains("channel") || profile.value("channel").toString() == "TestFlight_online")
             profile["channel"] = "App Store";
         for (const auto key : {"header_sdk", "frame_sdk"}) {
@@ -109,24 +110,7 @@ TikTokParams mobile_request_params(const TikTokStudioAccountCredentials &account
     const auto profile = mobile_profile_defaults(account.device_profile);
     const bool ios = mobile_is_ios(profile);
     const auto webcastSdk = MobileWebcastSdkVersion(profile, ios);
-    if (ios) {
-        const auto version = profile.value("app_version").toString();
-        int code = 0;
-        for (const auto &part : version.split('.')) code = code * 100 + part.toInt();
-        const auto fp = profile.value("fingerprint").toObject(), ids = profile.value("identifiers").toObject();
-        values = {{"aid", "1233"}, {"app_name", "musical_ly"}, {"channel", profile.value("channel").toString()},
-            {"device_platform", profile.value("mobile_platform").toString()}, {"version_name", version}, {"version_code", QString::number(code)},
-            {"device_id", account.device_id}, {"iid", account.install_id}, {"language", "en"}, {"app_language", "en"}, {"webcast_language", "en"}};
-        for (const auto key : {"os_version", "timezone_name"}) if (fp.contains(key)) values[key] = fp.value(key).toString();
-        if (!profile.value("disable_idfv").toBool() && ids.contains("vendor_id")) values["vid"] = ids.value("vendor_id").toString();
-        const auto token = profile.value("registration").toObject().value("device_token").toString();
-        if (!token.isEmpty()) values["device_token"] = token;
-        if (!country.isEmpty()) values["priority_region"] = country;
-        if (!webcastSdk.isEmpty()) values["webcast_sdk_version"] = webcastSdk;
-        TikTokParams result;
-        for (auto it = values.begin(); it != values.end(); ++it) result.append({it.key(), it.value()});
-        return result;
-    }
+    if (ios) return ios_common_params(account, country, false);   // the LIVE SDK's set: see signed_request
     // TikTok 48.3.3's common webcast parameters, in the order the app appends them (after a request's
     // own ones, see android_param_order). It sends no cdid, openudid, android_id, clientudid,
     // ttnet_version or cronet_version on these requests.
@@ -181,6 +165,90 @@ TikTokParams mobile_request_params(const TikTokStudioAccountCredentials &account
             put(it.key(), it.value().toVariant().toString());
     if (!country.isEmpty()) put("priority_region", country);
     return result;
+}
+
+TikTokParams ios_common_params(const TikTokStudioAccountCredentials &account, const QString &region, bool webcast)
+{
+    const auto profile = mobile_profile_defaults(account.device_profile);
+    const auto fp = profile.value("fingerprint").toObject(), ids = profile.value("identifiers").toObject();
+    const QString version = profile.value("app_version").toString("46.5.0");
+    const QString language = fp.value("language").toString("en");
+    const QString account_region = region.toUpper();
+    const QString zone_name = fp.value("timezone_name").toString("Etc/UTC");
+    const QTimeZone zone(zone_name.toUtf8());
+    int width = 0;
+    for (const auto &part : fp.value("resolution").toString().split('*'))
+        if (part.toInt() > 0 && (width == 0 || part.toInt() < width)) width = part.toInt();
+    QString channel = profile.value("channel").toString("App Store");
+    if (channel == QLatin1String("TestFlight_online")) channel = QStringLiteral("App Store");
+    TikTokParams p{{"channel", channel}, {"app_name", "musical_ly"}, {"aid", "1233"}, {"version_code", version}};
+    if (version == QLatin1String("46.5.0")) p.append(qMakePair(QStringLiteral("build_number"), QStringLiteral("465010")));   // CFBundleVersion
+    p += TikTokParams{{"device_platform", profile.value("mobile_platform").toString()},
+        {"os_version", fp.value("os_version").toString("18.0")}, {"device_type", fp.value("model").toString()},
+        {"os_api", "18"}, {"screen_width", width > 0 ? QString::number(width) : QString()}, {"app_version", version},
+        {"mcc_mnc", fp.value("mcc_mnc").toString()}, {"language", language},
+        {"sys_region", fp.value("region").toString("US").toUpper()}};
+    if (!fp.value("carrier_region").toString().isEmpty()) p.append({"carrier_region", fp.value("carrier_region").toString().toUpper()});
+    if (!account_region.isEmpty()) p.append({"op_region", account_region});
+    p.append(qMakePair(QStringLiteral("ac"), QStringLiteral("wifi")));
+    if (!account.install_id.isEmpty()) p.append({"iid", account.install_id});
+    p += TikTokParams{{"device_id", account.device_id}, {"cdid", ids.value("cdid").toString()}, {"app_language", language},
+        {"locale", language}, {"tz_name", zone_name},
+        {"tz_offset", QString::number(zone.isValid() ? zone.offsetFromUtc(QDateTime::currentDateTimeUtc()) : fp.value("tz_offset").toInt())},
+        {"account_region", account_region}, {"residence", account_region}, {"current_region", account_region}, {"uoo", "1"},
+        {"content_language", ""}};
+    if (!profile.value("disable_idfv").toBool() && !ids.value("vendor_id").toString().isEmpty())
+        p.append({"idfv", ids.value("vendor_id").toString()});
+    if (webcast) {
+        const QString sdk = MobileWebcastSdkVersion(profile, true);
+        if (!sdk.isEmpty()) p.append({"webcast_sdk_version", sdk});
+        p += TikTokParams{{"pass-route", "0"}, {"pass-region", "0"}, {"effect_sdk_version", "22.0.0"},
+            {"webcast_language", language}, {"webcast_locale", language},
+            {"current_network_quality_info", android_network_quality(account.device_id)}};
+    }
+    return p;
+}
+
+QByteArray ios_query(const TikTokParams &params)
+{
+    QByteArray query;
+    for (const auto &[name, value] : params) {
+        if (!query.isEmpty()) query += '&';
+        query += name.toUtf8() + '=' + (name == QLatin1String("current_network_quality_info")
+            ? QUrl::toPercentEncoding(value) : QUrl::toPercentEncoding(value, "!$'()*+,;:@/?"));
+    }
+    return query;
+}
+
+bool ios_foreign_param(const QString &name)
+{
+    static const QStringList foreign{"version_name", "manifest_version_code", "update_version_code", "ttnet_version",
+        "cronet_version", "android_id", "clientudid", "device_brand", "resolution", "dpi", "live_mode", "install_id",
+        "live_studio", "multi_stream_scene", "multi_stream_source", "priority_region", "timezone_name", "vid",
+        "device_token", "webcast_sdk_version", "os", "ssmix", "_rticket", "ts", "host_abi", "region", "js_sdk_version",
+        "timezone_offset", "ab_version", "webcast_locale", "webcast_language", "current_network_quality_info",
+        "effect_sdk_version", "pass-route", "pass-region", "screen_height", "browser_language", "browser_platform",
+        "browser_name", "browser_version"};
+    return foreign.contains(name);
+}
+
+TikTokParams ios_tnc_params(const TikTokStudioAccountCredentials &account)
+{
+    const auto common = ios_common_params(account, {}, false);
+    const auto value = [&](const QString &key) {
+        for (const auto &[name, item] : common) if (name == key) return item;
+        return QString{};
+    };
+    TikTokParams p;
+    for (const auto key : {"aid", "device_id", "device_platform", "version_code", "channel", "region", "sys_region",
+             "carrier_region", "update_version_code", "user_id", "ac", "device_type", "app_name", "os_version"}) {
+        const QString item = value(QString::fromLatin1(key));
+        if (item.isEmpty()) continue;
+        const bool lower = QByteArray(key).contains("region");
+        p.append({QString::fromLatin1(key), lower ? item.toLower() : item});
+    }
+    p += TikTokParams{{"cronet_version", "3a9f3ddf_2026-06-25"}, {"ttnet_version", "4.2.243.24-tiktok"}};
+    return p;
 }
 
 // current_network_quality_info: TTNet's estimate of the network, good home Wi-Fi, steady within a run.

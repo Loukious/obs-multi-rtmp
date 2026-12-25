@@ -623,13 +623,23 @@ void IOSFixtures()
     account.mobile = true; account.device_profile = ios; account.device_id = "201"; account.install_id = "202"; account.rapidapi_key = "fixture";
     account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n";
     QUrlQuery query; for (const auto &item : mobile_request_params(account, "tw")) query.addQueryItem(item.first, item.second);
-    Check(query.queryItemValue("version_code") == "460500" && query.queryItemValue("channel") == "App Store" && query.queryItemValue("priority_region") == "tw", "iOS LIVE query uses native version, channel, and region");
-    Check(query.allQueryItemValues("webcast_sdk_version") == QStringList{"4560"}, "iPhone LIVE uses the SDK build from the iOS bundle");
+    // TikTok iOS 46.5.0's builder: version_code is the short version, build_number CFBundleVersion; the account's
+    // region goes into op_region/account_region/residence/current_region; the LIVE SDK's set only on /webcast/.
+    Check(query.queryItemValue("version_code") == "46.5.0" && query.queryItemValue("build_number") == "465010" &&
+        !query.hasQueryItem("version_name") && query.queryItemValue("channel") == "App Store" && query.queryItemValue("op_region") == "TW" &&
+        query.queryItemValue("account_region") == "TW" && !query.hasQueryItem("priority_region") && query.queryItemValue("os_api") == "18" &&
+        query.queryItemValue("uoo") == "1" && !query.hasQueryItem("webcast_sdk_version"), "iOS query uses its builder's version, channel and region");
+    QUrlQuery live; for (const auto &item : ios_common_params(account, "tw", true)) live.addQueryItem(item.first, item.second);
+    Check(live.allQueryItemValues("webcast_sdk_version") == QStringList{"4560"} && live.queryItemValue("effect_sdk_version") == "22.0.0" &&
+        live.hasQueryItem("current_network_quality_info"), "iPhone LIVE uses the SDK build from the iOS bundle");
+    Check(ios_query({{"tz_name", "America/New_York"}, {"channel", "App Store"}, {"current_network_quality_info", "{\"a\":1}"}}) ==
+        "tz_name=America/New_York&channel=App%20Store&current_network_quality_info=%7B%22a%22%3A1%7D", "The iOS query keeps values raw");
     const auto sdkVersion = [](const QJsonObject& profile) {
         TikTokStudioAccountCredentials login;
         login.device_profile = profile;
         QUrlQuery query;
-        for (const auto& item : mobile_request_params(login, {})) query.addQueryItem(item.first, item.second);
+        const bool ios = profile.value("mobile_platform").toString() == "iphone" || profile.value("mobile_platform").toString() == "ipad";
+        for (const auto& item : ios ? ios_common_params(login, {}, true) : mobile_request_params(login, {})) query.addQueryItem(item.first, item.second);
         return query.allQueryItemValues("webcast_sdk_version");
     };
     Check(sdkVersion(ipad) == QStringList{"4560"} && sdkVersion(android) == QStringList{"4740"} &&
@@ -639,7 +649,8 @@ void IOSFixtures()
     Check(sdkVersion({{"app_version", "49.0.1"}, {"request_params", sdkOverride}}) == QStringList{"4991"} &&
         sdkVersion({{"mobile_platform", "ipad"}, {"request_params", sdkOverride}}) == QStringList{"4991"},
         "Preserve explicit Android and iOS Webcast SDK overrides");
-    Check(!query.hasQueryItem("android_id") && !query.hasQueryItem("os_api") && !query.hasQueryItem("ttnet_version"), "iOS requests exclude Android transport and fingerprint fields");
+    Check(!query.hasQueryItem("android_id") && !query.hasQueryItem("manifest_version_code") && !query.hasQueryItem("ttnet_version") &&
+        !query.hasQueryItem("ssmix") && !query.hasQueryItem("resolution"), "iOS requests exclude Android transport and fingerprint fields");
     const auto camera = mobile_create_form("Own camera", "6", "0", ios, false, 1700000000000);
     QUrlQuery cameraForm; for (const auto &item : camera) cameraForm.addQueryItem(item.first, item.second);
     Check(cameraForm.queryItemValue("live_type_str") == "video_live" && cameraForm.queryItemValue("live_agreement") == "1" && cameraForm.hasQueryItem("expected_start_time"), "iOS camera uses the native LIVE form");
@@ -2026,11 +2037,14 @@ void IOSPassportFixtures()
     tiktok_passport_set_beats_enabled(true);
     const QByteArray issued = QJsonDocument(QJsonObject{{"device_token", "1|{\"did\":\"" + device + "\"}"}, {"dtoken_sign", "sig"}})
         .toJson(QJsonDocument::Compact).toBase64();
-    LoopbackServer server([issued](const QByteArray& head) -> QByteArray {
+    LoopbackServer server([issued, device](const QByteArray& head) -> QByteArray {
         QByteArray extra;
         if (head.startsWith("POST /service/2/dsign/")) extra = "tt-device-guard-server-data: " + issued + "\r\n";
         if (head.startsWith("GET /passport/token/beat/v2/")) extra = "x-Tt-Token: beat-token\r\n";
-        const QByteArray body = "{\"status_code\":0,\"message\":\"success\",\"data\":{}}";
+        QByteArray body = "{\"status_code\":0,\"message\":\"success\",\"data\":{}}";
+        if (head.startsWith("POST /service/2/device_register/"))
+            body = "{\"device_id_str\":\"" + device.toUtf8() + "\",\"install_id_str\":\"7100000000000000013\"}";   // a new install
+        if (head.startsWith("GET /service/2/app_alert_check/")) body = "{\"message\":\"success\",\"data\":{\"is_activated\":1}}";
         return "Content-Type: application/json\r\n" + extra + "Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body; });
     QStringList implementations;
     int batches = 0;
@@ -2067,11 +2081,20 @@ void IOSPassportFixtures()
     Check(std::count_if(heads.begin(), heads.end(), [](const QByteArray& request) { return request.contains("/get_domains/"); }) == 1,
         "TNC's answer without dispatch rules is kept: one request for all of the run's host lookups");
     heads.removeIf([](const QByteArray& request) { return request.contains("/get_domains/"); });
-    Check(heads.size() == 3 && heads.at(0).startsWith("POST /service/2/dsign/?tt_data=a&from=normal&") &&
-        heads.at(1).startsWith("GET /passport/token/beat/v2/") && heads.at(1).contains("first_beat=1") &&
-        heads.at(2).contains("/passport/account/info/v2/"), "iOS: sign-up, then the beat, then the request");
-    Check(batches == 1 && implementations.size() == 3 && implementations.count("ios") == 3,
-        "The iOS beat and the request it goes out before cost one signing call");
+    // Each launch: device registration, the sign-up after it, the activation; then the beat and the request.
+    Check(heads.size() == 5 && heads.at(0).startsWith("POST /service/2/device_register/") &&
+        heads.at(1).startsWith("POST /service/2/dsign/?tt_data=a&from=normal&") &&
+        heads.at(2).startsWith("GET /service/2/app_alert_check/?iid=7100000000000000013&channel=App%20Store&app_name=musical_ly&aid=1233&") &&
+        heads.at(2).contains("&is_upgrade_user=0&is_activated=0 ") && !heads.at(2).contains("os_api=") &&
+        heads.at(3).startsWith("GET /passport/token/beat/v2/") && heads.at(3).contains("first_beat=1") &&
+        heads.at(4).contains("/passport/account/info/v2/"), "iOS: launch requests, then the beat, then the request");
+    Check(tiktok_passport_ios_activated(device, "46.5.0", "App Store"), "The activation is kept for this version and channel");
+    Check(tiktok_passport_ios_install_id(device) == "7100000000000000013" &&
+        heads.at(4).contains("&iid=7100000000000000013&"), "The install ID the registration returns is adopted and kept");
+    heads.removeAt(2);
+    heads.removeAt(0);
+    Check(batches == 1 && implementations.size() == 4 && implementations.count("ios") == 4,
+        "The iOS beat and the request it goes out before cost one signing call"); 
     Check(tiktok_passport_device_token(device).first == "1|{\"did\":\"" + device.toUtf8() + "\"}" &&
         tiktok_passport_token(device, "fixture") == "beat-token", "The device token and the beat's token are kept");
     const auto headerMap = [](const QByteArray& head) {
@@ -2098,6 +2121,39 @@ void IOSPassportFixtures()
     Check(lookup.value("x-tt-token") == "beat-token" && lookup.contains("tt-ticket-guard-client-data") &&
         QJsonDocument::fromJson(QByteArray::fromBase64(lookup.value("tt-device-guard-client-data"))).object()
             .value("device_token").toString().contains(device), "The request after the beat carries both tokens");
+    {
+        // The LIVE: pings every 15 s with the iOS form and a protobuf reply, stream_status as a POST, one finish.
+        const QByteArray reply = QByteArray::fromHex("0a0808002880bcc0e406") + QByteArray::fromHex("12040a020800");   // {1:{1:0,5:now}, 2:{1:{1:0}}}
+        LoopbackServer liveServer([reply](const QByteArray&) -> QByteArray {
+            return "Content-Type: application/x-protobuf\r\nContent-Length: " + QByteArray::number(reply.size()) + "\r\n\r\n" + reply; });
+        QList<QByteArray> bodies;
+        tiktok_http_fixture = [&](const QByteArray&, const QUrl&, const TikTokHttpHeaders&, const QByteArray& body) -> TikTokHttpFixtureResponse {
+            const auto request = QJsonDocument::fromJson(body).object();
+            if (request.contains("sdk_exchange")) return {400, "{}"};
+            bodies.append(QByteArray::fromBase64(request.value("body_base64").toString().toLatin1()));
+            return {200, R"({"x-khronos":"1","x-ladon":"l","x-argus":"a","x-gorgon":"g"})"};
+        };
+        TikTokStudioLive live;
+        live.account = account;
+        live.room_id = "9001"; live.stream_id = "9002";
+        tiktok_http_loopback_port = liveServer.port;
+        const QString pingError = ping_tiktok_live(live, 2);
+        const QString endError = end_tiktok_live(live);
+        tiktok_http_loopback_port = 0;
+        tiktok_http_fixture = {};
+        auto liveHeads = liveServer.Requests();
+        liveHeads.removeIf([](const QByteArray& request) { return request.contains("/get_domains/"); });
+        Check(pingError.isEmpty() && endError.isEmpty(), "The iOS ping reads TikTok's protobuf reply");
+        Check(liveHeads.size() == 4 && liveHeads.at(0).startsWith("POST /webcast/room/ping/anchor/?") &&
+            liveHeads.at(0).toLower().contains("\nresponse-format: protobuf\r") && liveHeads.at(0).contains("effect_sdk_version=22.0.0") &&
+            liveHeads.at(1).startsWith("POST /webcast/room/stream_status/?") && liveHeads.at(2).startsWith("POST /webcast/room/ping/anchor/?") &&
+            liveHeads.at(3).startsWith("POST /webcast/room/stream_status/?"), "iOS: ping, stream_status 1, one finish ping, stream_status 3");
+        Check(bodies.size() == 4 &&
+            QRegularExpression("^request_time_ms=1[0-9]{12}(\\.[0-9]+)?&room_id=9001&status=2&stream_id=9002$").match(QString::fromLatin1(bodies.at(0))).hasMatch() &&
+            QRegularExpression("^room_id=9001&status=1&stream_id=9002&timestamp=1[0-9]{12}$").match(QString::fromLatin1(bodies.at(1))).hasMatch() &&
+            QRegularExpression("^reason_no=1&request_time_ms=[0-9.]+&room_id=9001&status=4&stream_id=9002$").match(QString::fromLatin1(bodies.at(2))).hasMatch() &&
+            bodies.at(3).contains("status=3&"), "The iOS LIVE forms are sorted, as the app sends them");
+    }
     tiktok_set_sdk_session_directory({});
     tiktok_passport_reset();
 }

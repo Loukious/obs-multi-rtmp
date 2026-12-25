@@ -415,6 +415,66 @@ Headers login_page_headers()
 		{"X-SS-DP", ""}, {"sdk_aid", "8311"}};
 }
 
+// A LIVE API reply in protobuf (asked for with response-format: protobuf), in the JSON reply's shape. The
+// envelope (Android's ProtoResponse; the same server): 1 header {1 status_code, 2/3/4/6 strings, 5 now}, 2 body;
+// the body is UpdateStatusResponse {1 data {1 end_reason, 2 status_not_match, 3 go_live_distribution}}. Which
+// header string is the error message is not established: the first non-empty one becomes data.message.
+QJsonObject decode_protobuf_status(const QByteArray &body, bool *ok)
+{
+	*ok = false;
+	const auto fields = [](const QByteArray &data, bool *valid) {
+		QMultiMap<int, QVariant> out;
+		qsizetype at = 0;
+		const auto varint = [&](quint64 *value) {
+			*value = 0;
+			for (int shift = 0; shift < 64 && at < data.size(); shift += 7) {
+				const auto byte = static_cast<uchar>(data.at(at++));
+				*value |= quint64(byte & 127) << shift;
+				if (!(byte & 128)) return true;
+			}
+			return false;
+		};
+		*valid = true;
+		while (at < data.size()) {
+			quint64 tag = 0, value = 0;
+			if (!varint(&tag) || (tag >> 3) == 0) { *valid = false; break; }
+			const int wire = int(tag & 7);
+			if (wire == 0) { if (!varint(&value)) { *valid = false; break; } out.insert(int(tag >> 3), QVariant::fromValue(value)); }
+			else if (wire == 2) {
+				if (!varint(&value) || value > quint64(data.size() - at)) { *valid = false; break; }
+				out.insert(int(tag >> 3), data.mid(at, qsizetype(value)));
+				at += qsizetype(value);
+			} else if (wire == 1 || wire == 5) { at += wire == 1 ? 8 : 4; if (at > data.size()) { *valid = false; break; } }
+			else { *valid = false; break; }
+		}
+		return out;
+	};
+	bool valid = false;
+	const auto envelope = fields(body, &valid);
+	if (!valid || !envelope.contains(1)) return {};
+	const auto header = fields(envelope.value(1).toByteArray(), &valid);
+	if (!valid || !header.contains(1)) return {};
+	QJsonObject result{{"status_code", qint64(header.value(1).toULongLong())},
+		{"extra", QJsonObject{{"now", qint64(header.value(5).toULongLong())}}}};
+	QJsonObject data;
+	if (envelope.contains(2)) {
+		const auto inner = fields(envelope.value(2).toByteArray(), &valid);
+		if (valid && inner.contains(1)) {
+			const auto values = fields(inner.value(1).toByteArray(), &valid);
+			const char *names[] = {nullptr, "end_reason", "status_not_match", "go_live_distribution"};
+			for (int number = 1; valid && number <= 3; ++number)
+				if (values.contains(number) && values.value(number).typeId() != QMetaType::QByteArray)
+					data.insert(names[number], qint64(values.value(number).toULongLong()));
+		}
+	}
+	if (header.value(1).toULongLong() != 0)
+		for (const int number : {2, 3, 4, 6})
+			if (!header.value(number).toByteArray().isEmpty()) { data.insert("message", QString::fromUtf8(header.value(number).toByteArray())); break; }
+	result.insert("data", data);
+	*ok = true;
+	return result;
+}
+
 QJsonObject response_object(const HttpResult &response, const QString &action, QString *error)
 {
 	QJsonParseError parse_error;
@@ -473,9 +533,26 @@ TikTokDispatchMaps discover_domains(const TikTokStudioAccountCredentials& accoun
         const auto found = dispatch_cache.constFind(key);
         if (found != dispatch_cache.cend() && found->expires > now) return found->maps;
     }
-    const auto query = encode_params(tiktok_dispatch_params(account));
+    const bool ios = account.mobile && mobile_is_ios(account.device_profile);
+    // iOS's C++ TNC client writes its query raw.
+    // iOS: then the attempt's source (1 at startup, 3 for its polling timer) and delay 0.
+    static QSet<QByteArray> tnc_started;
+    QByteArray suffix;
+    if (ios) {
+        std::lock_guard lock(routing_mutex);
+        suffix = tnc_started.contains(key) ? "&tnc_src=3&delay=0" : "&tnc_src=1&delay=0";
+        tnc_started.insert(key);
+    }
+    const auto query = ios ? ios_query(tiktok_dispatch_params(account)) + suffix : encode_params(tiktok_dispatch_params(account));
     const auto agent = account.mobile ? mobile_user_agent(account.device_profile) : studio_user_agent(account.live_studio_version);
     Headers headers{{"Accept", "application/json"}};
+    if (ios) {
+        // AWENetworkSetUp's TNC headers: x-tt-token when one is held, sdk-version 2; TTNet adds no Accept.
+        headers = {{"Accept", ""}};
+        const QByteArray held = tiktok_passport_token(account.device_id, tiktok_cookie_value(account.cookie_jar, "sessionid"));
+        if (!held.isEmpty()) headers.push_back({"x-tt-token", held});
+        headers.push_back({"sdk-version", "2"});
+    }
     const auto routing_cookies = tiktok_dispatch_cookie_header(account);
     if (!routing_cookies.isEmpty()) headers.push_back({"Cookie", routing_cookies});
     CurlSession discovery;
@@ -961,13 +1038,23 @@ std::optional<PreparedBeat> prepare_beat(TikTokStudioAccountCredentials &account
 void send_beat(CurlSession &session, TikTokStudioAccountCredentials &account, const PreparedBeat &beat,
 	const TikTokRequestSignatureHeaders &signatures);
 void device_guard_signup(CurlSession &session, TikTokStudioAccountCredentials &account);
-void ios_device_guard_signup(CurlSession &session, TikTokStudioAccountCredentials &account);
+void ios_device_guard_signup(CurlSession &session, TikTokStudioAccountCredentials &account, bool force = false);
+void activate_ios_device(CurlSession &session, TikTokStudioAccountCredentials &account);
+QByteArray ios_form(Params fields);
 // An iOS request's headers: TTNet's User-Agent (its serializer's only own header), the Content-Type with a
 // body, the caller's, the iOS SDKs' token and guard headers, the signatures, then TTNet core's x-tt-trace-id.
 Headers ios_request_headers(const TikTokStudioAccountCredentials &account, const QByteArray &content_type,
 	const QByteArray &stub, const Headers &extra, const TikTokRequestSignatureHeaders &signatures,
 	const TikTokPassportHeaders &passport);
+// The account's region as the iOS app holds it (op_region, account_region, residence, current_region).
+QString ios_account_region(const TikTokStudioAccountCredentials &account)
+{
+	return account.store_region.isEmpty()
+		? tiktok_country_code(QString::fromUtf8(cookie_value(account.cookie_jar, "store-country-code"))) : account.store_region;
+}
 thread_local bool in_device_signup = false;
+// A request with only its own query (TikTok iOS's TTInstall requests: needCommonParams NO).
+thread_local bool ios_own_query_only = false;
 
 // Added by the LIVE module's own network stack (ResponseInterceptorV2) to its webcast requests only; the
 // account SDK's /passport/ requests and Gecko's go out without them.
@@ -987,10 +1074,34 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 	const StudioRequest kind = studio_request_kind(url);
 	const bool axios = !account.mobile && (kind == StudioRequest::App || kind == StudioRequest::Account);
 	const bool android = account.mobile && !mobile_is_ios(account.device_profile);
+	const bool ios = account.mobile && !android;
+	if (ios) {
+		// The install ID of the device's latest registration, then the launch requests (whose registration can
+		// issue a new one) before this request's query is composed.
+		const QString latest = tiktok_passport_ios_install_id(account.device_id);
+		if (!latest.isEmpty() && latest != account.install_id) {
+			account.install_id = latest;
+			account.device_profile["install_id"] = latest;
+		}
+		if (!in_device_signup) activate_ios_device(session, account);
+	}
 	Params own = params;
 	if (android && !QUrl(url).path().startsWith(QLatin1String("/webcast/")))
 		own.removeIf([](const auto &param) { return android_webcast_only(param.first); });
-	const QByteArray query = axios ? axios_query(own) : android ? android_query(android_param_order(own)) : encode_params(own);
+	if (ios && ios_own_query_only) {
+		own.clear();
+	} else if (ios) {
+		// iOS: its common parameters (the LIVE SDK's set on /webcast/), then the request's own, without the
+		// desktop or Android ones callers carry.
+		Params composed = ios_common_params(account, ios_account_region(account), QUrl(url).path().startsWith(QLatin1String("/webcast/")));
+		for (const auto &param : own)
+			if (!ios_foreign_param(param.first) && std::none_of(composed.begin(), composed.end(),
+					[&](const auto &entry) { return entry.first == param.first; }))
+				composed.append(param);
+		own = composed;
+	}
+	const QByteArray query = axios ? axios_query(own) : android ? android_query(android_param_order(own))
+		: ios ? ios_query(own) : encode_params(own);
 	TikTokRequestSignatureInput input;
 	input.timestamp_seconds = QDateTime::currentSecsSinceEpoch();
 	input.device_id = account.device_id;
@@ -1105,7 +1216,17 @@ SignedRequestResult signed_request(CurlSession &session, TikTokStudioAccountCred
 		else
 			result.error = QStringLiteral("TikTok request failed.");
 	} else {
-		result.object = response_object(response, QStringLiteral("TikTok request"), &result.error);
+		const bool protobuf = std::any_of(extra_headers.begin(), extra_headers.end(), [](const auto &header) {
+			return header.first.compare("response-format", Qt::CaseInsensitive) == 0 && header.second == "protobuf"; });
+		bool decoded = false;
+		if (protobuf && response.error.isEmpty() && response.status >= 200 && response.status < 300 &&
+				!response.body.trimmed().startsWith('{')) {
+			// The iOS LIVE SDK asks for protobuf; a path on the server's live_disable_pb_list answers JSON.
+			result.object = decode_protobuf_status(response.body, &decoded);
+			if (!decoded) result.error = QStringLiteral("TikTok returned an invalid protobuf reply.");
+		} else {
+			result.object = response_object(response, QStringLiteral("TikTok request"), &result.error);
+		}
 	}
     result.transient = !result.error.isEmpty() &&
         (tiktok_transient_transport_error(response.curl_code) || tiktok_transient_http_status(response.status));
@@ -1219,9 +1340,55 @@ void device_guard_signup(CurlSession &session, TikTokStudioAccountCredentials &a
 
 // The app's token beat (passport_token.hpp): at the start of a run, then every 10 minutes while requests
 // go out. A failure only waits for the next one.
-void ios_device_guard_signup(CurlSession &session, TikTokStudioAccountCredentials &account)
+void activate_ios_device(CurlSession &session, TikTokStudioAccountCredentials &account)
 {
-	if (account.device_id.isEmpty() || account.install_id.isEmpty() || !tiktok_passport_dsign_due(account.device_id)) return;
+	// What TikTok iOS sends at each launch, once a run per device: TTInstall's device_register (every launch while
+	// register_device_limit_enable is off, its default), the device guard's sign-up after it, and the activation
+	// (GET app_alert_check with TTInstall's own query).
+	static std::mutex mutex;
+	static QSet<QString> launched;
+	if (account.device_id.isEmpty() || account.install_id.isEmpty() || !tiktok_passport_signups_enabled()) return;
+	{
+		std::lock_guard lock(mutex);
+		if (launched.contains(account.device_id)) return;
+		launched.insert(account.device_id);
+	}
+	in_device_signup = true;
+	try {
+		const auto request = prepare_mobile_registration(account.device_profile);
+		CurlSession registration;
+		QString error;
+		const auto response = response_object(registration.request("POST", request.url.toEncoded(), request.headers,
+			request.body, mobile_user_agent(account.device_profile), 25000), "iOS registration", &error);
+		const auto registered = error.isEmpty() ? parse_mobile_registration(response) : QJsonObject{};
+		if (registered.value("device_id").toString() == account.device_id && !registered.value("install_id").toString().isEmpty()) {
+			// TTInstall keeps the IDs the server returns (a new install ID after a channel change, say).
+			if (registered.value("install_id").toString() != account.install_id) {
+				account.install_id = registered.value("install_id").toString();
+				account.device_profile["install_id"] = account.install_id;
+				tiktok_passport_set_ios_install_id(account.device_id, account.install_id);
+			}
+			in_device_signup = false;
+			ios_device_guard_signup(session, account, true);   // TTInstall signs up after each registration
+			in_device_signup = true;
+		}
+	} catch (const std::exception &) {}
+	const auto profile = mobile_profile_defaults(account.device_profile);
+	const QString version = profile.value("app_version").toString("46.5.0"), channel = QStringLiteral("App Store");
+	const QString url = QStringLiteral("https://log-va.tiktokv.com/service/2/app_alert_check/?") +
+		QString::fromLatin1(ios_activation_query(profile, tiktok_passport_ios_activated(account.device_id, version, channel)));
+	ios_own_query_only = true;
+	const auto result = signed_request(session, account, "GET", url, {}, {}, {}, Headers{{"x-tt-request-tag", "t=0;n=0"}}, 12000);
+	ios_own_query_only = false;
+	in_device_signup = false;
+	if (result.error.isEmpty() && result.object.value("message").toString() == QLatin1String("success"))
+		tiktok_passport_set_ios_activated(account.device_id, version, channel,
+			result.object.value("data").toObject().value("is_activated").toVariant().toInt() != 0);
+}
+
+void ios_device_guard_signup(CurlSession &session, TikTokStudioAccountCredentials &account, bool force)
+{
+	if (account.device_id.isEmpty() || account.install_id.isEmpty() || !tiktok_passport_dsign_due(account.device_id, force)) return;
 	IosDsignRequest request;
 	try {
 		request = prepare_ios_dsign(account.device_profile, tiktok_passport_ios_device_values(account.device_id,
@@ -1282,7 +1449,16 @@ std::optional<PreparedBeat> prepare_beat(TikTokStudioAccountCredentials &account
 	params += studio_params(account);
 	if (!ios) params.removeIf([](const auto &param) { return android_webcast_only(param.first); });   // an account-SDK request
 	beat.url = QStringLiteral("https://%1%2").arg(tiktok_tnc_host(account, QString::fromLatin1(TikTokBeatHost)), QLatin1String(TikTokBeatPath));
-	beat.query = ios ? encode_params(params) : android_query(android_param_order(params));
+	if (ios) {
+		// iOS appends the common parameters first, then the beat's own (scene, first_beat).
+		Params composed = ios_common_params(account, ios_account_region(account), false);
+		for (const auto &param : params)
+			if (!ios_foreign_param(param.first) && std::none_of(composed.begin(), composed.end(),
+					[&](const auto &entry) { return entry.first == param.first; }))
+				composed.append(param);
+		params = composed;
+	}
+	beat.query = ios ? ios_query(params) : android_query(android_param_order(params));
 	auto &input = beat.input;
 	input.timestamp_seconds = QDateTime::currentSecsSinceEpoch();
 	input.device_id = account.device_id;
@@ -1612,15 +1788,33 @@ void stream_status_sync(CurlSession &session, TikTokStudioAccountCredentials *ac
 	const QString &room_id, const QString &stream_id, int status)
 {
 	Params params = studio_params(*account);
-	params += Params{{QStringLiteral("room_id"), room_id}, {QStringLiteral("status"), QString::number(status)},
+	const Params fields{{QStringLiteral("room_id"), room_id}, {QStringLiteral("status"), QString::number(status)},
 		{QStringLiteral("stream_id"), stream_id}, {QStringLiteral("timestamp"), QString::number(QDateTime::currentMSecsSinceEpoch())}};
 	const QStringList hosts = webcast_hosts(*account);
 	if (hosts.isEmpty()) return;
-	signed_request(session, *account, "GET", QStringLiteral("https://%1/webcast/room/stream_status/").arg(hosts.front()),
-		params, {}, {}, {}, 5000);
+	if (account->mobile && !android_account(*account))
+		// TikTok iOS: GBLStreamStateApi's POST form, protobuf reply.
+		signed_request(session, *account, "POST", QStringLiteral("https://%1/webcast/room/stream_status/").arg(hosts.front()),
+			params, ios_form(fields), "application/x-www-form-urlencoded; charset=UTF-8", Headers{{"response-format", "protobuf"}}, 5000);
+	else
+		signed_request(session, *account, "GET", QStringLiteral("https://%1/webcast/room/stream_status/").arg(hosts.front()),
+			params + fields, {}, {}, {}, 5000);
 	const QByteArray updated_cookies = session.cookies();
 	if (!updated_cookies.isEmpty())
 		account->cookie_jar = updated_cookies;
+}
+
+// A TikTok iOS LIVE POST form (HTSLiveApiRequest): its keys sorted, AFNetworking-style percent escaping
+// (unreserved characters, '/' and '?' stay).
+QByteArray ios_form(Params fields)
+{
+	std::sort(fields.begin(), fields.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+	QByteArray body;
+	for (const auto &[name, value] : fields) {
+		if (!body.isEmpty()) body += '&';
+		body += QUrl::toPercentEncoding(name) + '=' + QUrl::toPercentEncoding(value, "/?");
+	}
+	return body;
 }
 
 QString heartbeat_sync(CurlSession &session, TikTokStudioAccountCredentials *account,
@@ -1640,12 +1834,20 @@ QString heartbeat_sync(CurlSession &session, TikTokStudioAccountCredentials *acc
 			{QStringLiteral("bit_rate"), QStringLiteral("0")}, {QStringLiteral("report_mode"), QStringLiteral("0")},
 			{QStringLiteral("request_time_ms"), QString::number(QDateTime::currentMSecsSinceEpoch())},
 			{QStringLiteral("go_live_session_id"), go_live_session(room_id)}});
-	const QByteArray body = encode_params(data);
+	const bool ios = account->mobile && !android;
+	if (ios) {
+		// TikTok iOS 46.5.0's ping (IESLiveMTRecordStateApi): request_time_ms (an NSNumber double), status, room_id,
+		// stream_id and, ending, reason_no 1 (the close button); a screen-share LIVE has no frame_rate/bit_rate.
+		data = Params{{QStringLiteral("request_time_ms"), QString::number(QDateTime::currentMSecsSinceEpoch() + QRandomGenerator::global()->bounded(1000) / 1000.0, 'g', 16)},
+			{QStringLiteral("status"), QString::number(status)}, {QStringLiteral("room_id"), room_id}, {QStringLiteral("stream_id"), stream_id}};
+		if (status == 4) data.push_back({QStringLiteral("reason_no"), QStringLiteral("1")});
+	}
+	const QByteArray body = ios ? ios_form(data) : encode_params(data);
 	QString last_error;
 	for (const QString &host : webcast_hosts(*account)) {
 		const SignedRequestResult response = signed_request(session, *account, "POST",
 			QStringLiteral("https://%1/webcast/room/ping/anchor/").arg(host), params, body,
-			"application/x-www-form-urlencoded; charset=UTF-8", {}, 2500);
+			"application/x-www-form-urlencoded; charset=UTF-8", ios ? Headers{{"response-format", "protobuf"}} : Headers{}, 2500);
 		const QByteArray updated_cookies = session.cookies();
 		if (!updated_cookies.isEmpty())
 			account->cookie_jar = updated_cookies;
@@ -1662,7 +1864,7 @@ QString heartbeat_sync(CurlSession &session, TikTokStudioAccountCredentials *acc
 			*room_is_living = response.object.value(QStringLiteral("status_code")).toVariant().toString()
 				== QStringLiteral("4003150");
 		bool first = false;
-		if (android && status == 2) {
+		if (account->mobile && status == 2) {
 			std::lock_guard lock(go_live_mutex);
 			first = !stream_status_started.contains(room_id);
 			stream_status_started.insert(room_id);
@@ -2437,8 +2639,8 @@ QString end_tiktok_live(TikTokStudioLive &live)
     CurlSession session(live.account.cookie_jar);
     pre_finish_sync(session, &live.account, live.room_id);
     const QString first = heartbeat_sync(session, &live.account, live.room_id, live.stream_id, 4);
-    if (android_account(live.account)) {
-        // TikTok 48.3.3 sends one finish ping (retried once when it fails), then stream_status 3.
+    if (live.account.mobile) {
+        // Both apps send one finish ping (retried once when it fails), then stream_status 3.
         QString finish = first;
         if (!finish.isEmpty() && !tiktok_studio_session_is_stale_error(finish))
             finish = heartbeat_sync(session, &live.account, live.room_id, live.stream_id, 4);

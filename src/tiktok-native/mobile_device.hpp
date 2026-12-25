@@ -25,6 +25,9 @@ struct IosDsignRequest {
     QList<QPair<QByteArray, QByteArray>> headers;
     QByteArray json, body;
 };
+// TTInstall's app_alert_check query (TTInstallUtil commonURLParameters, then is_activated): its dictionary's order is
+// not established, so the keys keep the order it adds them in; values escaped with URLPathAllowedCharacterSet.
+QByteArray ios_activation_query(const QJsonObject& profile, bool activated);
 IosDsignRequest prepare_ios_dsign(const QJsonObject& profile, const QJsonObject& values, const QString& scene = QStringLiteral("normal"),
     int fromError = -1, const QByteArray& seed = {});
 // AppLog's activation (app_alert_check) as TikTok 48.2.4 sends it at each start: aid and device_id in
