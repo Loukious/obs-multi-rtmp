@@ -59,7 +59,7 @@ TikTokPassportHeaders tiktok_passport_request_headers(const QString& deviceId, c
 // Keeps an X-Tt-Token a response from one of the app's hosts carries; a device-guard retry code
 // (tt-device-guard-result) drops the device token.
 void tiktok_passport_observe(const QString& deviceId, const QByteArray& sessionId, const QString& url,
-    const QByteArray& token, const QByteArray& deviceGuardResult = {});
+    const QByteArray& token, const QByteArray& deviceGuardResult = {}, bool ios = false);
 
 // The device token issued for this device's current key, as {device_token, dtoken_sign} (empty if none).
 QPair<QByteArray, QByteArray> tiktok_passport_device_token(const QString& deviceId);
@@ -72,9 +72,34 @@ QByteArray tiktok_passport_device_client_data(const QString& deviceId, const QBy
 QByteArray tiktok_org_json_string(const QByteArray& value);
 
 // The beat's own query (scene, first_beat) when one is due, else empty. Marks it sent.
-QList<QPair<QString, QString>> tiktok_passport_beat_due(const QString& deviceId, const QByteArray& sessionId);
+QList<QPair<QString, QString>> tiktok_passport_beat_due(const QString& deviceId, const QByteArray& sessionId, bool ios = false);
 // After a beat: the device's first beat is over; an expired session drops its token.
 void tiktok_passport_beat_done(const QString& deviceId, const QByteArray& sessionId, const QJsonObject& reply);
+
+// iOS (TikTok 46.5.0, MusicallyCore; static analysis): the same token, beat and keys with the iOS SDKs' values.
+// TTAccountSessionXTTToken adds x-Tt-Token (that case), sdk-version 2 and passport-sdk-version 5.12.1 to HTTPS
+// requests for its needTokenDomins (.tiktok.com, .byteoversea.com, .tiktokv.com, ...). TTAccountTicketGuard adds,
+// on /passport/, passport-sdk-settings/-sign: x-tt-token and the get-ticket headers (version 3, iteration-version
+// 1, public key), and on its token-guard paths (default config version 5) the use-ticket headers. Its ticket is
+// the x-Tt-Token the request carries and, without a ts_sign, that key is left out; the JSON is
+// NSJSONSerialization's ('/' as '\/'). TTInstall's device guard (on by default) signs up with an encrypted
+// POST /service/2/dsign/ and sends tt-device-guard-client-data (dreq_sign) on /passport/ and
+// /aweme/v1/aweme/stats/. The beat's first_beat is an NSNumber BOOL: 1 or 0.
+inline constexpr auto TikTokIosPassportSdkVersion = "5.12.1";
+// An HTTPS URL whose host TikTok iOS sends its x-Tt-Token to.
+bool tiktok_passport_ios_token_host(const QString& url);
+// A path the iOS ticket guard's default token_guard_config covers (its prefixes and LIVE paths).
+bool tiktok_passport_ios_guarded(const QString& path);
+QByteArray tiktok_passport_ios_client_data(const QString& deviceId, const QByteArray& ticket, const QByteArray& path,
+    qint64 timestampSeconds);
+QByteArray tiktok_passport_ios_device_client_data(const QString& deviceId, const QByteArray& path, qint64 timestampSeconds);
+// The iOS SDKs' headers for one request, in the order they add them (their wire order is not established).
+TikTokPassportHeaders tiktok_passport_ios_request_headers(const QString& deviceId, const QByteArray& sessionId,
+    const QString& url, qint64 timestampSeconds);
+// Per-device values for the device guard's hashed properties that no profile holds (root snapshot name, disk and
+// memory sizes): GENERATED once per device and kept; only their SHA-256 leaves. {generated, snapshot, disk_size,
+// memory_size}.
+QJsonObject tiktok_passport_ios_device_values(const QString& deviceId, const QString& model);
 
 // Tests: switch the beat or the device-guard sign-up on or off (test builds keep both off), and forget
 // this run's state.

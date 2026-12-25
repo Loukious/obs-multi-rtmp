@@ -317,10 +317,12 @@ QByteArray mobile_user_agent(const QJsonObject &profile)
         const auto platform = normalized.value("mobile_platform").toString("iphone");
         const auto device = platform == "ipad" ? QStringLiteral("iPad") : QStringLiteral("iPhone");
         const auto osVersion = fp.value("os_version").toString("17.6.1");
-        int rv = 0;
-        for (const auto &part : version.split('.')) rv = rv * 100 + part.toInt();
-        return QStringLiteral("TikTok %1 rv:%2 (%3; iOS %4; en_US) Cronet")
-            .arg(version).arg(rv).arg(device, osVersion).toUtf8();
+        // TTNetworkManagerChromium's defaultUserAgentString: rv: is CFBundleVersion (465010 for 46.5.0), then
+        // UIDevice's model, iOS version and the locale identifier.
+        const QString build = version == QLatin1String("46.5.0") ? QStringLiteral("465010") : QString{};
+        const QString shown = build.isEmpty() || build == version ? version : version + QStringLiteral(" rv:") + build;
+        const QString locale = fp.value("language").toString("en") + QLatin1Char('_') + fp.value("region").toString("US");
+        return QStringLiteral("TikTok %1 (%2; iOS %3; %4) Cronet").arg(shown, device, osVersion, locale).toUtf8();
     }
     auto build = normalized.value("manifest_version_code").toVariant().toString();
     if (build.isEmpty()) build = normalized.value("version_code").toVariant().toString();

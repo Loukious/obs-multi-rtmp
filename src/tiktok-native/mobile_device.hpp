@@ -16,6 +16,17 @@ struct MobileRegistrationRequest {
 MobileRegistrationRequest prepare_mobile_registration(const QJsonObject& profile,
     qint64 timestampMs = -1, QString requestId = {}, const QByteArray& seed = {});
 QJsonObject parse_mobile_registration(const QJsonObject& response);
+// iOS 46.5.0's device-guard sign-up (TTInstallDeviceZTIManager, POST /service/2/dsign/): its own query (tt_data, from,
+// from_error), the serializer's headers and the body: TTInstall's JSON gzipped and wrapped as tt_data=a, as device
+// registration is. device_properties are SHA-256 hashes of the root snapshot name, hw.machine, NSFileSystemSize,
+// physicalMemory and the screen's "W*H" pixels; values holds the generated ones (tiktok_passport_ios_device_values).
+struct IosDsignRequest {
+    QList<QPair<QString, QString>> query;
+    QList<QPair<QByteArray, QByteArray>> headers;
+    QByteArray json, body;
+};
+IosDsignRequest prepare_ios_dsign(const QJsonObject& profile, const QJsonObject& values, const QString& scene = QStringLiteral("normal"),
+    int fromError = -1, const QByteArray& seed = {});
 // AppLog's activation (app_alert_check) as TikTok 48.2.4 sends it at each start: aid and device_id in
 // the query, and AppLog's whole query gzipped and ttEncrypted as tt_info. deviceState is the device's
 // saved security-SDK state, for the boot time and SIM it reports.

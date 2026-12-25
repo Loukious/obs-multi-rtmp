@@ -279,7 +279,7 @@ QList<TikTokRequestSignatureHeaders> RapidApiRequestSigner::fetch_many(const Hos
 	if (!path.endsWith(QLatin1Char('/')))
 		path += QLatin1Char('/');
 	endpoint.setPath(path + QStringLiteral("signatures/batch"));
-	const QByteArray body = QJsonDocument(QJsonObject{{QStringLiteral("implementation"), QStringLiteral("mobile")},
+	const QByteArray body = QJsonDocument(QJsonObject{{QStringLiteral("implementation"), inputs.first().mobile_implementation},
 		{QStringLiteral("items"), items}}).toJson(QJsonDocument::Compact);
 	QByteArray response_body;
 	long status = 0;

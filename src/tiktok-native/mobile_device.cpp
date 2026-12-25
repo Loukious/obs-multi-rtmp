@@ -317,6 +317,42 @@ QJsonObject parse_mobile_registration(const QJsonObject& response) {
     return result;
 }
 
+IosDsignRequest prepare_ios_dsign(const QJsonObject& profile, const QJsonObject& values, const QString& scene, int fromError,
+    const QByteArray& seed) {
+    const auto local = complete_mobile_device_profile(profile);
+    const auto fp = local.value("fingerprint").toObject(), ids = local.value("identifiers").toObject();
+    const auto sha = [](const QByteArray& text) { return QCryptographicHash::hash(text, QCryptographicHash::Sha256).toHex(); };
+    // NSJSONSerialization's text ('/' as '\/'); the keys keep the order the app's dictionary literal lists them in.
+    const auto str = [](const QString& value) {
+        QByteArray out = "\"";
+        for (const char c : value.toUtf8()) {
+            if (c == '"' || c == '\\') out += '\\';
+            if (c == '/') out += '\\';
+            out += c;
+        }
+        return out + "\"";
+    };
+    const QString model = fp.value("model").toString();
+    QByteArray json = "{\"device_id\":" + str(local.value("device_id").toString()) + ",\"install_id\":" +
+        str(local.value("install_id").toString()) + ",\"aid\":1233,\"app_version\":" + str(local.value("app_version").toString()) +
+        ",\"os\":\"iOS\",\"model\":" + str(model) + ",\"properties_version\":\"ios-1.0\",\"device_properties\":{" +
+        "\"disk_mount_id\":\"" + sha(values.value("snapshot").toString().toUtf8()) + "\",\"device_model\":\"" + sha(model.toUtf8()) +
+        "\",\"disk_size\":\"" + sha(QByteArray::number(values.value("disk_size").toInteger())) + "\",\"memory_size\":\"" +
+        sha(QByteArray::number(values.value("memory_size").toInteger())) + "\",\"resolution\":\"" +
+        sha(fp.value("resolution").toString().toUtf8()) + "\"}";
+    if (!local.value("disable_idfv").toBool() && !ids.value("vendor_id").toString().isEmpty())
+        json += ",\"clientudid\":" + str(ids.value("vendor_id").toString());
+    json += "}";
+    IosDsignRequest request;
+    request.json = json;
+    request.body = encrypt_mobile_registration(gzip(json), seed);
+    request.query = {{"tt_data", "a"}, {"from", scene}};
+    if (fromError >= 0) request.query.append({"from_error", QString::number(fromError)});
+    request.headers = {{"Content-Type", "application/octet-stream;tt-data=a"}, {"Accept", "application/json"},
+        {"Connection", "keep-alive"}, {"aid", "1233"}, {"x-tt-request-tag", "t=0;n=0"}};
+    return request;
+}
+
 namespace {
 // Android's Base64.encode(data, URL_SAFE): padded, with a newline after every 76 characters and at the end.
 QByteArray android_base64(const QByteArray& data) {

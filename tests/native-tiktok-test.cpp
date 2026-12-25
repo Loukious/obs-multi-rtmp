@@ -1934,6 +1934,174 @@ void PassportTokenFixtures()
     tiktok_passport_reset();
 }
 
+// The raw r||s of a DER ECDSA signature (Base64), for uECC_verify.
+QByteArray RawSignature(const QByteArray& base64)
+{
+    const QByteArray der = QByteArray::fromBase64(base64);
+    QByteArray rs;
+    for (qsizetype at = 2; at + 2 <= der.size();) {
+        const QByteArray value = der.mid(at + 2, der.at(at + 1));
+        const QByteArray trimmed = value.size() > 32 ? value.right(32) : value;
+        rs += QByteArray(32 - trimmed.size(), '\0') + trimmed;
+        at += 2 + der.at(at + 1);
+    }
+    return rs;
+}
+
+bool SignedBy(const QByteArray& point, const QByteArray& content, const QByteArray& signatureBase64)
+{
+    const QByteArray digest = QCryptographicHash::hash(content, QCryptographicHash::Sha256);
+    const QByteArray rs = RawSignature(signatureBase64);
+    return point.size() == 65 && rs.size() == 64 && uECC_verify(reinterpret_cast<const uint8_t*>(point.constData() + 1),
+        reinterpret_cast<const uint8_t*>(digest.constData()), 32, reinterpret_cast<const uint8_t*>(rs.constData()), uECC_secp256r1());
+}
+
+// TikTok iOS 46.5.0 (static analysis of MusicallyCore): its token, ticket-guard and device-guard headers, the
+// device-guard sign-up and the beat, on the wire.
+void IOSPassportFixtures()
+{
+    QTemporaryDir directory;
+    tiktok_set_sdk_session_directory(directory.path());
+    tiktok_passport_reset();
+    const QString device = "7100000000000000011";
+    const QByteArray point = QByteArray::fromBase64(tiktok_passport_public_key(device));
+    for (const auto* url : {"https://api16-normal-c-useast2a.tiktokv.com/webcast/room/ping/anchor/", "https://www.tiktok.com/x/"})
+        Check(tiktok_passport_ios_request_headers(device, "s", url, 1) ==
+            TikTokPassportHeaders{{"sdk-version", "2"}, {"passport-sdk-version", "5.12.1"}}, "iOS token headers go to its token domains");
+    for (const auto* url : {"https://webcast16-normal-useast5.tiktokv.us/webcast/room/ping/anchor/", "http://api-va.tiktokv.com/x/"})
+        Check(tiktok_passport_ios_request_headers(device, "s", url, 1).isEmpty(), "Not TikTok iOS's token domains, or not HTTPS");
+    tiktok_passport_store_token(device, "s", "held");
+    const auto info = tiktok_passport_ios_request_headers(device, "s", "https://api-va.tiktokv.com/passport/account/info/v2/", 1766600000);
+    Check(HeaderValue(info, "x-Tt-Token") == "held" && HeaderValue(info, "X-Tt-Token").isEmpty() &&
+        HeaderValue(info, "passport-sdk-settings") == "x-tt-token" && HeaderValue(info, "passport-sdk-sign") == "x-tt-token" &&
+        HeaderValue(info, "tt-ticket-guard-version") == "3" && HeaderValue(info, "tt-ticket-guard-iteration-version") == "1" &&
+        HeaderValue(info, "tt-device-guard-iteration-version") == "1" && HeaderNames(info).count("tt-ticket-guard-public-key") == 1,
+        "iOS passport requests carry its token, ticket-guard and device-guard headers");
+    const QByteArray raw = QByteArray::fromBase64(HeaderValue(info, "tt-ticket-guard-client-data"));
+    Check(raw.startsWith("{\"timestamp\":1766600000,\"req_content\":\"ticket,path,timestamp\",\"req_sign\":\"") &&
+        !raw.contains("ts_sign"), "iOS client data has no ts_sign without one");
+    Check(SignedBy(point, "ticket=held&path=/passport/account/info/v2/&timestamp=1766600000",
+        QJsonDocument::fromJson(raw).object().value("req_sign").toString().toLatin1()), "The iOS ticket is the token the request carries");
+    const QByteArray guardRaw = QByteArray::fromBase64(HeaderValue(info, "tt-device-guard-client-data"));
+    const QJsonObject guard = QJsonDocument::fromJson(guardRaw).object();
+    Check(!guard.contains("device_token") && !guard.contains("dtoken_sign") && guard.contains("dreq_sign") &&
+        SignedBy(point, "device_token=&path=/passport/account/info/v2/&timestamp=" + QByteArray::number(guard.value("timestamp").toInteger()),
+            guard.value("dreq_sign").toString().toLatin1()), "Without a device token its keys are left out");
+    const auto create = tiktok_passport_ios_request_headers(device, "s", "https://x.tiktokv.us/webcast/room/create/", 1);
+    Check(HeaderNames(create) == QList<QByteArray>{"tt-ticket-guard-iteration-version", "tt-ticket-guard-version",
+        "tt-ticket-guard-public-key", "tt-ticket-guard-client-data"}, "A LIVE path gets the use-ticket headers on any host");
+    Check(!HeaderValue(tiktok_passport_ios_request_headers(device, "s", "https://x.tiktokv.us/aweme/v1/aweme/stats/", 1),
+        "tt-device-guard-client-data").isEmpty(), "The stats path carries the device guard");
+    tiktok_passport_set_beats_enabled(true);
+    Check(tiktok_passport_beat_due(device, "s", true) == QList<QPair<QString, QString>>{{"scene", "boot"}, {"first_beat", "1"}},
+        "iOS writes first_beat as a number");
+    tiktok_passport_set_beats_enabled(false);
+    tiktok_passport_store_device_token(device, "t", "sig");
+    tiktok_passport_observe(device, "s", "https://api-va.tiktokv.com/passport/x/", {}, "1005", true);
+    Check(!tiktok_passport_device_token(device).first.isEmpty(), "1005 is not an iOS retry code");
+    tiktok_passport_observe(device, "s", "https://api-va.tiktokv.com/passport/x/", {}, "1202", true);
+    Check(tiktok_passport_device_token(device).first.isEmpty(), "An iOS retry code drops the device token");
+
+    // The sign-up request.
+    auto profile = complete_mobile_device_profile(QJsonObject{{"mobile_platform", "iphone"}, {"device_id", device},
+        {"install_id", "7100000000000000012"}});
+    const QJsonObject values = tiktok_passport_ios_device_values(device, "iPhone15,4");
+    Check(values.value("generated").toBool() && tiktok_passport_ios_device_values(device, "iPhone15,4") == values,
+        "The generated device values are kept per device");
+    const auto dsign = prepare_ios_dsign(profile, values);
+    const QJsonObject body = QJsonDocument::fromJson(dsign.json).object();
+    const auto sha = [](const QByteArray& text) { return QString::fromLatin1(QCryptographicHash::hash(text, QCryptographicHash::Sha256).toHex()); };
+    Check(dsign.json.startsWith("{\"device_id\":\"" + device.toUtf8() + "\",\"install_id\":\"7100000000000000012\",\"aid\":1233,"
+        "\"app_version\":\"46.5.0\",\"os\":\"iOS\",\"model\":") && body.value("properties_version") == "ios-1.0" &&
+        body.value("device_properties").toObject().value("memory_size") == sha(QByteArray::number(values.value("memory_size").toInteger())) &&
+        body.value("device_properties").toObject().value("device_model") == sha(body.value("model").toString().toUtf8()) &&
+        body.value("device_properties").toObject().size() == 5 && body.contains("clientudid"), "The sign-up body is TTInstall's");
+    Check(dsign.query == QList<QPair<QString, QString>>{{"tt_data", "a"}, {"from", "normal"}} &&
+        prepare_ios_dsign(profile, values, "zti_server_err", 1202).query.value(2) == QPair<QString, QString>{"from_error", "1202"} &&
+        !dsign.body.startsWith("\x1f\x8b"), "The sign-up query and its wrapped body");
+
+    // On the wire: an iOS account lookup signs up, beats (signed with the lookup) and then carries the tokens.
+    tiktok_passport_reset();
+    tiktok_passport_set_signups_enabled(true);
+    tiktok_passport_set_beats_enabled(true);
+    const QByteArray issued = QJsonDocument(QJsonObject{{"device_token", "1|{\"did\":\"" + device + "\"}"}, {"dtoken_sign", "sig"}})
+        .toJson(QJsonDocument::Compact).toBase64();
+    LoopbackServer server([issued](const QByteArray& head) -> QByteArray {
+        QByteArray extra;
+        if (head.startsWith("POST /service/2/dsign/")) extra = "tt-device-guard-server-data: " + issued + "\r\n";
+        if (head.startsWith("GET /passport/token/beat/v2/")) extra = "x-Tt-Token: beat-token\r\n";
+        const QByteArray body = "{\"status_code\":0,\"message\":\"success\",\"data\":{}}";
+        return "Content-Type: application/json\r\n" + extra + "Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body; });
+    QStringList implementations;
+    int batches = 0;
+    tiktok_http_fixture = [&](const QByteArray&, const QUrl& url, const TikTokHttpHeaders&, const QByteArray& body) -> TikTokHttpFixtureResponse {
+        const auto request = QJsonDocument::fromJson(body).object();
+        if (request.contains("sdk_exchange")) return {400, "{}"};
+        const QJsonObject ok{{"x-khronos", "1"}, {"x-ladon", "l"}, {"x-argus", "a"}, {"x-gorgon", "g"}};
+        if (url.path() == "/signatures/batch") {
+            ++batches;
+            QJsonArray out;
+            for (const auto& item : request.value("items").toArray()) {
+                implementations.append(item.toObject().value("implementation").toString());
+                out.append(QJsonObject{{"id", item.toObject().value("id")}, {"headers", ok}});
+            }
+            return {200, QJsonDocument(QJsonObject{{"success", true}, {"signatures", out}}).toJson()};
+        }
+        implementations.append(request.value("implementation").toString());
+        return {200, QJsonDocument(ok).toJson()};
+    };
+    TikTokStudioAccountCredentials account;
+    account.mobile = true; account.rapidapi_key = "fixture"; account.region_checked = true;
+    account.device_id = device; account.install_id = "7100000000000000012";
+    account.device_profile = profile;
+    account.live_webcast_host = "webcast16-normal-c-useast2a.tiktokv.com";
+    account.cookie_jar = ".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n";
+    tiktok_http_loopback_port = server.port;
+    QString error;
+    lookup_tiktok_username(account, &error);
+    tiktok_http_loopback_port = 0;
+    tiktok_http_fixture = {};
+    tiktok_passport_set_signups_enabled(false);
+    tiktok_passport_set_beats_enabled(false);
+    auto heads = server.Requests();
+    Check(std::count_if(heads.begin(), heads.end(), [](const QByteArray& request) { return request.contains("/get_domains/"); }) == 1,
+        "TNC's answer without dispatch rules is kept: one request for all of the run's host lookups");
+    heads.removeIf([](const QByteArray& request) { return request.contains("/get_domains/"); });
+    Check(heads.size() == 3 && heads.at(0).startsWith("POST /service/2/dsign/?tt_data=a&from=normal&") &&
+        heads.at(1).startsWith("GET /passport/token/beat/v2/") && heads.at(1).contains("first_beat=1") &&
+        heads.at(2).contains("/passport/account/info/v2/"), "iOS: sign-up, then the beat, then the request");
+    Check(batches == 1 && implementations.size() == 3 && implementations.count("ios") == 3,
+        "The iOS beat and the request it goes out before cost one signing call");
+    Check(tiktok_passport_device_token(device).first == "1|{\"did\":\"" + device.toUtf8() + "\"}" &&
+        tiktok_passport_token(device, "fixture") == "beat-token", "The device token and the beat's token are kept");
+    const auto headerMap = [](const QByteArray& head) {
+        QMap<QByteArray, QByteArray> map;
+        for (const auto& line : head.split('\n').mid(1)) {
+            const auto colon = line.indexOf(':');
+            if (colon > 0) map.insert(line.left(colon).trimmed().toLower(), line.mid(colon + 1).trimmed());
+        }
+        return map;
+    };
+    const auto signup = headerMap(heads.at(0));
+    Check(signup.value("content-type") == "application/octet-stream;tt-data=a" && signup.value("aid") == "1233" &&
+        signup.value("tt-device-guard-iteration-version") == "1" && signup.value("x-tt-request-tag") == "t=0;n=0",
+        "The sign-up carries TTInstall's headers");
+    for (const auto& head : heads) {
+        const auto map = headerMap(head);
+        Check(!map.contains("sdk_aid") && !map.contains("x-ss-dp") && !map.contains("accept") || head.startsWith("POST /service/2/dsign/"),
+            "iOS requests carry no Studio or Android headers");
+        Check(map.value("user-agent").startsWith("TikTok 46.5.0 rv:465010 (iPhone; iOS ") && map.value("user-agent").endsWith(") Cronet") &&
+            QRegularExpression("^00-[0-9a-f]{32}-[0-9a-f]{16}-01$").match(QString::fromLatin1(map.value("x-tt-trace-id"))).hasMatch() &&
+            map.value("sdk-version") == "2" && map.value("passport-sdk-version") == "5.12.1", "iOS requests carry TTNet's User-Agent and trace");
+    }
+    const auto lookup = headerMap(heads.at(2));
+    Check(lookup.value("x-tt-token") == "beat-token" && lookup.contains("tt-ticket-guard-client-data") &&
+        QJsonDocument::fromJson(QByteArray::fromBase64(lookup.value("tt-device-guard-client-data"))).object()
+            .value("device_token").toString().contains(device), "The request after the beat carries both tokens");
+    tiktok_set_sdk_session_directory({});
+    tiktok_passport_reset();
+}
+
 void DesktopRegistrationFixtures()
 {
     for (const bool activated : {true, false}) {
@@ -2863,6 +3031,7 @@ int main(int argc, char **argv)
             LiveFixtures(mobile, false, true);
         }
         IOSFixtures();
+        IOSPassportFixtures();
         ClientVersionsFixtures();
         MobileFrameInputFixtures();
         SigningFixtures();

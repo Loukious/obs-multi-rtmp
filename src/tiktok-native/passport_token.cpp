@@ -52,6 +52,25 @@ const char* const GuardLivePaths[] = {"/tikcast/linkmic/apply/", "/webcast/ancho
     "/webcast/wallet_api/diamond_buy/", "/webcast/wallet_api/diamond_buy_external/",
     "/webcast/wallet_api/diamond_exchange/", "/webcast/wallet_api_tiktok/withdraw/get_withdraw_version/"};
 
+// iOS 46.5.0: TikTok's needTokenDomins and the ticket guard's default token_guard_config (version 5).
+const char* const IosTokenDomains[] = {".tiktok.com", ".byteoversea.com", ".tiktokv.com", ".xzcs3zlph.com",
+    ".mzfvozqybf.com", ".qfyf1toi.com"};
+const char* const IosGuardPrefixes[] = {"/passport/", "/aweme/comment/", "/aweme/v1/comment/", "/aweme/v2/comment/",
+    "/tiktok/upvote/", "/tiktok/v1/upvote/", "/tiktok/v2/upvote/", "/tiktok/bulletin/", "/aweme/v2/commit/",
+    "/aweme/v1/commit/", "/aweme/commit/", "/tiktok/v1/im/", "/tiktok/v2/im/", "/tiktok/im/", "/aweme/v1/create/",
+    "/aweme/v2/create/", "/aweme/create/"};
+const char* const IosGuardLivePaths[] = {"/webcast/envelope/rush/", "/webcast/envelope/send/",
+    "/webcast/game_revenue/guess/bet/", "/webcast/game_revenue/guess/claim_task_reward/",
+    "/webcast/game_revenue/guess/create_guess/", "/webcast/gift/send/", "/webcast/goody_bag/send/",
+    "/webcast/goody_bag/signup/", "/webcast/partnership/reward/drops_claim/", "/webcast/portal/send/",
+    "/webcast/privilege/star_comment/purchase/", "/webcast/room/chat/", "/webcast/room/create/", "/webcast/room/enter/",
+    "/webcast/room/like/", "/webcast/room/pin/", "/webcast/room/share/", "/webcast/sub/contract/create/",
+    "/webcast/sub/gift/contract_create/", "/webcast/user/relation/update/", "/webcast/wallet_api/diamond_buy/",
+    "/webcast/wallet_api/diamond_buy_external/", "/webcast/wallet_api/diamond_exchange/",
+    "/webcast/wallet_api_tiktok/withdraw/get_withdraw_version/"};
+// TTInstall's device guard: retry_error_codes (no 1005 on iOS).
+constexpr int IosDsignRetryCodes[] = {1003, 1103, 1202, 1203, 1204};
+
 struct State {
     std::mutex mutex;
     QJsonObject devices;
@@ -153,6 +172,19 @@ QByteArray derInteger(QByteArray value)
     while (value.size() > 1 && value.at(0) == '\0' && !(static_cast<uchar>(value.at(1)) & 0x80)) value.remove(0, 1);
     if (static_cast<uchar>(value.at(0)) & 0x80) value.prepend('\0');
     return QByteArray(1, '\x02') + char(value.size()) + value;
+}
+
+// Base64 of the DER ECDSA-SHA256 signature of content with the device key (empty without a key).
+QByteArray derSignature(const Key& key, const QByteArray& content)
+{
+    if (key.secret.isEmpty()) return {};
+    const QByteArray digest = QCryptographicHash::hash(content, QCryptographicHash::Sha256);
+    QByteArray raw(64, '\0');
+    if (!uECC_sign(reinterpret_cast<const uint8_t*>(key.secret.constData()), reinterpret_cast<const uint8_t*>(digest.constData()),
+            unsigned(digest.size()), reinterpret_cast<uint8_t*>(raw.data()), curve()))
+        return {};
+    const QByteArray body = derInteger(raw.left(32)) + derInteger(raw.mid(32));
+    return (QByteArray(1, '\x30') + char(body.size()) + body).toBase64();
 }
 
 QByteArray sessionHash(const QByteArray& sessionId)
@@ -390,14 +422,130 @@ TikTokPassportHeaders tiktok_passport_request_headers(const QString& deviceId, c
     return ordered;
 }
 
-void tiktok_passport_observe(const QString& deviceId, const QByteArray& sessionId, const QString& url, const QByteArray& token,
-    const QByteArray& deviceGuardResult)
+bool tiktok_passport_ios_token_host(const QString& url)
 {
-    if (!token.isEmpty() && tiktok_passport_shared_host(QUrl(url).host()))
+    const QUrl parsed(url);
+    const QString host = QLatin1Char('.') + parsed.host().toLower();
+    if (parsed.scheme() != QLatin1String("https")) return false;
+    for (const char* item : IosTokenDomains)
+        if (host.endsWith(QLatin1String(item))) return true;
+    return false;
+}
+
+bool tiktok_passport_ios_guarded(const QString& path)
+{
+    const QString normal = path.endsWith(QLatin1Char('/')) ? path : path + QLatin1Char('/');
+    for (const char* item : IosGuardLivePaths)
+        if (normal == QLatin1String(item)) return true;
+    for (const char* item : IosGuardPrefixes)
+        if (normal.startsWith(QLatin1String(item))) return true;
+    return false;
+}
+
+QByteArray tiktok_passport_ios_client_data(const QString& deviceId, const QByteArray& ticket, const QByteArray& path,
+    qint64 timestampSeconds)
+{
+    Key key;
+    {
+        auto& s = state();
+        std::lock_guard lock(s.mutex);
+        key = deviceKey(s, deviceId);
+    }
+    const QByteArray stamp = QByteArray::number(timestampSeconds);
+    const QByteArray signature = derSignature(key, "ticket=" + ticket + "&path=" + path + "&timestamp=" + stamp);
+    // NSJSONSerialization's text ('/' as '\/'); its key order (NSDictionary hash order) is not established, so the
+    // keys keep the order the app adds them in. No ts_sign without one: the app leaves the key out.
+    const QByteArray json = "{\"timestamp\":" + stamp + ",\"req_content\":\"ticket,path,timestamp\",\"req_sign\":\"" +
+        tiktok_org_json_string(signature) + "\"}";
+    return json.toBase64();
+}
+
+QByteArray tiktok_passport_ios_device_client_data(const QString& deviceId, const QByteArray& path, qint64 timestampSeconds)
+{
+    const auto [token, sign] = tiktok_passport_device_token(deviceId);
+    Key key;
+    {
+        auto& s = state();
+        std::lock_guard lock(s.mutex);
+        key = deviceKey(s, deviceId);
+    }
+    const QByteArray stamp = QByteArray::number(timestampSeconds);
+    const QByteArray signature = derSignature(key, "device_token=" + token + "&path=" + path + "&timestamp=" + stamp);
+    // Without a device token the app's dictionary has neither of its two keys.
+    QByteArray json = "{";
+    if (!token.isEmpty()) json += "\"device_token\":\"" + tiktok_org_json_string(token) + "\",";
+    json += "\"timestamp\":" + stamp + ",\"req_content\":\"device_token,path,timestamp\",";
+    if (!sign.isEmpty()) json += "\"dtoken_sign\":\"" + tiktok_org_json_string(sign) + "\",";
+    json += "\"dreq_sign\":\"" + tiktok_org_json_string(signature) + "\"}";
+    return json.toBase64();
+}
+
+TikTokPassportHeaders tiktok_passport_ios_request_headers(const QString& deviceId, const QByteArray& sessionId,
+    const QString& url, qint64 timestampSeconds)
+{
+    const QUrl parsed(url);
+    const QString path = parsed.path().isEmpty() ? QStringLiteral("/") : parsed.path();
+    const QString slashed = path.endsWith(QLatin1Char('/')) ? path : path + QLatin1Char('/');
+    const bool tokenHost = tiktok_passport_ios_token_host(url);
+    const QByteArray held = tokenHost ? tiktok_passport_token(deviceId, sessionId) : QByteArray{};
+    TikTokPassportHeaders out;
+    if (tokenHost) {   // TTAccountSessionXTTToken addXTokenToRequest:
+        if (!held.isEmpty()) out.push_back({"x-Tt-Token", held});
+        out += TikTokPassportHeaders{{"sdk-version", "2"}, {"passport-sdk-version", TikTokIosPassportSdkVersion}};
+    }
+    // TTAccountTicketGuard's request filters (by path, on any host): get-ticket on /passport/, then use-ticket.
+    if (slashed.startsWith(QLatin1String("/passport/")))
+        out += TikTokPassportHeaders{{"passport-sdk-settings", "x-tt-token"}, {"passport-sdk-sign", "x-tt-token"},
+            {"tt-ticket-guard-version", "3"}, {"tt-ticket-guard-iteration-version", "1"},
+            {"tt-ticket-guard-public-key", tiktok_passport_public_key(deviceId)}};
+    if (tiktok_passport_ios_guarded(path)) {
+        put(out, "tt-ticket-guard-iteration-version", "1");
+        put(out, "tt-ticket-guard-version", "3");
+        put(out, "tt-ticket-guard-public-key", tiktok_passport_public_key(deviceId));
+        put(out, "tt-ticket-guard-client-data", tiktok_passport_ios_client_data(deviceId, held, path.toUtf8(), timestampSeconds));
+    }
+    // TTInstall's device guard: /passport/ (not popup/configuration) and /aweme/v1/aweme/stats/.
+    if ((slashed.startsWith(QLatin1String("/passport/")) && slashed != QLatin1String("/passport/popup/configuration/")) ||
+        slashed == QLatin1String("/aweme/v1/aweme/stats/")) {
+        put(out, "tt-device-guard-iteration-version", "1");
+        put(out, "tt-ticket-guard-public-key", tiktok_passport_public_key(deviceId));
+        out.push_back({"tt-device-guard-client-data",
+            tiktok_passport_ios_device_client_data(deviceId, path.toUtf8(), QDateTime::currentSecsSinceEpoch())});
+    }
+    return out;
+}
+
+QJsonObject tiktok_passport_ios_device_values(const QString& deviceId, const QString& model)
+{
+    auto& s = state();
+    std::lock_guard lock(s.mutex);
+    load(s);
+    QJsonObject entry = s.devices.value(deviceId).toObject();
+    QJsonObject values = entry.value("ios_device_values").toObject();
+    if (values.value("generated").toBool() && !values.value("snapshot").toString().isEmpty()) return values;
+    QRandomGenerator* random = QRandomGenerator::system();
+    QByteArray snapshot(48, '\0');
+    for (auto& c : snapshot) c = static_cast<char>(random->bounded(256));
+    const qint64 gib = model == QLatin1String("iPhone14,5") ? 4 : model == QLatin1String("iPad14,8") ? 8 : 6;
+    values = QJsonObject{{"generated", true}, {"snapshot", QString::fromLatin1(snapshot.toHex().toUpper() + "@/dev/disk1s1")},
+        {"disk_size", 127900000000LL + qint64(random->bounded(24000)) * 4096},
+        {"memory_size", gib * 1024 * 1024 * 1024 - qint64(random->bounded(64)) * 1024 * 1024}};
+    entry.insert("ios_device_values", values);
+    s.devices.insert(deviceId, entry);
+    save(s);
+    return values;
+}
+
+void tiktok_passport_observe(const QString& deviceId, const QByteArray& sessionId, const QString& url, const QByteArray& token,
+    const QByteArray& deviceGuardResult, bool ios)
+{
+    if (!token.isEmpty() && (ios ? tiktok_passport_ios_token_host(url) : tiktok_passport_shared_host(QUrl(url).host())))
         tiktok_passport_store_token(deviceId, sessionId, token);
     bool numeric = false;
     const int code = deviceGuardResult.trimmed().toInt(&numeric);
-    if (!numeric || std::find(std::begin(DsignRetryCodes), std::end(DsignRetryCodes), code) == std::end(DsignRetryCodes)) return;
+    const bool retry = ios ? std::find(std::begin(IosDsignRetryCodes), std::end(IosDsignRetryCodes), code) != std::end(IosDsignRetryCodes)
+                           : std::find(std::begin(DsignRetryCodes), std::end(DsignRetryCodes), code) != std::end(DsignRetryCodes);
+    if (!numeric || !retry) return;
     auto& s = state();
     std::lock_guard lock(s.mutex);
     load(s);
@@ -409,7 +557,7 @@ void tiktok_passport_observe(const QString& deviceId, const QByteArray& sessionI
     save(s);
 }
 
-QList<QPair<QString, QString>> tiktok_passport_beat_due(const QString& deviceId, const QByteArray& sessionId)
+QList<QPair<QString, QString>> tiktok_passport_beat_due(const QString& deviceId, const QByteArray& sessionId, bool ios)
 {
     const QByteArray session = sessionHash(sessionId);
     auto& s = state();
@@ -425,7 +573,8 @@ QList<QPair<QString, QString>> tiktok_passport_beat_due(const QString& deviceId,
     load(s);
     const bool first = !s.devices.value(deviceId).toObject().value("first_beat_done").toBool();
     return {{QStringLiteral("scene"), boot ? QStringLiteral("boot") : QStringLiteral("polling")},
-        {QStringLiteral("first_beat"), first ? QStringLiteral("true") : QStringLiteral("false")}};
+        {QStringLiteral("first_beat"), ios ? (first ? QStringLiteral("1") : QStringLiteral("0"))   // NSNumber BOOL
+                                           : (first ? QStringLiteral("true") : QStringLiteral("false"))}};
 }
 
 void tiktok_passport_beat_done(const QString& deviceId, const QByteArray& sessionId, const QJsonObject& reply)
