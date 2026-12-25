@@ -48,6 +48,10 @@ set_target_properties(tiktok-brotli-dec PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(MSVC)
   # Upstream code: a deliberate 32-bit shift in the decoder.
   target_compile_options(tiktok-brotli-dec PRIVATE /wd4334)
+else()
+  # Upstream code: Brotli's API writes array parameters with their size (C99 syntax GCC reports as a VLA),
+  # which OBS's Flatpak build turns into an error with -Werror=vla.
+  target_compile_options(tiktok-brotli-dec PRIVATE -Wno-vla)
 endif()
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE tiktok-brotli-dec)
 # zstd decoder (vendored, src/third_party/zstd): TikTok's LIVE room socket compresses messages with a
